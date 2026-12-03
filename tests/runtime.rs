@@ -132,25 +132,30 @@ fn real_model_requests_are_not_replayed() {
 
 #[test]
 fn mutating_syscall_failure_is_not_retried() {
-    let plan = workflow(vec![Node {
-        retries: 3,
-        ..node(
-            "write",
-            &[],
-            Operation::Syscall {
-                query_type: "storage".into(),
-                query_data: json!({"operation_type": "write"}),
-            },
-        )
-    }]);
-    let attempts = AtomicUsize::new(0);
-    let report = execute(vec![plan], &Config::default(), memory(), |_, _| {
-        attempts.fetch_add(1, Ordering::Relaxed);
-        Err("write result unknown".into())
-    })
-    .unwrap();
-    assert_eq!(attempts.load(Ordering::Relaxed), 1);
-    assert_eq!(report.workflows[0].nodes[0].state, State::Failed);
+    for (query_type, query_data) in [
+        ("storage", json!({"operation_type": "write"})),
+        ("memory", json!({"operation_type": "retrieve_memory"})),
+        ("tool", json!({"tool_calls": [{"name": "memory.recall"}]})),
+    ] {
+        let plan = workflow(vec![Node {
+            retries: 3,
+            ..node(
+                "syscall",
+                &[],
+                Operation::Syscall {
+                    query_type: query_type.into(),
+                    query_data,
+                },
+            )
+        }]);
+        let report = execute(vec![plan], &Config::default(), memory(), |_, _| {
+            Err("syscall result unknown".into())
+        })
+        .unwrap();
+        let report = &report.workflows[0].nodes[0];
+        assert_eq!(report.attempts, 1, "{query_type}");
+        assert_eq!(report.state, State::Failed, "{query_type}");
+    }
 }
 
 #[test]

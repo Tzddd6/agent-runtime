@@ -58,7 +58,7 @@ curl --fail http://127.0.0.1:8766/workflows/run \
   -H 'Content-Type: application/json' --data-binary @examples/dynamic-workflow.json
 ```
 
-工作流支持静态与动态 DAG、输出契约、失败隔离和上下文访问控制。动态节点可用 `spawn_tasks` 声明，并用 `wire_into` 指定后继节点。HTTP 恢复请求使用顶层字段 `"resume": true`。已完成的结果会复用，无法安全重放的在途操作需要核对。需要让离线模型节点可重放时，显式指定 `"model":"mock-aios-core"`。使用供应商或省略模型名的在途节点会在恢复时标记为 `needs_reconciliation`。
+工作流支持静态与动态 DAG、输出契约、失败隔离和上下文访问控制。动态节点可用 `spawn_tasks` 声明，并用 `wire_into` 指定后继节点。HTTP 恢复请求使用顶层字段 `"resume": true`。已完成的结果会复用，无法安全重放的在途操作需要核对。记忆检索会更新访问历史，在途的记忆查询和 `memory.recall` 工具调用也需要核对。离线模型节点可显式指定 `"model":"mock-aios-core"` 并省略 `user_id` 以允许重放。使用供应商或省略模型名的在途节点会在恢复时标记为 `needs_reconciliation`。
 
 检查点按节点写入状态变化，按顺序追加新事件。扩图及其节点和事件在同一笔事务提交。`workflow-checkpoint show` 仍返回 `nodes` 和 `events`。旧版检查点在恢复时逐个迁移。回退旧二进制时使用升级前的状态目录副本。
 

@@ -112,6 +112,45 @@ def check_initial_block(root):
     assert [node["state"] for node in snapshot(state)["nodes"]] == ["unschedulable", "blocked"]
 
 
+def check_memory_recovery(root, query_type, query_data):
+    state = root / "state"
+    user = "recovery-user"
+    seed = write_plan(root, [{
+        "id": "seed", "agent": "reader", "operation": {"type": "syscall", "query_type": "memory", "query_data": {
+            "user_id": user, "operation_type": "add_memory", "params": {"content": "checkpoint note"},
+        }},
+    }], "seed")
+    subprocess.run([BIN, "run", seed, "--state", state], capture_output=True, check=True, timeout=5)
+    with closing(sqlite3.connect(state / "workflows.sqlite3")) as db, db:
+        db.executescript("""
+            CREATE TRIGGER stop_after_lookup BEFORE INSERT ON workflow_nodes
+            WHEN json_extract(new.report, '$.id')='lookup'
+                AND json_extract(new.report, '$.state')='succeeded'
+            BEGIN SELECT RAISE(ABORT, 'lookup checkpoint write failed'); END;
+        """)
+    plan = write_plan(root, [{
+        "id": "lookup", "agent": "reader", "operation": {
+            "type": "syscall", "query_type": query_type, "query_data": {**query_data, "user_id": user},
+        },
+    }])
+    command = [BIN, "run", plan, "--state", state]
+    failed = subprocess.run(command, capture_output=True, timeout=5)
+    assert failed.returncode != 0 and b"lookup checkpoint write failed" in failed.stderr, failed.stderr
+    pending = snapshot(state)["nodes"][0]
+    assert pending["state"] == "running" and pending["attempts"] == 1
+    with closing(sqlite3.connect(state / "workflows.sqlite3")) as db, db:
+        db.execute("DROP TRIGGER stop_after_lookup")
+    with closing(sqlite3.connect(state / "kernel.sqlite3")) as db:
+        before = db.execute("SELECT access_history FROM notes").fetchone()[0]
+    assert len(json.loads(before)) == 2, (query_type, query_data, before)
+
+    resumed = subprocess.run([*command, "--resume"], capture_output=True, timeout=5)
+    with closing(sqlite3.connect(state / "kernel.sqlite3")) as db:
+        assert db.execute("SELECT access_history FROM notes").fetchone() == (before,), (query_type, query_data)
+    assert resumed.returncode != 0 and b"node lookup needs reconciliation" in resumed.stderr, resumed.stderr
+    assert snapshot(state)["nodes"][0] == pending
+
+
 if __name__ == "__main__":
     with TemporaryDirectory() as directory:
         check_expansion(Path(directory), inject_failure=False)
@@ -119,4 +158,15 @@ if __name__ == "__main__":
         check_expansion(Path(directory), inject_failure=True)
     with TemporaryDirectory() as directory:
         check_initial_block(Path(directory))
+    for query_type, query_data in [
+        ("memory", {"operation_type": "retrieve_memory"}),
+        ("memory", {"operation_type": "retrieve_memory_raw"}),
+        ("memory", {"operation_type": "get_memory", "params": {"id": "1"}}),
+        ("memory", {}),
+        ("tool", {"tool_calls": [{"name": "clock.now"}, {"name": "memory.recall"}]}),
+        ("llm", {"model": "mock-aios-core", "messages": [{"role": "user", "content": "checkpoint"}]}),
+    ]:
+        with TemporaryDirectory() as directory:
+            check_memory_recovery(Path(directory), query_type, query_data)
     print("Incremental checkpoints preserve completed rows, append events, migrate legacy graphs and roll back failed expansion")
+    print("Interrupted memory lookups preserve access history and require reconciliation")

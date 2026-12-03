@@ -427,7 +427,8 @@ impl Node {
                     query_type,
                     query_data,
                 } => match query_type.to_ascii_lowercase().as_str() {
-                    "llm" => true,
+                    // A local model can still update access history when loading a user's memory.
+                    "llm" => query_data["user_id"].as_str().is_none_or(str::is_empty),
                     "tool" => !query_data["tool_calls"].as_array().is_some_and(|calls| {
                         calls.iter().any(|call| {
                             matches!(
@@ -436,6 +437,7 @@ impl Node {
                                     "file.write"
                                         | "artifact.write"
                                         | "memory.remember"
+                                        | "memory.recall"
                                         | "memory.forget"
                                         | "litecua/click"
                                         | "litecua/type"
@@ -449,10 +451,8 @@ impl Node {
                         query_data["operation_type"].as_str(),
                         None | Some("read" | "list" | "retrieve")
                     ),
-                    "memory" => matches!(
-                        query_data["operation_type"].as_str(),
-                        None | Some("get_memory" | "retrieve_memory" | "retrieve_memory_raw")
-                    ),
+                    // Memory lookups update access history used for ranking and eviction.
+                    "memory" => false,
                     _ => false,
                 },
                 _ => true,
