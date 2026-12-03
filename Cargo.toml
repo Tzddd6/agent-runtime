@@ -1,0 +1,40 @@
+[package]
+name = "rust-runtime"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+
+[dependencies]
+base64 = "0.22"
+encoding_rs = "0.8"
+image = { version = "0.25.10", default-features = false, features = ["bmp", "jpeg", "png", "webp"] }
+lopdf = { version = "0.47", default-features = false }
+roxmltree = { version = "0.21", default-features = false, features = ["std"] }
+ring = "0.17"
+scraper = { version = "0.24", default-features = false }
+rusqlite = { version = "0.37", features = ["bundled", "blob"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "signal", "time"] }
+sha2 = "0.10"
+flate2 = "1"
+getrandom = { version = "0.4", features = ["std"] }
+subtle = "2"
+csv = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+tokio-stream = "0.1"
+bigdecimal = "0.4"
+regex = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+chrono-tz = "0.10"
+num-bigint = "0.4"
+num-integer = "0.1"
+num-traits = "0.2"
+difflib = { path = "vendor/difflib" }
+rustpython-parser = { version = "0.4", default-features = false, features = ["num-bigint"] }
+rustpython-ast = { version = "0.4", default-features = false, features = ["num-bigint", "visitor"] }
+tempfile = "3"
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
+libc = "0.2"

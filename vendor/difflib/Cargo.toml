@@ -1,0 +1,10 @@
+[package]
+name = "difflib"
+version = "0.4.0"
+edition = "2015"
+authors = ["Dima Kudosh <dimakudosh@gmail.com>"]
+license = "MIT"
+repository = "https://github.com/DimaKudosh/difflib"
+
+[lib]
+path = "src/lib.rs"

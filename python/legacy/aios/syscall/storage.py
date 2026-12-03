@@ -1,0 +1,1 @@
+from rust_runtime import StorageSyscall

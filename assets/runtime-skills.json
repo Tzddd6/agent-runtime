@@ -1,0 +1,70 @@
+[
+  {
+    "id": "python-review",
+    "description": "检查Python接口、边界与错误处理"
+  },
+  {
+    "id": "benchmark-evaluation",
+    "description": "冻结数据与判分器，同预算对照并保留失败"
+  },
+  {
+    "id": "streaming-review",
+    "description": "检查公式、代码、表格和长回答的增量与最终一致性"
+  },
+  {
+    "id": "computer-lab",
+    "description": "在专用实验电脑观察页面、操作并验证，拒绝凭据与高风险外发"
+  },
+  {
+    "id": "test-design",
+    "description": "设计正常、异常、并发与资源验收"
+  },
+  {
+    "id": "project-plan",
+    "description": "拆解需求、依赖、里程碑与交付物"
+  },
+  {
+    "id": "technical-writing",
+    "description": "形成结构清晰、区分事实与建议的技术说明"
+  },
+  {
+    "id": "web-research",
+    "description": "检索公开网页并核对来源与时效"
+  },
+  {
+    "id": "workspace-engineering",
+    "description": "在隔离项目中修改文件、运行命令并验证"
+  },
+  {
+    "id": "data-validation",
+    "description": "检查JSON、CSV和计算的输入与结论"
+  },
+  {
+    "id": "runtime-operations",
+    "description": "先观测资源与失败，再有限调整Runtime配置"
+  },
+  {
+    "id": "knowledge-analysis",
+    "description": "基于命中资料回答、交叉检查并引用可核对的来源"
+  },
+  {
+    "id": "engineering-repair",
+    "description": "用最少模型生成完成原始失败、补丁、测试和同版本交付"
+  },
+  {
+    "id": "source-research",
+    "description": "使用本地资料与官方来源核对事实"
+  },
+  {
+    "id": "sql-review",
+    "description": "检查SQLite参数化、事务、NULL和数据契约"
+  },
+  {
+    "id": "humanizer-de-ai",
+    "description": "归藏设计系统 · 剔除AI机械套话与浮夸排比，保留克制准确的工程语气"
+  },
+  {
+    "id": "swiss-editorial-layout",
+    "description": "归藏设计系统 · 瑞士国际主义网格与电子杂志版式排版规范"
+  }
+]

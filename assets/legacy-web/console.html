@@ -1,0 +1,459 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="ink-classic">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>工作台 · AIOS Runtime</title>
+  <script src="/static/theme.js"></script>
+  <link rel="stylesheet" href="/static/guizang.css">
+  <link rel="stylesheet" href="/static/workspace.css">
+  <script src="/static/console.js" defer></script>
+</head>
+<body class="console-page">
+  <header class="app-header">
+    <div class="app-header-inner">
+      <a class="app-brand" href="/"><span class="app-mark" aria-hidden="true">A</span> AIOS Runtime</a>
+      <nav class="app-nav" aria-label="主导航">
+        <a href="/">对话</a>
+        <a href="/console/" aria-current="page">工作台</a>
+      </nav>
+      <div class="app-tools">
+        <span class="status-text" id="connBadge" aria-live="polite">连接中</span>
+        <select id="themeSwitcher" aria-label="主题" class="theme-switcher">
+          <option value="ink-classic">浅色</option>
+          <option value="swiss-ikb">蓝色</option>
+          <option value="forest-ink">墨绿</option>
+          <option value="midnight-ink">深色</option>
+        </select>
+      </div>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <nav id="topTabs" class="view-nav" aria-label="工作台视图">
+      <button type="button" class="view-link active" data-tab="workflow" aria-pressed="true">运行</button>
+      <button type="button" class="view-link" data-tab="models" aria-pressed="false">模型设置</button>
+      <details id="kernelNav" class="view-menu">
+        <summary>内核明细</summary>
+        <div class="view-menu-items">
+          <button type="button" class="view-link" data-tab="syscalls">系统指标与调用</button>
+          <button type="button" class="view-link" data-tab="agents">Agent 控制</button>
+          <button type="button" class="view-link" data-tab="amem">记忆与知识库</button>
+          <button type="button" class="view-link" data-tab="lsfs">文件与桌面</button>
+          <button type="button" class="view-link" data-tab="cerebrum">工具与应用</button>
+        </div>
+      </details>
+    </nav>
+    <div id="globalNotice" class="notice" role="status" hidden></div>
+    <section class="tab-pane" id="pane-workflow">
+      <header class="workspace-heading"><h1>运行工作流</h1></header>
+      <div class="feature-grid" aria-label="核心场景">
+        <button type="button" class="feature-tile" data-run="engineering" aria-pressed="true">
+          <strong>工程修复</strong><span>运行测试，下载补丁</span>
+        </button>
+        <button type="button" class="feature-tile" data-run="recovery" aria-pressed="false">
+          <strong>断点恢复</strong><span>中断验证，继续使用原补丁</span>
+        </button>
+        <button type="button" class="feature-tile" data-run="workflow_scheduling" aria-pressed="false">
+          <strong>调度对照</strong><span>比较截止达成率与排队时间</span>
+        </button>
+      </div>
+      <div class="run-layout">
+        <div class="run-controls">
+          <article class="panel">
+            <div class="panel-header">
+              <h2>配置运行</h2>
+            </div>
+            <form id="jobForm">
+              <label for="preset">场景</label>
+              <select id="preset">
+                <option value="kernel">内核检查</option>
+                <option value="engineering">工程修复</option>
+                <option value="dynamic">动态工作流</option>
+                <option value="agents">Agent 生命周期</option>
+                <option value="resources">资源压力</option>
+                <option value="workflow_scheduling">跨工作流调度对照</option>
+                <option value="scheduling">单工作流调度对照</option>
+                <option value="ipc">Agent 邮箱</option>
+                <option value="document">文本统计</option>
+                <option value="litecua">虚拟桌面</option>
+                <option value="llm">模型问答</option>
+                <option value="team">多 Agent 协作</option>
+              </select>
+
+              <div id="projectBox" style="display:none;">
+                <label for="projectSelect">项目</label>
+                <select id="projectSelect">
+                  <option value="order_service" selected>订单服务（多文件）</option>
+                  <option value="json_pointer">python-json-pointer v3.0.0</option>
+                  <option value="pricing">金额计算</option>
+                  <option value="intervals">时间区间</option>
+                  <option value="text_normalization">文本规范化</option>
+                </select>
+                <div class="verify-checks">
+                  <label class="check-line">
+                    <input type="checkbox" id="fixedModelChk" style="width:auto;"> 固定补丁桩（离线）
+                  </label>
+                  <label class="check-line">
+                    <input type="checkbox" id="interruptVerificationChk" style="width:auto;"> 演示验证中断
+                  </label>
+                </div>
+              </div>
+
+              <div id="deadlineBox" style="display:none">
+                <label for="workflowDeadline">从提交到完成的目标时间（毫秒）</label>
+                <input id="workflowDeadline" type="number" min="50" max="300000" placeholder="可留空">
+              </div>
+
+              <div id="promptBox" style="display:none;">
+                <label for="taskPrompt">输入</label>
+                <textarea id="taskPrompt" rows="3" placeholder="输入任务内容…"></textarea>
+              </div>
+
+              <p class="hint" id="presetHint"></p>
+              <details id="jobOptions" class="fold">
+                <summary>高级选项</summary>
+                <div id="auditOptions">
+                  <label class="check-line">
+                    <input type="checkbox" id="includeAuditBranchChk" checked style="width:auto;"> 运行静态审计
+                  </label>
+                  <label class="check-line">
+                    <input type="checkbox" id="simulateAuditFailureChk" style="width:auto;"> 演示审计故障
+                  </label>
+                </div>
+                <div class="two-col">
+                  <div id="workersBox">
+                    <label for="workers">并发 Worker 上限</label>
+                    <select id="workers">
+                      <option value="1">1</option>
+                      <option value="2" selected>2</option>
+                      <option value="3">3</option>
+                      <option value="4">4</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="two-col" id="modelOptions">
+                  <div>
+                    <label for="modelCallsBudget">模型调用上限</label>
+                    <input id="modelCallsBudget" type="number" min="0" max="128" value="32">
+                  </div>
+                  <div>
+                    <label for="modelTokensBudget">输出 Token 预算</label>
+                    <input id="modelTokensBudget" type="number" min="256" max="262144" value="16384">
+                  </div>
+                </div>
+              </details>
+              <input id="policy" type="hidden" value="drf">
+              <button class="btn btn-primary" type="submit" id="submitJobBtn">运行</button>
+            </form>
+          </article>
+          <article class="panel">
+            <div class="panel-header">
+              <h2>最近运行</h2>
+              <span class="tag" id="jobTotalTag">0 条</span>
+            </div>
+            <div id="jobHistoryList"><p class="hint">暂无运行记录</p></div>
+          </article>
+        </div>
+        <div class="run-results">
+            <article class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2 id="selectedJobTitle">运行结果</h2>
+                </div>
+                <div>
+                  <span class="tag" id="selectedJobStatus">待命</span>
+                  <button type="button" id="resumeJobBtn" class="btn btn-sm btn-accent" style="display:none">从原补丁恢复</button>
+                  <button type="button" id="pinJobBtn" class="btn btn-sm" style="display:none">保留记录</button>
+                </div>
+              </div>
+              <p class="hint" id="selectedJobMeta">运行任务后查看结果。</p>
+              <p id="selectedJobError" class="hint" style="color:var(--state-err)" hidden></p>
+              <div id="resultSummary" class="result-summary" hidden></div>
+              <div id="schedulingResult" hidden></div>
+            </article>
+
+            <article class="panel" id="engineeringBox" style="display:none;">
+              <div class="panel-header">
+                <div>
+                  <h2 id="engProjectTitle">工程交付</h2>
+                  <p id="engRunDetails" class="hint" hidden></p>
+                  <p id="engRecoveryDetails" class="hint" hidden></p>
+                </div>
+                <div style="display:flex;gap:8px;align-items:center;">
+                  <a id="engDownloadZipBtn" class="btn btn-sm btn-accent" href="#" download style="display:none;text-decoration:none;">下载 ZIP</a>
+                  <span class="tag tag-ok" id="engVerdictBadge">已验证</span>
+                </div>
+              </div>
+              <details class="fold" id="engineeringDetails">
+                <summary>补丁与验证明细</summary>
+                <div id="engAgentTelemetryWrap" class="scroll-area" style="margin-bottom:14px;"></div>
+                <div id="engPhaseList" class="card-grid" style="margin-bottom:14px;"></div>
+                <div class="two-col">
+                  <div>
+                    <label>原始源码</label>
+                    <pre class="code-block" id="engOriginalCode"></pre>
+                  </div>
+                  <div>
+                    <label>补丁与验证后源码</label>
+                    <pre class="code-block" id="engPatchedCode"></pre>
+                  </div>
+                </div>
+              </details>
+            </article>
+
+            <details class="panel fold" id="workflowDetails" hidden>
+              <summary>执行明细 <span class="hint" id="eventCountLabel"></span></summary>
+              <div id="dagTaskTableWrap" class="scroll-area"></div>
+              <details class="fold">
+                <summary>原始事件</summary>
+                <pre class="code-block" id="workflowEventsPre">暂无事件</pre>
+              </details>
+            </details>
+        </div>
+      </div>
+    </section>
+    <section class="tab-pane" id="pane-models" style="display:none;">
+      <article class="panel" id="apiProfilesPanel">
+        <div class="panel-header">
+          <h2>模型设置</h2>
+          <span class="tag" id="activeModelTag">读取中</span>
+        </div>
+        <div class="model-current">
+          <div>
+            <strong id="activeModelSummary">尚未读取配置</strong>
+            <p class="hint" id="activeModelConnection"></p>
+          </div>
+          <button class="btn btn-sm" type="button" id="testModelConnection">测试当前连接</button>
+        </div>
+        <p class="hint" id="modelConnectionResult" role="status"></p>
+        <div id="profileList" class="model-profiles"></div>
+
+        <details class="fold" id="profileEditor">
+          <summary id="profileEditorLabel">添加模型</summary>
+          <form id="profileForm" class="model-form">
+            <div class="two-col">
+              <div>
+                <label for="profProvider">供应商</label>
+                <select id="profProvider">
+                  <option value="deepseek">DeepSeek</option>
+                  <option value="openai">OpenAI</option>
+                  <option value="aizex">Aizex Relay</option>
+                  <option value="ollama">Ollama（本地）</option>
+                  <option value="vllm">vLLM（本地）</option>
+                </select>
+              </div>
+              <div>
+                <label for="profModel">模型 ID</label>
+                <input id="profModel" type="text" value="deepseek-flash" required>
+              </div>
+            </div>
+            <p id="profileModelHint" class="hint"></p>
+            <label for="profKey">API 密钥</label>
+            <input id="profKey" type="password" autocomplete="off" required>
+            <p class="hint" id="profileKeyHint">密钥只保存在服务内存中，重启后需重新配置。</p>
+            <details class="fold">
+              <summary>高级设置</summary>
+              <div class="two-col">
+                <div>
+                  <label for="profId">配置 ID</label>
+                  <input id="profId" type="text" maxlength="32" placeholder="自动生成">
+                </div>
+                <div>
+                  <label for="profLabel">显示名称</label>
+                  <input id="profLabel" type="text" maxlength="60" placeholder="默认使用供应商名称">
+                </div>
+              </div>
+              <label for="profBaseUrl">API 地址</label>
+              <input id="profBaseUrl" type="url" placeholder="https://api.deepseek.com/v1">
+            </details>
+            <div class="model-actions">
+              <button class="btn btn-accent" type="submit">保存并启用</button>
+              <button class="btn" type="button" id="newProfileBtn" hidden>添加另一配置</button>
+            </div>
+          </form>
+        </details>
+      </article>
+    </section>
+      <div class="tab-pane" id="pane-syscalls" style="display:none;">
+        <div class="section-status"><span id="enforcementBadge">采样中</span><time id="lastSampleTime"></time></div>
+<section class="swiss-grid-4" aria-label="系统与内核指标">
+    <div class="metric-cell">
+      <div class="metric-head"><span>CPU</span></div>
+      <div class="metric-val" id="metricCpu">4000 mCPU</div>
+      <div class="metric-sub" id="metricCpuSub">逻辑核心与调度预算</div>
+    </div>
+    <div class="metric-cell">
+      <div class="metric-head"><span>内存</span></div>
+      <div class="metric-val" id="metricMem">100.0 MiB</div>
+      <div class="metric-sub" id="metricMemSub">A-Mem 内存池与写屏障</div>
+    </div>
+    <div class="metric-cell">
+      <div class="metric-head"><span>上下文存储</span></div>
+      <div class="metric-val" id="metricCtx">0.0%</div>
+      <div class="metric-sub" id="metricCtxSub">物理存储节省率与去重命中</div>
+    </div>
+    <div class="metric-cell">
+      <div class="metric-head"><span>系统调用</span></div>
+      <div class="metric-val" id="metricSyscalls">0</div>
+      <div class="metric-sub" id="metricSyscallsSub">LLM / Memory / Storage / Tool</div>
+    </div>
+  </section>
+        <article class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>系统调用</h2>
+            </div>
+            <span class="tag" id="schedulerPolicyBadge">Policy: FIFO/RR</span>
+          </div>
+          <div id="contextStoreGrid" class="card-grid" style="margin-bottom:16px;"></div>
+          <div style="overflow-x:auto;">
+            <table class="swiss-table">
+              <thead>
+                <tr>
+                  <th>Syscall ID</th>
+                  <th>PID</th>
+                  <th>Agent</th>
+                  <th>Subsystem</th>
+                  <th>Status</th>
+                  <th>Wait (s)</th>
+                  <th>Turnaround (s)</th>
+                </tr>
+              </thead>
+              <tbody id="syscallTableBody">
+                <tr><td colspan="7" class="hint">尚无系统调用记录</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+      </div>
+
+      <!-- TAB 03: First-Class Agent Control Blocks & Lifecycle -->
+      <div class="tab-pane" id="pane-agents" style="display:none;">
+        <article class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>Agent 控制</h2>
+            </div>
+            <span class="tag" id="agentTotalBadge">0 Agents</span>
+          </div>
+          <div id="agentCardsGrid" class="card-grid" style="margin-top:14px;"></div>
+        </article>
+      </div>
+
+      <!-- TAB 04: A-Mem Zettelkasten Graph & SQLite FTS5 Knowledge Base -->
+      <div class="tab-pane" id="pane-amem" style="display:none;">
+        <article class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>记忆</h2>
+            </div>
+            <span class="tag" id="amemCountBadge">0 笔记</span>
+          </div>
+          <form id="amemForm" class="two-col" style="align-items:end;margin-bottom:14px;">
+            <div>
+              <label for="amemContent">新增记忆卡片内容（自动提取关键词并与相关历史笔记双向建链演化）</label>
+              <input id="amemContent" type="text" placeholder="例如：openEuler cgroup v2 使用 memory.swap.max=0 严格限制交换分区" required>
+            </div>
+            <div>
+              <button class="btn btn-accent" type="submit">写入 A-Mem 并触发演化</button>
+            </div>
+          </form>
+          <div id="amemNotesGrid" class="card-grid"></div>
+        </article>
+
+        <article class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>知识库</h2>
+            </div>
+            <span class="tag" id="kbCountBadge">0 篇文档</span>
+          </div>
+          <form id="kbForm" style="margin-bottom:14px;">
+            <div class="two-col">
+              <div>
+                <label for="kbTitle">资料标题</label>
+                <input id="kbTitle" type="text" placeholder="例如：Linux cgroup v2 委派规范" required>
+              </div>
+              <div>
+                <label for="kbSearchInput">检索测试</label>
+                <input id="kbSearchInput" type="search" placeholder="输入关键词实时检索知识库…">
+              </div>
+            </div>
+            <label for="kbBody">资料正文 (UTF-8，自动拒绝含私钥或 sk- 密钥文本)</label>
+            <textarea id="kbBody" rows="3" placeholder="输入技术规范或团队知识文档…" required></textarea>
+            <button class="btn" type="submit" style="margin-top:8px;">保存并建立 FTS5 索引</button>
+          </form>
+          <div id="kbListWrap"></div>
+        </article>
+      </div>
+
+      <!-- TAB 05: LSFS Terminal ("From Commands to Prompts") & LiteCUA Virtual Desktop -->
+      <div class="tab-pane" id="pane-lsfs" style="display:none;">
+        <article class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>文件终端</h2>
+            </div>
+            <span class="tag">IntentRouter</span>
+          </div>
+          <form id="lsfsPromptForm" class="two-col" style="align-items:end;margin-bottom:12px;">
+            <div>
+              <label for="lsfsPromptInput">输入自然语言文件指令（支持写入、读取、语义检索 retrieve、版本回滚 rollback、生成共享链接 share）</label>
+              <input id="lsfsPromptInput" type="text" value="retrieve files about kernel" required>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button class="btn btn-accent" type="submit">路由并执行 Syscall</button>
+              <button class="btn btn-sm" type="button" data-lsfs="write 'AIOS LSFS v1' to docs/note.md">示例：写入 v1</button>
+              <button class="btn btn-sm" type="button" data-lsfs="write 'AIOS LSFS v2' to docs/note.md">示例：覆盖 v2</button>
+              <button class="btn btn-sm" type="button" data-lsfs="请回滚 docs/note.md 1 个版本">示例：回滚版本</button>
+              <button class="btn btn-sm" type="button" data-lsfs="share docs/note.md with auditor_agent">示例：生成共享链接</button>
+            </div>
+          </form>
+          <pre class="code-block" id="lsfsTerminalOutput">等待输入自然语言文件指令…</pre>
+        </article>
+
+        <article class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>虚拟桌面</h2>
+            </div>
+            <span class="tag" id="vmWindowBadge">AIOS_Code_Workspace</span>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
+            <button class="btn btn-sm" type="button" data-cua="observe">刷新无障碍树 (observe)</button>
+            <button class="btn btn-sm" type="button" data-cua="click_search">点击搜索框 (click)</button>
+            <button class="btn btn-sm" type="button" data-cua="type_query">输入查询词 (type)</button>
+            <button class="btn btn-sm" type="button" data-cua="hotkey_run">发送快捷键 Ctrl+Shift+F (hotkey)</button>
+            <button class="btn btn-sm" type="button" data-cua="restore_boot">回滚至初始桌面快照 (snapshot)</button>
+          </div>
+          <div id="litecuaTreeGrid" class="card-grid"></div>
+        </article>
+      </div>
+
+      <!-- TAB 06: Cerebrum AgentHub ("Agents as Apps") & 36 Tools / 17 Skills Library -->
+      <div class="tab-pane" id="pane-cerebrum" style="display:none;">
+        <article class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>Agent 应用</h2>
+            </div>
+            <span class="tag" id="hubAppCountBadge">内置 Apps</span>
+          </div>
+          <div id="agentHubGrid" class="card-grid"></div>
+        </article>
+
+        <article class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>工具与技能</h2>
+            </div>
+            <input id="capSearchInput" type="search" placeholder="搜索工具或 Skill…" style="width:240px;">
+          </div>
+          <div id="capabilitiesGrid" class="card-grid"></div>
+        </article>
+      </div>
+  </main>
+</body>
+</html>
