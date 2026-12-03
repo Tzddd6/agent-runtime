@@ -28,7 +28,80 @@ fn add_file(
     Ok(())
 }
 
-fn verify_evidence(evidence: &Value, expected: &str) -> Result<()> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GroupPhase {
+    Completed,
+    Interrupted,
+    Resumed,
+}
+
+/// Reconstruct every request from the delivered files and reject missing, reordered or repeated workers.
+pub fn check_group_receipts(
+    project: &str,
+    files: &Value,
+    version: &str,
+    workers: &[&Value],
+    hashes: &[Value],
+    tester: &str,
+    phase: GroupPhase,
+) -> Result<()> {
+    let expected_workers = if phase == GroupPhase::Resumed { 5 } else { 4 };
+    let successful = if phase == GroupPhase::Interrupted {
+        3
+    } else {
+        4
+    };
+    if workers.len() != expected_workers || hashes.len() != successful {
+        return Err("invalid verification group count".into());
+    }
+    let mut ids = BTreeSet::new();
+    for (position, worker) in workers.iter().enumerate() {
+        let index = position.min(3);
+        let interrupted = position == 3 && phase != GroupPhase::Completed;
+        let parameters = crate::engineering::group_parameters(project, files, index, version);
+        let expected_parameters =
+            sha(&serde_json::to_vec(&parameters).map_err(|_| "invalid verifier input")?);
+        let id = worker["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or("missing verification worker ID")?;
+        if !ids.insert(id)
+            || worker["agent"] != tester
+            || worker["operation"] != "project.verify_group"
+            || worker["reclaimed"] != true
+            || worker["interrupted_before_start"] != interrupted
+            || worker["parameters_sha256"] != expected_parameters
+        {
+            return Err("verification worker identity mismatch".into());
+        }
+        if interrupted {
+            if worker["returncode"].as_i64().is_none_or(|code| code == 0)
+                || !worker["result_sha256"].is_null()
+            {
+                return Err("unconfirmed verifier interruption".into());
+            }
+        } else {
+            let digest = hashes[index]
+                .as_str()
+                .ok_or("missing verification group digest")?;
+            if digest.len() != 64
+                || !digest.bytes().all(|c| c.is_ascii_hexdigit())
+                || worker["returncode"] != 0
+                || worker["result_sha256"] != digest
+            {
+                return Err("verification group result mismatch".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_evidence(
+    evidence: &Value,
+    expected: &str,
+    project: &Value,
+    files: &BTreeMap<String, String>,
+) -> Result<()> {
     if evidence["schema_version"] != 1 || evidence["verified_source_sha256"] != expected {
         return Err("execution evidence source hash mismatch".into());
     }
@@ -42,12 +115,83 @@ fn verify_evidence(evidence: &Value, expected: &str) -> Result<()> {
     let resumed = evidence["resumed"]
         .as_bool()
         .ok_or("invalid recovery evidence")?;
+    let groups = evidence.get("verification_groups");
+    if let Some(groups) = groups {
+        let hashes = groups
+            .as_array()
+            .filter(|hashes| hashes.len() == 4)
+            .ok_or("invalid verifier group manifest")?;
+        let workers = evidence["verification_workers"]
+            .as_array()
+            .ok_or("missing verifier group workers")?;
+        let project = project.as_str().ok_or("missing grouped project")?;
+        let manifests: Value =
+            serde_json::from_str(include_str!("../assets/engineering-projects.json"))
+                .expect("valid manifests");
+        let version = crate::engineering::input_version(project, &manifests[project])?;
+        if evidence["input_version"] != version {
+            return Err("verification group input version mismatch".into());
+        }
+        let workers: Vec<_> = workers.iter().collect();
+        check_group_receipts(
+            project,
+            &json!(files),
+            &version,
+            &workers,
+            hashes,
+            &format!(
+                "{}-tester_agent",
+                evidence["workflow_id"]
+                    .as_str()
+                    .ok_or("missing workflow identity")?
+            ),
+            if resumed {
+                GroupPhase::Resumed
+            } else {
+                GroupPhase::Completed
+            },
+        )?;
+        let nodes = evidence["nodes"]
+            .as_array()
+            .ok_or("missing verification nodes")?;
+        for (index, hash) in hashes.iter().enumerate() {
+            let node_id = if index == 3 {
+                "verify"
+            } else {
+                crate::engineering::VERIFY_GROUP_IDS[index]
+            };
+            let matching: Vec<_> = nodes.iter().filter(|n| n["task_id"] == node_id).collect();
+            let mut successes = matching.iter().filter(|n| n["state"] == "succeeded");
+            let committed = successes.next().ok_or("missing verified group node")?;
+            let expected_starts = if resumed && index == 3 { 2 } else { 1 };
+            let expected = if index == 3 {
+                &evidence["verified_result_sha256"]
+            } else {
+                hash
+            };
+            if successes.next().is_some()
+                || matching.iter().filter(|n| n["state"] == "running").count() != expected_starts
+                || expected.as_str().is_none_or(|digest| digest.len() != 64)
+                || committed["result_sha256"] != *expected
+            {
+                return Err("verifier group evidence mismatch".into());
+            }
+        }
+    }
     if resumed {
         let workers = evidence["verification_workers"]
             .as_array()
             .ok_or("invalid recovery workers")?
             .iter()
-            .filter(|worker| worker["operation"] == "project.patch_check")
+            .filter(|worker| {
+                worker["operation"]
+                    == if groups.is_some() {
+                        "project.verify_group"
+                    } else {
+                        "project.patch_check"
+                    }
+            })
+            .skip(if groups.is_some() { 3 } else { 0 })
             .collect::<Vec<_>>();
         let nodes = evidence["nodes"]
             .as_array()
@@ -89,7 +233,8 @@ fn verify_evidence(evidence: &Value, expected: &str) -> Result<()> {
             || first.get("parameters_sha256").is_none()
             || first["parameters_sha256"] != second["parameters_sha256"]
             || completed.get("result_sha256").is_none()
-            || completed["result_sha256"] != second["result_sha256"]
+            || groups.map_or(&completed["result_sha256"], |groups| &groups[3])
+                != &second["result_sha256"]
         {
             return Err("recovery evidence mismatch".into());
         }
@@ -144,8 +289,20 @@ pub fn build(
     if actual != expected {
         return Err("candidate source digest mismatch".into());
     }
+    if checked.get("verification_groups").is_some() && evidence.is_none() {
+        return Err("missing segmented execution evidence".into());
+    }
     if let Some(evidence) = evidence {
-        verify_evidence(evidence, expected)?;
+        if let Some(groups) = checked.get("verification_groups") {
+            let bytes =
+                serde_json::to_vec(checked).map_err(|_| "invalid assembled verification")?;
+            if evidence["verification_groups"] != *groups
+                || evidence["verified_result_sha256"] != sha(&bytes)
+            {
+                return Err("assembled verification digest mismatch".into());
+            }
+        }
+        verify_evidence(evidence, expected, &checked["project"], &files)?;
     }
     let mut diff = checked["unified_diff"].as_str().unwrap_or("").to_owned();
     if diff.is_empty() && !multi {
@@ -171,6 +328,9 @@ pub fn build(
     }
     let mut report = json!({"workflow_id":workflow,"project":project,"verified_source_sha256":expected,
         "public":checked["public"],"heldout":checked["heldout"],"tests_intact":checked.get("tests_intact").cloned().unwrap_or(json!(true))});
+    if let Some(groups) = checked.get("verification_groups") {
+        report["verification_groups"] = groups.clone();
+    }
     if !manifest["provenance"].is_null() {
         report["provenance"] = manifest["provenance"].clone();
     }
@@ -336,10 +496,20 @@ pub fn verify(bytes: &[u8], expected: &str, multi_file: bool) -> Result<Value> {
     }
     let mut result =
         json!({"verified":true,"source_tree_sha256":actual,"files":files,"sha256sums":sums});
+    let report: Value = serde_json::from_slice(&entries["test_verification_log.json"])
+        .map_err(|_| "invalid test verification log")?;
+    if report.get("verification_groups").is_some()
+        && !entries.contains_key("execution_evidence.json")
+    {
+        return Err("missing segmented execution evidence".into());
+    }
     if let Some(content) = entries.get("execution_evidence.json") {
         let evidence: Value =
             serde_json::from_slice(content).map_err(|_| "invalid execution evidence")?;
-        verify_evidence(&evidence, expected)?;
+        if evidence.get("verification_groups") != report.get("verification_groups") {
+            return Err("inconsistent verification group manifest".into());
+        }
+        verify_evidence(&evidence, expected, &report["project"], &files)?;
         result["execution_evidence"] = evidence;
     }
     Ok(result)

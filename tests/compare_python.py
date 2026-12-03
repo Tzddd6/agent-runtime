@@ -29,11 +29,13 @@ def check_tool_catalog(python, rust, address):
         params = {"query": query}
         baseline = python.call_tool(agent, "tools.discover", params)["response"]["response_message"]
         actual = rust.call_tool(agent, "tools.discover", params)["response"]["response_message"]
-        assert actual == baseline, query
+        # The native verifier adds a group operation to the original Python catalog.
+        shared = [row for row in actual["matches"] if row["id"] != "project.verify_group"]
+        assert dict(actual, matches=shared) == baseline, query
     capabilities = rpc(address, "/api/aios/ecosystem")["capabilities"]["plugins"]
     catalog = rust.call_tool(agent, "tools.discover", {"query": ""})["response"]["response_message"]
     all_tools = {row["id"] for row in catalog["matches"]}
-    assert len(all_tools) == 36 and CATALOG_ONLY <= all_tools
+    assert len(all_tools) == 37 and CATALOG_ONLY | {"project.verify_group"} <= all_tools
     assert {row["id"] for row in capabilities} == all_tools - CATALOG_ONLY - {"project.apply_edits"}
     for name in sorted(CATALOG_ONLY):
         expected = python.call_tool(agent, name, {})["response"]

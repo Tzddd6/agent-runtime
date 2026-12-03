@@ -217,7 +217,7 @@ pub fn validate_candidate(project: &str, raw: &Value) -> Result<Value, String> {
         if path.starts_with("tests/")
             || path.contains("test_")
             || !editable.iter().any(|item| item.as_str() == Some(&path))
-            || !content.as_str().is_some_and(|text| !text.trim().is_empty())
+            || content.as_str().is_none_or(|text| text.trim().is_empty())
         {
             return Err("invalid editable file".into());
         }
@@ -304,7 +304,10 @@ pub fn interrupted_worker(saved: &Value, workflow: &str) -> Option<Value> {
         .find(|event| event["task_id"] == "verify")?;
     let worker = &event["worker"];
     if event["state"] != "interrupted"
-        || worker["operation"] != "project.patch_check"
+        || !matches!(
+            worker["operation"].as_str(),
+            Some("project.patch_check" | "project.verify_group")
+        )
         || worker["agent"].as_str()? != format!("{workflow}-tester_agent")
         || worker["reclaimed"] != true
         || worker["interrupted_before_start"] != true
@@ -469,8 +472,113 @@ fn test_hashes(root: &std::path::Path) -> Result<BTreeMap<String, String>, Strin
     Ok(hashes)
 }
 
-/// Execute public and held-out unittest files for a controlled multi-file fixture.
+pub const VERIFY_GROUP_IDS: [&str; 4] = [
+    "verify_public_0",
+    "verify_public_1",
+    "verify_heldout_0",
+    "verify_heldout_1",
+];
+
+/// Canonical parameters used both for worker dispatch and independent receipt validation.
+pub fn group_parameters(
+    project: &str,
+    normalized_files: &Value,
+    index: usize,
+    version: &str,
+) -> Value {
+    serde_json::json!({"project":project,"files":normalized_files,"group":index,"input_version":version})
+}
+
+enum MultiCheck<'a> {
+    Whole,
+    Group(usize),
+    Assemble(&'a [&'a Value]),
+}
+
+/// Run one deterministic subset of the embedded tests in a fresh controlled workspace.
+pub fn run_verify_group(
+    project: &str,
+    raw: &Value,
+    index: usize,
+    version: &str,
+) -> Result<Value, String> {
+    if index >= VERIFY_GROUP_IDS.len() {
+        return Err("invalid engineering verification group".into());
+    }
+    run_multi_check(project, raw, MultiCheck::Group(index), Some(version))
+}
+
+/// Only the role graph calls this with internally produced, previously committed group results.
+pub fn assemble_verify_groups(
+    project: &str,
+    raw: &Value,
+    groups: &[&Value],
+    version: &str,
+) -> Result<Value, String> {
+    let mut checked = run_multi_check(project, raw, MultiCheck::Assemble(groups), Some(version))?;
+    let hashes = groups
+        .iter()
+        .map(|group| serde_json::to_vec(group).map(|bytes| format!("{:x}", Sha256::digest(bytes))))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    checked["verification_groups"] = serde_json::json!(hashes);
+    Ok(checked)
+}
+
 pub fn run_multi_file_check(project: &str, raw: &Value) -> Result<Value, String> {
+    run_multi_check(project, raw, MultiCheck::Whole, None)
+}
+
+fn combined_suite(groups: &[&Value]) -> Result<Value, String> {
+    let mut result = serde_json::json!({"success":true,"timed_out":false,"exit_code":0});
+    for key in [
+        "total",
+        "tests_run",
+        "passed",
+        "skipped",
+        "failed",
+        "failures",
+        "errors",
+    ] {
+        let mut sum = 0u64;
+        for group in groups {
+            sum = sum
+                .checked_add(
+                    group["tests"][key]
+                        .as_u64()
+                        .ok_or("invalid verification counts")?,
+                )
+                .ok_or("invalid verification counts")?;
+        }
+        result[key] = serde_json::json!(sum);
+    }
+    result["success"] = serde_json::json!(groups.iter().all(|g| g["tests"]["success"] == true));
+    if groups[0]["tests"]["log"].is_string() {
+        result["log"] = serde_json::json!(
+            groups
+                .iter()
+                .filter_map(|g| g["tests"]["log"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        result["details"] = Value::Array(
+            groups
+                .iter()
+                .filter_map(|g| g["tests"]["details"].as_array())
+                .flatten()
+                .cloned()
+                .collect(),
+        );
+    }
+    Ok(result)
+}
+
+fn run_multi_check(
+    project: &str,
+    raw: &Value,
+    mode: MultiCheck<'_>,
+    version: Option<&str>,
+) -> Result<Value, String> {
     let project = canonical(project);
     let validated: BTreeMap<String, String> =
         serde_json::from_value(validate_candidate(project, raw)?)
@@ -514,12 +622,72 @@ pub fn run_multi_file_check(project: &str, raw: &Value) -> Result<Value, String>
         std::fs::write(root.join(path), source).map_err(|_| "cannot write candidate source")?;
     }
     let root_str = root.to_str().ok_or("invalid workspace path")?;
-    let public = run_worker(
-        &serde_json::json!({"mode":"unittest","workspace":root_str,"test":"test_public.py"}),
-    )?;
-    let heldout = run_worker(
-        &serde_json::json!({"mode":"unittest","workspace":root_str,"test":"test_hidden.py"}),
-    )?;
+    let source_hash = tree_sha256(&validated);
+    let verifier_sha = format!(
+        "{:x}",
+        Sha256::digest(include_bytes!("engineering_worker.py"))
+    );
+    if let Some(expected) = version
+        && input_version(project, &manifests[project])? != expected
+    {
+        return Err("verification input version changed".into());
+    }
+    let (public, heldout) = match mode {
+        MultiCheck::Whole => (
+            run_worker(
+                &serde_json::json!({"mode":"unittest","workspace":root_str,"test":"test_public.py"}),
+            )?,
+            run_worker(
+                &serde_json::json!({"mode":"unittest","workspace":root_str,"test":"test_hidden.py"}),
+            )?,
+        ),
+        MultiCheck::Group(index) => {
+            let test = if index < 2 {
+                "test_public.py"
+            } else {
+                "test_hidden.py"
+            };
+            let mut tests = run_worker(
+                &serde_json::json!({"mode":"unittest","workspace":root_str,"test":test,"shard":index % 2}),
+            )?;
+            if tests["tests_run"].as_u64().unwrap_or(0) == 0
+                || test_hashes(root)? != expected_hashes
+            {
+                return Err("empty group or changed test inputs".into());
+            }
+            for (path, source) in &validated {
+                if std::fs::read(root.join(path)).map_err(|_| "cannot read candidate source")?
+                    != source.as_bytes()
+                {
+                    return Err("candidate source changed during tests".into());
+                }
+            }
+            if index >= 2 {
+                let fields = tests.as_object_mut().ok_or("invalid test output")?;
+                fields.remove("details");
+                fields.remove("log");
+            }
+            return Ok(
+                serde_json::json!({"schema":1,"project":project,"group":index,"source_sha256":source_hash,
+                "input_version":version,"verifier_sha256":verifier_sha,"tests":tests}),
+            );
+        }
+        MultiCheck::Assemble(groups) => {
+            if groups.len() != VERIFY_GROUP_IDS.len()
+                || groups.iter().enumerate().any(|(index, group)| {
+                    group["schema"] != 1
+                        || group["project"] != project
+                        || group["group"].as_u64() != Some(index as u64)
+                        || group["source_sha256"] != source_hash
+                        || group["input_version"].as_str() != version
+                        || group["verifier_sha256"] != verifier_sha
+                })
+            {
+                return Err("verification group identity mismatch".into());
+            }
+            (combined_suite(&groups[..2])?, combined_suite(&groups[2..])?)
+        }
+    };
     let after_hashes = test_hashes(root)?;
     if after_hashes != expected_hashes {
         return Err("test integrity check failed".into());

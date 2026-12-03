@@ -44,6 +44,10 @@
     "description": "实际运行固定示例项目的不可修改测试"
   },
   {
+    "id": "project.verify_group",
+    "description": "对受控候选源码运行一组固定测试，返回绑定输入版本的验收结果"
+  },
+  {
     "id": "project.patch_check",
     "description": "验证固定项目补丁的AST并运行不可修改测试"
   },

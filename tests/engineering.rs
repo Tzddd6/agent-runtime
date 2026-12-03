@@ -161,3 +161,106 @@ fn rust_verifies_python_delivery_archive() {
         delivery::verify(&std::fs::read(file.path()).unwrap(), hash.trim(), true).unwrap();
     assert_eq!(verified["verified"], true);
 }
+
+#[test]
+fn grouped_verifier_matches_whole_suite_and_binds_each_result() {
+    use rust_runtime::engineering::{
+        assemble_verify_groups, run_multi_file_check, run_verify_group,
+    };
+    let manifests: Value =
+        serde_json::from_str(include_str!("../assets/engineering-projects.json")).unwrap();
+    let fixes: Value =
+        serde_json::from_str(include_str!("../assets/engineering-reference.json")).unwrap();
+    for name in ["order_service", "json_pointer"] {
+        let version = input_version(name, &manifests[name]).unwrap();
+        for files in [&manifests[name]["files"], &fixes[name]["files"]] {
+            let mut results = Vec::new();
+            for group in 0..4 {
+                let result = run_verify_group(name, files, group, &version).unwrap();
+                assert!(result["tests"]["tests_run"].as_u64().unwrap() > 0);
+                if group >= 2 {
+                    assert!(result["tests"].get("log").is_none());
+                }
+                results.push(result);
+            }
+            let mut references: Vec<_> = results.iter().collect();
+            let report = assemble_verify_groups(name, files, &references, &version).unwrap();
+            let full = run_multi_file_check(name, files).unwrap();
+            for key in [
+                "source_sha256",
+                "file_hashes",
+                "test_hashes",
+                "success",
+                "failing_count",
+            ] {
+                assert_eq!(report[key], full[key], "{name} {key}");
+            }
+            for suite in ["public", "heldout"] {
+                for key in [
+                    "total",
+                    "tests_run",
+                    "passed",
+                    "failed",
+                    "errors",
+                    "skipped",
+                    "success",
+                ] {
+                    assert_eq!(report[suite][key], full[suite][key], "{name} {suite} {key}");
+                }
+            }
+            references.swap(0, 1);
+            assert!(assemble_verify_groups(name, files, &references, &version).is_err());
+        }
+        assert!(run_verify_group(name, &fixes[name]["files"], 4, &version).is_err());
+        assert!(run_verify_group(name, &fixes[name]["files"], 0, "old version").is_err());
+    }
+}
+
+#[test]
+fn shared_slot_is_held_until_the_completed_result_is_durable() {
+    use rust_runtime::{
+        AgentRegistry, Config, ContextStore, SharedDispatch, SharedExecution, Store, execute_shared,
+    };
+    use std::cell::Cell;
+    use std::sync::{Arc, Mutex};
+
+    let directory = tempfile::tempdir().unwrap();
+    let config = Config {
+        slots: 1,
+        ..Config::default()
+    };
+    let dispatch = Arc::new(SharedDispatch::new(config.clone()));
+    let store = Mutex::new(Store::open(directory.path()).unwrap());
+    let reader = rusqlite::Connection::open(directory.path().join("workflows.sqlite3")).unwrap();
+    let observed = Cell::new(false);
+    let observe = |event: Value| {
+        if event["state"] == "succeeded" {
+            let saved: String = reader.query_row(
+                "SELECT json_extract(report,'$.state') FROM workflow_nodes WHERE workflow_id='slot' AND ordinal=0",
+                [], |row|row.get(0)).unwrap();
+            assert_eq!(saved, "succeeded");
+            assert_eq!(dispatch.snapshot()["active"], 1);
+            observed.set(true);
+        }
+    };
+    let plan = serde_json::from_value(
+        json!({"id":"slot","nodes":[{"id":"group","operation":{"type":"collect"}}]}),
+    )
+    .unwrap();
+    execute_shared(
+        vec![plan],
+        &config,
+        SharedExecution {
+            dispatch: &dispatch,
+            contexts: &Mutex::new(ContextStore::default()),
+            store: Some(&store),
+            resume: false,
+            observe: Some(&observe),
+        },
+        &AgentRegistry::default(),
+        |_node, _dependencies| Ok(json!({"tests_run":1})),
+    )
+    .unwrap();
+    assert!(observed.get());
+    assert_eq!(dispatch.snapshot()["active"], 0);
+}

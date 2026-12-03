@@ -836,10 +836,11 @@ struct Work {
     dependencies: BTreeMap<String, Value>,
     workflow_id: String,
     attempt: u32,
-    _shared: Option<SharedLease>,
+    shared_lease: Option<SharedLease>,
 }
 
 struct Completion {
+    shared_lease: Option<SharedLease>,
     index: (usize, usize),
     elapsed_ms: f64,
     output: std::result::Result<Value, TaskError>,
@@ -1536,11 +1537,11 @@ where
                     }))
                     .unwrap_or_else(|_| Err(TaskError::Failed("node handler panicked".into())));
                     let completion = Completion {
+                        shared_lease: work.shared_lease,
                         index: work.index,
                         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                         output,
                     };
-                    drop(work._shared);
                     if send.send(completion).is_err() {
                         break;
                     }
@@ -1697,7 +1698,7 @@ where
                     dependencies,
                     workflow_id: graph.plan.id.clone(),
                     attempt,
-                    _shared: shared_lease,
+                    shared_lease,
                 })?;
             }
 
@@ -1745,7 +1746,6 @@ where
                 },
             };
             let (i, j) = done.index;
-            drop(leases.remove(&(i, j)));
             let graph = &mut graphs[i];
             let node = &graph.plan.nodes[j];
             active -= 1;
@@ -1837,6 +1837,10 @@ where
             graph.dirty_reports.insert(j);
             graph.update_ready(Instant::now());
             with_store(store, shared, |store| graph.save(store, expanded, observe))?;
+            // A different workflow may claim the slot as soon as the shared lease drops.
+            // Keep the safe point durable before making either resource lease available.
+            drop(done.shared_lease);
+            drop(leases.remove(&(i, j)));
             if expanded {
                 registry.register_all(
                     graph.plan.nodes[original_len..]

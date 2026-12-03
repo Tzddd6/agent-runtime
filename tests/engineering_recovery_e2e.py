@@ -73,7 +73,7 @@ with tempfile.TemporaryDirectory() as directory:
         while time.monotonic() < end:
             with urlopen(address + '/api/jobs/' + job, timeout=5) as response:
                 detail = json.load(response)
-            if detail['status'] != 'running':
+            if detail['status'] not in ('queued', 'running'):
                 return detail
             time.sleep(.05)
         raise AssertionError('console job did not finish')

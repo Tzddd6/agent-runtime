@@ -108,6 +108,7 @@ const TOOLS: &[&str] = &[
     "python.syntax",
     "project.test",
     "project.patch_check",
+    "project.verify_group",
     "project.apply_edits",
     "file.read",
     "file.write",
@@ -1533,6 +1534,7 @@ pub fn is_isolated_tool(name: &str) -> bool {
             | "math.calculate"
             | "project.test"
             | "project.patch_check"
+            | "project.verify_group"
             | "runtime.load"
             | "web.fetch"
     )
@@ -1904,6 +1906,20 @@ fn tool(kernel: &mut KernelServices, data: &Value, user: &str, agent: &str) -> V
                 match crate::python_syntax::inspect(source) {
                     Ok(result) => result,
                     Err(()) => return error(500, "invalid Python syntax"),
+                }
+            }
+            "project.verify_group" => {
+                let (Some(project), Some(index), Some(version)) = (
+                    args["project"].as_str(),
+                    args["group"].as_u64().and_then(|v| usize::try_from(v).ok()),
+                    args["input_version"].as_str(),
+                ) else {
+                    return error(400, "project, group and input_version are required");
+                };
+                match crate::engineering::run_verify_group(project, &args["files"], index, version)
+                {
+                    Ok(result) => result,
+                    Err(detail) => return error(400, &detail),
                 }
             }
             "project.test" | "project.patch_check" | "project.apply_edits" => {

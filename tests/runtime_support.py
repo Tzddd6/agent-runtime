@@ -15,8 +15,8 @@ BIN = ROOT / "target" / "release" / "rust-runtime"
 
 
 @contextmanager
-def rust_server(directory, environment=None):
-    with subprocess.Popen([BIN, "serve", "0", "--state", directory],
+def rust_server(directory, environment=None, *, binary=BIN):
+    with subprocess.Popen([binary, "serve", "0", "--state", directory],
                           stderr=subprocess.PIPE, text=True, env=environment) as process:
         try:
             line = process.stderr.readline()

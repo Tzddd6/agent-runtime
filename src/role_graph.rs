@@ -1,7 +1,7 @@
 use rust_runtime::{
     AgentRegistry, BatchReport, Config, ContextStore, Node, Operation, Resources, Result,
     SharedDispatch, SharedExecution, Store, TaskAttempt, TaskError, TaskOptions, Workflow,
-    execute_shared_with_attempts,
+    WorkflowOptions, execute_shared_with_options,
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 pub struct RoleGraph<'a> {
     pub id: &'a str,
     pub dispatch: &'a Arc<SharedDispatch>,
+    pub deadline: Option<std::time::Instant>,
     pub contexts: &'a Mutex<ContextStore>,
     pub agents: &'a AgentRegistry,
     pub checkpoint: Option<Checkpoint<'a>>,
@@ -35,7 +36,7 @@ impl RoleGraph<'_> {
         observe: &dyn Fn(Value),
         handler: impl Fn(TaskAttempt<'_>) -> std::result::Result<Value, TaskError> + Sync,
     ) -> Result<BatchReport> {
-        execute_shared_with_attempts(
+        execute_shared_with_options(
             vec![Workflow {
                 id: self.id.to_owned(),
                 arrival_ms: 0,
@@ -51,6 +52,10 @@ impl RoleGraph<'_> {
                 observe: Some(observe),
             },
             self.agents,
+            WorkflowOptions {
+                deadline: self.deadline,
+                ..Default::default()
+            },
             handler,
         )
     }

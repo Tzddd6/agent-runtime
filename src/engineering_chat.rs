@@ -1,5 +1,6 @@
 use crate::conversation::{ModelTurn, Query};
 use crate::role_graph::{self, RoleGraph};
+use rust_runtime::engineering::VERIFY_GROUP_IDS;
 use rust_runtime::{
     Config, KernelServices, Node, Operation, QueryRequest, Resources, State, TaskAttempt, TaskError,
 };
@@ -19,6 +20,29 @@ fn check_node(project: &str, source: Option<&Value>, agent: &str) -> Result<Node
     if let Some(source) = source {
         parameters["source"] = source.clone();
     }
+    engineering_tool_node(agent, name, parameters)
+}
+
+fn group_node(
+    project: &str,
+    files: &Value,
+    agent: &str,
+    group: usize,
+    version: &str,
+) -> Result<Node, String> {
+    engineering_tool_node(
+        agent,
+        "project.verify_group",
+        rust_runtime::engineering::group_parameters(
+            project,
+            &rust_runtime::engineering::validate_candidate(project, files)?,
+            group,
+            version,
+        ),
+    )
+}
+
+fn engineering_tool_node(agent: &str, name: &str, parameters: Value) -> Result<Node, String> {
     serde_json::from_value(json!({"id":"engineering-check","agent":agent,
         "resources":Resources { cpu_milli:500, memory_bytes:128*1024*1024, pids:8 },
         "operation":{"type":"syscall","query_type":"tool","query_data":{"tool_calls":[{"name":name,"parameters":parameters}]}}}))
@@ -136,6 +160,10 @@ pub fn run(
         serde_json::from_str(include_str!("../assets/engineering-projects.json"))
             .expect("valid manifests");
     let manifest = manifests.get(project).ok_or("unknown controlled project")?;
+    let segmented = value["segmented_verification"] == true;
+    if segmented && manifest["multi_file"] != true {
+        return Err("segmented verification requires a controlled multi-file project".into());
+    }
     let conversation = value["conversation_id"]
         .as_str()
         .ok_or("missing conversation")?;
@@ -168,7 +196,7 @@ pub fn run(
         workers: Mutex::new(Vec::new()),
         turn: ModelTurn::new(value, &roles["patcher"], model, query),
     };
-    let nodes = engineering_nodes(&roles, &version, interrupt);
+    let nodes = engineering_nodes(&roles, &version, interrupt, segmented);
     let config = engineering_config(interrupt);
     let observer = Mutex::new(observer);
     let emit = |event| (observer.lock().expect("engineering observer"))(engineering_event(event));
@@ -241,7 +269,12 @@ pub fn run(
             .ok_or("missing verified source digest")?;
         let verification_workers = workers
             .iter()
-            .filter(|worker| worker["operation"] == "project.patch_check")
+            .filter(|worker| {
+                matches!(
+                    worker["operation"].as_str(),
+                    Some("project.patch_check" | "project.verify_group")
+                )
+            })
             .cloned()
             .collect();
         let mut outcome = finish(
@@ -267,7 +300,7 @@ pub fn run(
     let saved = json!({"workflow_id":job,"states":states,"results":results,
         "context_refs":report.context_refs,"events":events});
     if let Some(worker) = rust_runtime::engineering::interrupted_worker(&saved, &job) {
-        let checkpoint = json!({"project":project,"input_version":version,"saved":saved,"graph_id":graph.id,
+        let checkpoint = json!({"project":project,"input_version":version,"segmented_verification":segmented,"saved":saved,"graph_id":graph.id,
             "model":model,"worker":worker,"worker_receipts":workers,"attachment_sha256":attachments.fingerprint()});
         let mut result = json!({"request_id":request_id,"job_id":job,"mode":"engineering",
             "status":"interrupted","answer":"验证进程已在执行前中断并回收，可以从原补丁恢复。",
@@ -323,12 +356,31 @@ fn engineering_node(id: &str, agent: &str, dependencies: &[&str], version: &str)
     )
 }
 
-fn engineering_nodes(roles: &BTreeMap<&str, String>, version: &str, interrupt: bool) -> Vec<Node> {
+fn engineering_nodes(
+    roles: &BTreeMap<&str, String>,
+    version: &str,
+    interrupt: bool,
+    segmented: bool,
+) -> Vec<Node> {
     let node =
         |id, role, dependencies: &[&str]| engineering_node(id, &roles[role], dependencies, version);
     let mut verify = node("verify", "tester", &["patch"]);
     if let Operation::Task { options, .. } = &mut verify.operation {
         options.recover_after_interrupt = interrupt;
+    }
+    let mut groups = Vec::new();
+    if segmented {
+        // The last group runs in verify, so its worker receipt also binds resume to the candidate.
+        for (index, id) in VERIFY_GROUP_IDS[..3].iter().enumerate() {
+            let mut group = node(id, "tester", &["patch"]);
+            if index > 0 {
+                group
+                    .depends_on
+                    .push(VERIFY_GROUP_IDS[index - 1].to_string());
+            }
+            groups.push(group);
+            verify.depends_on.push(id.to_string());
+        }
     }
     let mut nodes = vec![
         node("inspect", "analyst", &[]),
@@ -339,6 +391,7 @@ fn engineering_nodes(roles: &BTreeMap<&str, String>, version: &str, interrupt: b
         node("review", "reviewer", &["verify"]),
         node("answer", "reviewer", &["review"]),
     ];
+    nodes.splice(4..4, groups);
     if roles.contains_key("audit") {
         let audit = node("static_audit", "audit", &["inspect"]);
         if interrupt {
@@ -404,6 +457,23 @@ impl EngineeringRun<'_> {
                 })
                 .map_err(TaskError::Failed)
             }
+            id if VERIFY_GROUP_IDS[..3].contains(&id) => (|| {
+                let index = VERIFY_GROUP_IDS
+                    .iter()
+                    .position(|name| *name == id)
+                    .ok_or("unknown group")?;
+                let node = group_node(
+                    self.project,
+                    &upstream["patch"]["files"],
+                    &roles["tester"],
+                    index,
+                    self.version,
+                )?;
+                let (result, worker) = check(self.kernel, &node, false, true)?;
+                self.record_worker(worker)?;
+                result.ok_or_else(|| "missing verification group".into())
+            })()
+            .map_err(TaskError::Failed),
             "verify" | "verify_round_2" => self.verify(task, roles),
             "review" => review(
                 self.project,
@@ -568,8 +638,13 @@ impl EngineeringRun<'_> {
             &patch["source"]
         };
         let interrupt = !retry && self.value["interrupt_verification"] == true;
-        let node =
-            check_node(self.project, Some(source), &roles["tester"]).map_err(TaskError::Failed)?;
+        let segmented = !retry && self.value["segmented_verification"] == true;
+        let node = if segmented {
+            group_node(self.project, source, &roles["tester"], 3, self.version)
+        } else {
+            check_node(self.project, Some(source), &roles["tester"])
+        }
+        .map_err(TaskError::Failed)?;
         let (checked, worker) =
             check(self.kernel, &node, interrupt, true).map_err(TaskError::Failed)?;
         if interrupt {
@@ -585,6 +660,16 @@ impl EngineeringRun<'_> {
         self.record_worker(worker).map_err(TaskError::Failed)?;
         let mut checked =
             checked.ok_or_else(|| TaskError::Failed("missing verification result".into()))?;
+        if segmented {
+            checked = assemble_segments(
+                self.project,
+                source,
+                self.version,
+                task.dependencies,
+                &checked,
+            )
+            .map_err(TaskError::Failed)?;
+        }
         if checked["source_sha256"] != patch["model_receipt"]["candidate_sha256"] {
             return Err(TaskError::Failed(
                 "verified source differs from candidate".into(),
@@ -603,6 +688,25 @@ impl EngineeringRun<'_> {
         }
         Ok(checked)
     }
+}
+
+fn assemble_segments(
+    project: &str,
+    files: &Value,
+    version: &str,
+    dependencies: &BTreeMap<String, Value>,
+    last: &Value,
+) -> Result<Value, String> {
+    let mut groups = Vec::new();
+    for id in &VERIFY_GROUP_IDS[..3] {
+        groups.push(
+            dependencies
+                .get(*id)
+                .ok_or("missing committed verification group")?,
+        );
+    }
+    groups.push(last);
+    rust_runtime::engineering::assemble_verify_groups(project, files, &groups, version)
 }
 
 fn review(project: &str, checked: &Value) -> Result<Value, String> {
@@ -670,7 +774,7 @@ fn finish(
         .map(|event| event["state"].clone());
     let failed_audit = audit.as_ref().is_some_and(|state| state == "failed");
     let saved = json!({"workflow_id":job,"events":events});
-    let evidence = rust_runtime::engineering::delivery_evidence(
+    let mut evidence = rust_runtime::engineering::delivery_evidence(
         &saved,
         version,
         source_sha,
@@ -678,6 +782,13 @@ fn finish(
         &json!(workers),
         resume_calls,
     )?;
+    if let Some(groups) = checked.get("verification_groups") {
+        evidence["verification_groups"] = groups.clone();
+        evidence["verified_result_sha256"] = json!(format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(checked).map_err(|error| error.to_string())?)
+        ));
+    }
     let (archive, metadata) = rust_runtime::delivery::build(checked, job, Some(&evidence))?;
     let verified = rust_runtime::delivery::verify(&archive, source_sha, multi)?;
     if verified["execution_evidence"] != evidence {
@@ -857,7 +968,55 @@ pub fn resume(
     } else {
         &stored["source"]
     };
-    let mut node = check_node(project, Some(source), &tester)?;
+    let segmented = checkpoint["segmented_verification"] == true;
+    if segmented && (imported || !multi || checkpoint["graph_id"].as_str().is_none()) {
+        return Err("invalid segmented checkpoint".into());
+    }
+    let mut node = if segmented {
+        let receipt_list = checkpoint["worker_receipts"]
+            .as_array()
+            .ok_or("missing verification workers")?;
+        let groups: Vec<_> = receipt_list
+            .iter()
+            .filter(|w| w["operation"] != "project.test")
+            .collect();
+        let mut hashes = Vec::new();
+        for id in &VERIFY_GROUP_IDS[..3] {
+            let result = saved["results"]
+                .get(*id)
+                .ok_or("missing committed verification result")?;
+            let hash = format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(result).map_err(|e| e.to_string())?)
+            );
+            let completed = saved["events"]
+                .as_array()
+                .ok_or("missing verification events")?
+                .iter()
+                .find(|event| event["task_id"] == *id && event["state"] == "succeeded")
+                .ok_or("missing completed verifier group")?;
+            if saved["states"][*id] != "succeeded" || completed["result_sha256"] != hash {
+                return Err("committed verifier group mismatch".into());
+            }
+            hashes.push(json!(hash));
+        }
+        let files = rust_runtime::engineering::validate_candidate(project, source)?;
+        rust_runtime::delivery::check_group_receipts(
+            project,
+            &files,
+            &version,
+            &groups,
+            &hashes,
+            &tester,
+            rust_runtime::delivery::GroupPhase::Interrupted,
+        )?;
+        if groups.last().copied() != Some(&first) {
+            return Err("interrupted group receipt mismatch".into());
+        }
+        group_node(project, source, &tester, 3, &version)?
+    } else {
+        check_node(project, Some(source), &tester)?
+    };
     if imported {
         let mut python = json!({"project":project,"source":stored["source"]});
         if multi {
@@ -883,10 +1042,16 @@ pub fn resume(
     if receipt["model"] != model {
         return Err("model identity mismatch".into());
     }
-    let verify = |admitted| {
+    let verify = |admitted, dependencies: &BTreeMap<String, Value>| {
         let (checked, second) = check(kernel, &node, false, admitted)?;
         let checked = checked.ok_or("missing verification result")?;
-        if second["parameters_sha256"] != first["parameters_sha256"]
+        let checked = if segmented {
+            assemble_segments(project, source, &version, dependencies, &checked)?
+        } else {
+            checked
+        };
+        if second["operation"] != first["operation"]
+            || second["parameters_sha256"] != first["parameters_sha256"]
             || second["returncode"] != 0
             || second["reclaimed"] != true
             || checked["source_sha256"] != source_sha
@@ -906,7 +1071,7 @@ pub fn resume(
             job,
             value["include_audit_branch"] == true || value["simulate_audit_failure"] == true,
         );
-        let nodes = engineering_nodes(&roles, &version, true);
+        let nodes = engineering_nodes(&roles, &version, true, segmented);
         let observer = Mutex::new(observer);
         let emit =
             |event| (observer.lock().expect("engineering observer"))(engineering_event(event));
@@ -917,8 +1082,8 @@ pub fn resume(
                     "verify"
                         if task.attempt == 2 && task.dependencies.get("patch") == Some(&stored) =>
                     {
-                        let (checked, second) =
-                            verify(true).map_err(TaskError::NeedsReconciliation)?;
+                        let (checked, second) = verify(true, task.dependencies)
+                            .map_err(TaskError::NeedsReconciliation)?;
                         *worker.lock().map_err(|_| {
                             TaskError::NeedsReconciliation(
                                 "verification receipt unavailable".into(),
@@ -974,7 +1139,7 @@ pub fn resume(
             json!({"task_id":"verify","agent":tester,"state":"running",
             "attempt":2,"depends_on":["patch"],"input_refs":{"patch":patch_ref}}),
         );
-        let (checked, second) = verify(false)?;
+        let (checked, second) = verify(false, &BTreeMap::new())?;
         track(
             &mut events,
             observer,
@@ -1011,7 +1176,15 @@ pub fn resume(
         multi,
         model,
         events,
-        vec![first, second],
+        if segmented {
+            workers
+                .iter()
+                .filter(|worker| worker["operation"] == "project.verify_group")
+                .cloned()
+                .collect()
+        } else {
+            vec![first, second]
+        },
         json!({"patch":receipt}),
         Some(0),
         true,

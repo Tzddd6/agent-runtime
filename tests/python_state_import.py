@@ -158,7 +158,7 @@ def wait_job(read):
     until = time.monotonic() + 25
     while time.monotonic() < until:
         job = read()
-        if job['status'] != 'running':
+        if job['status'] not in ('queued', 'running'):
             return job
         time.sleep(.05)
     raise AssertionError('job did not finish')

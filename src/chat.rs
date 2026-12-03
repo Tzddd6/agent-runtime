@@ -39,6 +39,17 @@ impl ChatStore {
                 [],
             )?;
         }
+        let has_queue_flag: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('turns') WHERE name='queue_owned')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_queue_flag {
+            db.execute(
+                "ALTER TABLE turns ADD COLUMN queue_owned INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         Self::mark_unfinished(&mut db)?;
         Ok(Self { db, _lock: lock })
     }
@@ -102,7 +113,7 @@ impl ChatStore {
         Ok(())
     }
 
-    pub fn begin(&mut self, value: &Value) -> Result<Option<Value>> {
+    pub fn begin(&mut self, value: &Value, isolated_job: bool) -> Result<Option<Value>> {
         let (conversation, request, signature) = Self::intent(value)?;
         let tx = self
             .db
@@ -110,9 +121,11 @@ impl ChatStore {
         if let Some(previous) = Self::matching_turn(&tx, conversation, request, &signature)? {
             return Ok(Some(previous));
         }
+        // Queued engineering jobs have private, server-assigned conversation IDs.
+        // Never overlap turns in the same conversation.
         let active: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM turns WHERE status='running')",
-            [],
+            "SELECT EXISTS(SELECT 1 FROM turns WHERE status='running' AND (?=0 OR conversation_id=?))",
+            params![isolated_job,conversation],
             |row| row.get(0),
         )?;
         if active {
@@ -126,9 +139,9 @@ impl ChatStore {
         if count >= 100 {
             return Err("conversation turn limit reached".into());
         }
-        if count == 0 {
+        if count == 0 && !isolated_job {
             let conversations: i64 = tx.query_row(
-                "SELECT count(DISTINCT conversation_id) FROM turns",
+                "SELECT count(DISTINCT conversation_id) FROM turns WHERE queue_owned=0",
                 [],
                 |row| row.get(0),
             )?;
@@ -137,8 +150,8 @@ impl ChatStore {
             }
         }
         tx.execute(
-            "INSERT INTO turns(conversation_id,request_id,signature,status,created) VALUES(?,?,?,'running',?)",
-            params![conversation, request, signature, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs_f64()],
+            "INSERT INTO turns(conversation_id,request_id,signature,status,created,queue_owned) VALUES(?,?,?,'running',?,?)",
+            params![conversation, request, signature, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs_f64(),isolated_job],
         )?;
         tx.commit()?;
         Ok(None)
@@ -521,6 +534,9 @@ impl ChatStore {
 fn canonical_intent(mut value: Value) -> Value {
     if let Some(fields) = value.as_object_mut() {
         fields.remove("stream");
+        if fields.get("segmented_verification") == Some(&Value::Bool(false)) {
+            fields.remove("segmented_verification");
+        }
         for (name, default) in [
             ("mode", json!("auto")),
             ("project", json!("pricing")),
@@ -550,7 +566,8 @@ fn same_imported_intent(saved: &str, signature: &str, result: Option<&str>) -> R
         .map(serde_json::from_str)
         .transpose()?
         .unwrap_or_default();
-    Ok(saved["prompt"] == request["prompt"]
+    Ok(request["segmented_verification"] != true
+        && saved["prompt"] == request["prompt"]
         && saved["mode"] == request["mode"]
         && saved["project"] == request["project"].as_str().unwrap_or("pricing")
         && saved["attachments"]

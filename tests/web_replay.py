@@ -31,7 +31,7 @@ def wait_finished(address, job_id):
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         job = rpc(address, '/api/jobs/' + job_id)
-        if job['status'] != 'running':
+        if job['status'] not in ('queued', 'running'):
             return job
         time.sleep(.02)
     raise AssertionError(f'Job {job_id} remained running')

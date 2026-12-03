@@ -52,6 +52,9 @@ struct Runtime {
     ipc: Arc<CoreIpc>,
     jobs: Arc<Mutex<crate::jobs::Jobs>>,
     job_retirement: Arc<Mutex<()>>,
+    engineering_slots: usize,
+    engineering_waiting: usize,
+    job_progress: Arc<tokio::sync::Notify>,
     database: Arc<Mutex<RuntimeDatabase>>,
     provider_slots: Arc<Semaphore>,
     worker_slots: Arc<Semaphore>,
@@ -294,7 +297,9 @@ fn job_task(
     }
     record_job_event(runtime, id, event);
     match result {
-        Ok((output, reference)) => json!({"status":state,"results":{task:output},"context_refs":{task:reference}}),
+        Ok((output, reference)) => {
+            json!({"status":state,"results":{task:output},"context_refs":{task:reference}})
+        }
         Err(detail) => json!({"status":state,"error":detail.to_string()}),
     }
 }
@@ -356,6 +361,10 @@ fn finish_console_job(runtime: &Runtime, id: &str, mut result: Value, deadline_m
     }
     drop(jobs);
     retire_console_jobs(runtime);
+    if let Err(error) = dispatch_engineering(runtime) {
+        eprintln!("could not dispatch a queued engineering job: {error}");
+    }
+    runtime.job_progress.notify_one();
 }
 
 fn retire_console_jobs(runtime: &Runtime) {
@@ -555,7 +564,7 @@ async fn job_events(
                     return;
                 }
             }
-            if last_page && status != "running" {
+            if last_page && !matches!(status.as_str(), "running" | "queued") {
                 let end = axum::response::sse::Event::default()
                     .event("finished")
                     .data(json!({"status":status}).to_string());
@@ -595,7 +604,9 @@ async fn job_retention(
         .as_deref()
     {
         None => return Err(error(StatusCode::NOT_FOUND, "运行不存在")),
-        Some("running") => return Err(error(StatusCode::CONFLICT, "任务结束后可以修改保留标记")),
+        Some("running" | "queued") => {
+            return Err(error(StatusCode::CONFLICT, "任务结束后可以修改保留标记"));
+        }
         Some(_) => jobs
             .pin(&id, pinned)
             .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e))?,
@@ -616,6 +627,7 @@ async fn job_retention(
 
 async fn submit_job(
     State(runtime): State<Runtime>,
+    headers: HeaderMap,
     input: std::result::Result<Json<Value>, JsonRejection>,
 ) -> std::result::Result<(StatusCode, Json<Value>), ApiError> {
     let value = checked_json(input)?;
@@ -651,6 +663,20 @@ async fn submit_job(
         .filter(|s| s.chars().count() <= 4000)
         .ok_or_else(|| error(StatusCode::BAD_REQUEST, "文本最多 4000 字"))?
         .to_owned();
+    let supports_groups = preset == "engineering"
+        && matches!(
+            value["project"].as_str(),
+            Some("order_service" | "order-service" | "json_pointer")
+        );
+    if value
+        .get("segmented_verification")
+        .is_some_and(|flag| !flag.is_boolean() || (flag == true && !supports_groups))
+    {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "segmented_verification requires a supported engineering project",
+        ));
+    }
     let concurrent = matches!(preset.as_str(), "document" | "resources");
     let deadline = if value["deadline_ms"].is_null() {
         None
@@ -658,7 +684,7 @@ async fn submit_job(
         Some(
             value["deadline_ms"]
                 .as_u64()
-                .filter(|n| concurrent && (50..=300_000).contains(n))
+                .filter(|n| (concurrent || preset == "engineering") && (50..=300_000).contains(n))
                 .ok_or_else(|| {
                     error(
                         StatusCode::BAD_REQUEST,
@@ -667,9 +693,51 @@ async fn submit_job(
                 })?,
         )
     };
-    if matches!(preset.as_str(), "llm" | "team" | "engineering")
-        && value["deterministic_stub"] != true
-    {
+    if preset == "engineering" {
+        let key = headers
+            .get("idempotency-key")
+            .map(|key| {
+                key.to_str()
+                    .ok()
+                    .filter(|key| {
+                        !key.is_empty()
+                            && key.len() <= 128
+                            && key.bytes().all(|b| b.is_ascii_graphic())
+                    })
+                    .ok_or_else(|| error(StatusCode::BAD_REQUEST, "invalid Idempotency-Key"))
+            })
+            .transpose()?;
+        if value["deterministic_stub"] != true {
+            if let Some(key) = key {
+                let prior = runtime
+                    .jobs
+                    .lock()
+                    .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "jobs unavailable"))?
+                    .previous_engineering(&value, key)
+                    .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+                if let Some(previous) = prior {
+                    return admission_response(previous);
+                }
+            }
+            active_model(&runtime).await?;
+        }
+        let admission = runtime
+            .jobs
+            .lock()
+            .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "jobs unavailable"))?
+            .admit_engineering(
+                &value,
+                key,
+                runtime.engineering_slots,
+                runtime.engineering_waiting,
+            )
+            .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let response = admission_response(admission)?;
+        dispatch_engineering(&runtime).map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        retire_console_jobs(&runtime);
+        return Ok(response);
+    }
+    if matches!(preset.as_str(), "llm" | "team") && value["deterministic_stub"] != true {
         active_model(&runtime).await?;
     }
     let id = {
@@ -677,21 +745,9 @@ async fn submit_job(
             .jobs
             .lock()
             .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "jobs unavailable"))?;
-        let jobs_view = jobs
-            .list()
-            .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        let active: Vec<_> = jobs_view
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|job| job["status"] == "running")
-            .collect();
-        if !active.is_empty()
-            && (active.len() >= 2
-                || !concurrent
-                || active
-                    .iter()
-                    .any(|job| !matches!(job["preset"].as_str(), Some("document" | "resources"))))
+        if !jobs
+            .can_start_console(concurrent)
+            .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e))?
         {
             return Err(error(StatusCode::CONFLICT, "请等待当前任务结束"));
         }
@@ -725,6 +781,54 @@ async fn submit_job(
         finish_console_job(&runtime, &job_id, result, deadline_met);
     });
     Ok((StatusCode::ACCEPTED, Json(json!({"id":id}))))
+}
+
+fn admission_response(
+    admission: crate::jobs::Admission,
+) -> std::result::Result<(StatusCode, Json<Value>), ApiError> {
+    use crate::jobs::Admission;
+    match admission {
+        Admission::Accepted(id) => Ok((StatusCode::ACCEPTED, Json(json!({"id":id})))),
+        Admission::Full => Err(error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "engineering queue is full",
+        )),
+        Admission::Conflict => Err(error(
+            StatusCode::CONFLICT,
+            "Idempotency-Key already used with different input",
+        )),
+        Admission::Retired => Err(error(StatusCode::GONE, "job history has been retired")),
+    }
+}
+
+// Each claim persists the running transition before execution. A hard restart only
+// re-dispatches never-started jobs; claimed jobs go through normal reconciliation.
+fn dispatch_engineering(runtime: &Runtime) -> Result<()> {
+    loop {
+        let next = runtime
+            .jobs
+            .lock()
+            .map_err(|_| "jobs unavailable")?
+            .claim_engineering(runtime.engineering_slots)?;
+        let Some((id, input)) = next else {
+            return Ok(());
+        };
+        let runtime = runtime.clone();
+        tokio::spawn(async move {
+            let job_id = id.clone();
+            let runner = runtime.clone();
+            let result = tokio::spawn(async move {
+                let prompt = input["prompt"].as_str().unwrap_or("").to_owned();
+                let workers = input["workers"].as_u64().unwrap_or(2);
+                execute_job(runner, &job_id, "engineering", &prompt, workers, None, input).await
+            })
+            .await
+            .unwrap_or_else(|_| {
+                json!({"status":"needs_reconciliation","error":"engineering runner terminated unexpectedly"})
+            });
+            finish_console_job(&runtime, &id, result, None);
+        });
+    }
 }
 
 async fn execute_job(
@@ -1073,14 +1177,17 @@ fn terminate_agent_resources(runtime: &Runtime, agent: &str) -> Result<Value> {
     let ipc = &runtime.ipc;
     let mut mailbox = ipc.mailbox.lock().map_err(|_| "IPC unavailable")?;
     let discarded_messages = mailbox.terminate_recipient(agent);
-    let reclaimed_contexts = ipc.contexts
+    let reclaimed_contexts = ipc
+        .contexts
         .lock()
         .map_err(|_| "context store unavailable")?
         .release_agent(agent)?;
     isolated?;
     let resident_worker_reclaimed = resident?;
-    Ok(json!({"resident_worker_reclaimed":resident_worker_reclaimed,
-        "discarded_messages":discarded_messages,"reclaimed_contexts":reclaimed_contexts}))
+    Ok(
+        json!({"resident_worker_reclaimed":resident_worker_reclaimed,
+        "discarded_messages":discarded_messages,"reclaimed_contexts":reclaimed_contexts}),
+    )
 }
 
 async fn ipc_operation(
@@ -1488,9 +1595,9 @@ fn run_kernel_request(
     let kernel = &runtime.kernel;
     if !is_provider_request(&request) {
         let observe = request.query_type.eq_ignore_ascii_case("tool")
-            && request.query_data["tool_calls"].as_array().is_some_and(|calls| {
-                calls.iter().any(|call| call["name"] == "runtime.observe")
-            });
+            && request.query_data["tool_calls"]
+                .as_array()
+                .is_some_and(|calls| calls.iter().any(|call| call["name"] == "runtime.observe"));
         let mut output = {
             let mut kernel = kernel.lock().map_err(|_| "kernel unavailable")?;
             if admitted {
@@ -1502,7 +1609,10 @@ fn run_kernel_request(
         if observe && output["response"]["error"].is_null() {
             let result = &mut output["response"]["response_message"];
             if let Some(rows) = result.as_array_mut() {
-                for row in rows.iter_mut().filter(|row| row["tool"] == "runtime.observe") {
+                for row in rows
+                    .iter_mut()
+                    .filter(|row| row["tool"] == "runtime.observe")
+                {
                     include_runtime_status(runtime, &mut row["result"])?;
                 }
             } else {
@@ -1753,7 +1863,10 @@ async fn kernel_status(
     Ok(Json(status))
 }
 
-fn include_runtime_status(runtime: &Runtime, status: &mut Value) -> std::result::Result<(), &'static str> {
+fn include_runtime_status(
+    runtime: &Runtime,
+    status: &mut Value,
+) -> std::result::Result<(), &'static str> {
     status["scheduler_policy"] = json!(if runtime.round_robin.is_some() {
         "rr"
     } else {
@@ -2003,9 +2116,10 @@ async fn model_profile_operation(
                 .map(Json)
                 .map_err(model_service_error);
         }
-        let _profile_change = runtime.conversation_profiles.try_write().map_err(|_| {
-            error(StatusCode::CONFLICT, "请等待当前对话结束后再修改模型配置")
-        })?;
+        let _profile_change = runtime
+            .conversation_profiles
+            .try_write()
+            .map_err(|_| error(StatusCode::CONFLICT, "请等待当前对话结束后再修改模型配置"))?;
         let mut kernel = runtime
             .kernel
             .try_lock()
@@ -2215,6 +2329,15 @@ async fn conversation_response(
     if let Some(input) = value.as_object_mut() {
         input.entry("mode").or_insert_with(|| json!("auto"));
     }
+    let scheduling_deadline = match &job_id {
+        Some(id) if value["mode"] == "engineering" => runtime
+            .jobs
+            .lock()
+            .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "jobs unavailable"))?
+            .scheduling_deadline(id)
+            .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e))?,
+        _ => None,
+    };
     let wants_stream = value["stream"] == true;
     let existing = runtime
         .chat
@@ -2259,7 +2382,7 @@ async fn conversation_response(
             .lock()
             .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "chat unavailable"))?;
         if let Some(duplicate) = chat
-            .begin(&value)
+            .begin(&value, job_id.is_some() && value["mode"] == "engineering")
             .map_err(|e| error(StatusCode::BAD_REQUEST, e))?
         {
             return prior_turn(duplicate, wants_stream);
@@ -2329,6 +2452,7 @@ async fn conversation_response(
             .unwrap_or_else(|| conversation_job_id(&value));
         let roles = crate::role_graph::RoleGraph {
             id: &graph_id,
+            deadline: scheduling_deadline,
             dispatch: &runtime.dispatch,
             contexts: &runtime.workflow_contexts,
             agents: &runtime.agents,
@@ -2706,7 +2830,10 @@ fn console_job_record(runtime: &Runtime, id: &str) -> std::result::Result<Option
         .jobs
         .lock()
         .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "jobs unavailable"))?;
-    if jobs.is_retiring(id).map_err(|detail| error(StatusCode::INTERNAL_SERVER_ERROR, detail))? {
+    if jobs
+        .is_retiring(id)
+        .map_err(|detail| error(StatusCode::INTERNAL_SERVER_ERROR, detail))?
+    {
         return Err(error(StatusCode::NOT_FOUND, "运行不存在"));
     }
     jobs.detail(id)
@@ -2722,7 +2849,7 @@ async fn engineering_resume(
         .clone()
         .ok_or_else(|| error(StatusCode::CONFLICT, "persistent state is required"))?;
     let profile_guard = runtime.conversation_profiles.clone().read_owned().await;
-    let (id, job, record, value, checkpoint, created) = {
+    let (id, job, record, value, checkpoint, created, scheduling_deadline) = {
         let jobs = runtime
             .jobs
             .lock()
@@ -2736,6 +2863,7 @@ async fn engineering_resume(
             .map_err(job_error)?
             .unwrap_or(id);
         let record = jobs.detail(&id).map_err(job_error)?;
+        let deadline = jobs.scheduling_deadline(&id).map_err(job_error)?;
         if record.is_none() && id.len() != 64 {
             return Err(error(StatusCode::NOT_FOUND, "运行不存在"));
         }
@@ -2775,7 +2903,7 @@ async fn engineering_resume(
                 .map_err(|detail| error(StatusCode::INTERNAL_SERVER_ERROR, detail))?;
             return Err(error(StatusCode::CONFLICT, detail));
         }
-        (id, job, record, value, checkpoint, created)
+        (id, job, record, value, checkpoint, created, deadline)
     };
     let console_id = (record.is_some() && id.len() == 32).then(|| id.clone());
     let notifier = runtime.clone();
@@ -2790,14 +2918,19 @@ async fn engineering_resume(
         let route = record.as_ref().map(|record| record["model_route"].clone()).filter(|route| !route.is_null())
             .unwrap_or_else(|| json!({"kind":if checkpoint["model"]=="mock-aios-core" {"stub"} else {"provider"},"model":checkpoint["model"]}));
         let execution = (|| {
-            runtime.chat.lock().map_err(|_| "chat unavailable")?
-                .begin_resume_execution(&job).map_err(|error| error.to_string())?;
+            runtime
+                .chat
+                .lock()
+                .map_err(|_| "chat unavailable")?
+                .begin_resume_execution(&job)
+                .map_err(|error| error.to_string())?;
             let attachments = load_attachments(&runtime, &value).map_err(|e| e.to_string())?;
             if json!(attachments.fingerprint()) != checkpoint["attachment_sha256"] {
                 return Err("attachment context changed".into());
             }
             let roles = crate::role_graph::RoleGraph {
                 id: &id,
+                deadline: scheduling_deadline,
                 dispatch: &runtime.dispatch,
                 contexts: &runtime.workflow_contexts,
                 agents: &runtime.agents,
@@ -2921,6 +3054,18 @@ async fn loopback_only(
     response
 }
 
+fn queue_limit(name: &str, default: usize, min: usize, max: usize) -> Result<usize> {
+    match std::env::var(name) {
+        Ok(raw) => raw
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (min..=max).contains(n))
+            .ok_or_else(|| format!("{name} must be between {min} and {max}").into()),
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub fn serve(port: u16, store_dir: Option<PathBuf>) -> Result<()> {
     let _worker_root = crate::worker::recover_root()?;
     let _worker_scratch = crate::worker::setup_scratch(store_dir.as_deref())?;
@@ -3008,6 +3153,9 @@ pub fn serve(port: u16, store_dir: Option<PathBuf>) -> Result<()> {
             }),
             jobs: Arc::new(Mutex::new(jobs)),
             job_retirement: Arc::default(),
+            engineering_slots: queue_limit("AIOS_ENGINEERING_SLOTS", 2, 1, 16)?,
+            engineering_waiting: queue_limit("AIOS_ENGINEERING_QUEUE_LIMIT", 16, 0, 256)?,
+            job_progress: Arc::default(),
             database: Arc::new(Mutex::new(RuntimeDatabase::open(store_dir.as_deref())?)),
             provider_slots: Arc::new(Semaphore::new(16)),
             worker_slots: Arc::new(Semaphore::new(16)),
@@ -3031,6 +3179,8 @@ pub fn serve(port: u16, store_dir: Option<PathBuf>) -> Result<()> {
             port: listener.local_addr()?.port(),
         };
         retire_console_jobs(&state);
+        dispatch_engineering(&state)?;
+        let draining = state.clone();
         let workers = Arc::downgrade(&state.resident_workers);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
@@ -3131,9 +3281,31 @@ pub fn serve(port: u16, store_dir: Option<PathBuf>) -> Result<()> {
         );
         axum::serve(listener, app)
             .with_graceful_shutdown(async {
+                #[cfg(unix)]
+                {
+                    let mut term =
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                            .expect("could not install termination signal handler");
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {},
+                        _ = term.recv() => {},
+                    }
+                }
+                #[cfg(not(unix))]
                 let _ = tokio::signal::ctrl_c().await;
             })
             .await?;
+        // All submitted requests are now accounted for. Drain accepted work on
+        // graceful shutdown, including when the service uses an in-memory store.
+        while draining
+            .jobs
+            .lock()
+            .map_err(|_| "jobs unavailable")?
+            .unfinished_console_jobs()?
+        {
+            dispatch_engineering(&draining)?;
+            draining.job_progress.notified().await;
+        }
         Ok(())
     })
 }

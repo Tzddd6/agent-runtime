@@ -23,7 +23,7 @@
   };
 
   const STATUS_LABELS = {
-    running: "运行中", succeeded: "完成", failed: "失败", completed_with_failures: "有分支失败",
+    queued: "排队中", running: "运行中", succeeded: "完成", failed: "失败", completed_with_failures: "有分支失败",
     interrupted: "已中断", needs_reconciliation: "待核对"
   };
 
@@ -165,7 +165,7 @@
     resume.style.display = detail.status === "interrupted" && detail.recovery_available ? "" : "none";
     resume.dataset.jobId = detail.id;
     const pin = document.getElementById("pinJobBtn");
-    pin.style.display = detail.status === "running" ? "none" : "";
+    pin.style.display = ["queued","running"].includes(detail.status) ? "none" : "";
     pin.textContent = detail.pinned ? "取消保留" : "保留记录";
     pin.setAttribute("aria-pressed", String(Boolean(detail.pinned)));
     pin.dataset.jobId = detail.id;
@@ -187,6 +187,19 @@
     const states = detail.states || {};
     const summary = document.getElementById("resultSummary");
     const metrics = [];
+    if (detail.fifo_position_at_admission != null) {
+      metrics.push(["入队时位置", String(detail.fifo_position_at_admission)]);
+      const wait = detail.admission_queue_ms ??
+        (detail.status === "queued" ? Math.max(0, Date.now() - detail.created * 1000) : null);
+      if (Number.isFinite(wait)) metrics.push(["队列等待", ms(wait)]);
+    }
+    const groupNodes = ["verify_public_0", "verify_public_1", "verify_heldout_0", "verify"];
+    const verified = detail.execution_evidence?.verification_groups;
+    if (Array.isArray(verified) || groupNodes.slice(0, 3).some(id => id in states)) {
+      const completed = Array.isArray(verified) ? verified.length :
+        groupNodes.filter(id => states[id] === "succeeded").length;
+      metrics.push(["分组验证", `${completed}/${groupNodes.length}`]);
+    }
     const stateValues = Object.values(states);
     if (stateValues.length) {
       metrics.push(["节点完成", `${stateValues.filter(value => value === "succeeded").length}/${stateValues.length}`]);
@@ -633,7 +646,18 @@
     });
 
     const presetSelect = document.getElementById("preset");
+    const projectSelect = document.getElementById("projectSelect");
+    const segmentedCheck = document.getElementById("segmentedVerificationChk");
+    function refreshSegmentOption() {
+      const supported = presetSelect.value === "engineering" &&
+        ["order_service", "json_pointer"].includes(projectSelect.value);
+      document.getElementById("segmentedVerificationOption").hidden = !supported;
+      segmentedCheck.disabled = !supported;
+      if (!supported) segmentedCheck.checked = false;
+    }
+    projectSelect.addEventListener("change", refreshSegmentOption);
     presetSelect.addEventListener("change", () => {
+      refreshSegmentOption();
       const val = presetSelect.value;
       const comparison = ["scheduling", "workflow_scheduling"].includes(val);
       const shared = ["document", "resources"].includes(val);
@@ -678,6 +702,12 @@
     const initial = Array.from(presetSelect.options).some(option => option.value === requestedPreset)
       ? requestedPreset : "engineering";
     chooseScenario(initial, initial === "engineering" && params.get("demo") === "recovery");
+    if (initial === "engineering" && params.get("demo") === "segments") {
+      projectSelect.value = "order_service";
+      document.getElementById("fixedModelChk").checked = true;
+      refreshSegmentOption();
+      segmentedCheck.checked = true;
+    }
 
     document.getElementById("jobHistoryList").addEventListener("click", event => {
       const selection = event.target.closest("button[data-job-id]");
@@ -709,6 +739,7 @@
             output_tokens: parseInt(document.getElementById("modelTokensBudget").value, 10)
           }
         };
+        if (!segmentedCheck.disabled && segmentedCheck.checked) payload.segmented_verification = true;
         const target = document.getElementById("workflowDeadline");
         if (["document", "resources"].includes(payload.preset) && target.value !== "") {
           payload.deadline_ms = target.valueAsNumber;

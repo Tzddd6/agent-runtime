@@ -129,7 +129,7 @@ class BrowserApi:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             job = self.json(f"/api/jobs/{identity}")
-            if job["status"] != "running":
+            if job["status"] not in ("queued", "running"):
                 return job
             time.sleep(.05)
         raise AssertionError(f"Job {identity} remained running after {timeout} seconds")
@@ -225,6 +225,10 @@ def check_chat(client, provider):
     assert result["status"] == "succeeded" and NOTE in result["answer"]
     client.json("/api/memory/save", {"content": "shared acceptance note"})
     ecosystem = client.json("/api/aios/ecosystem")
+    # Compare the shared Python contract while allowing the native group verifier.
+    ecosystem["capabilities"]["plugins"] = [
+        plugin for plugin in ecosystem["capabilities"]["plugins"] if plugin["id"] != "project.verify_group"
+    ]
     assert len(ecosystem["capabilities"]["plugins"]) == 25
     assert len(ecosystem["agent_hub_apps"]) == 4
     assert any(note["content"] == "shared acceptance note" for note in ecosystem["amem_notes"])

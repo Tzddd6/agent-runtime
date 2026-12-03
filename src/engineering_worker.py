@@ -17,6 +17,16 @@ if payload.get("mode") == "unittest":
     os.chdir(workspace)
     loader = unittest.TestLoader()
     tests = loader.discover(start_dir=os.path.join(workspace, "tests"), pattern=payload["test"])
+    if "shard" in payload:
+        def cases(suite):
+            for case in suite:
+                if isinstance(case, unittest.TestSuite):
+                    yield from cases(case)
+                else:
+                    yield case
+
+        ordered = sorted(cases(tests), key=lambda test: test.id())
+        tests = unittest.TestSuite(ordered[payload["shard"]::2])
     output = io.StringIO()
     result = unittest.TextTestRunner(stream=output, verbosity=2).run(tests)
     metrics = {"tests_run": result.testsRun, "skipped": len(result.skipped),
