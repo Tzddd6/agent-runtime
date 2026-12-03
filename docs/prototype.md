@@ -23,7 +23,7 @@ curl --fail-with-body -sS http://127.0.0.1:8766/api/jobs \
   -d '{"preset":"engineering","project":"order_service","deterministic_stub":true,"segmented_verification":true,"deadline_ms":30000}'
 ```
 
-工程作业默认为 2 个活动名额、16 个等待位，分别用 `AIOS_ENGINEERING_SLOTS` 和 `AIOS_ENGINEERING_QUEUE_LIMIT` 配置。节点层另受共享调度器 `AIOS_WORKFLOW_SLOTS` 约束。文档短任务和工程作业可以同时进入该调度器。任务详情提供进队原因、入队时的位置和实际等待毫秒数。相同幂等键和相同请求可取回原作业，键冲突返回 409，满载返回 429。作业历史回收后，重试原键返回 410。幂等键摘要随该状态库保留，当前没有到期清理。对于尚未启动的作业，服务重启后从 SQLite 继续派发。已启动的外部操作按照检查点和回执核对重放条件。
+工程作业默认为 2 个活动名额、16 个等待位，分别用 `AIOS_ENGINEERING_SLOTS` 和 `AIOS_ENGINEERING_QUEUE_LIMIT` 配置。节点层另受共享调度器 `AIOS_WORKFLOW_SLOTS` 约束。文档短任务和工程作业可以同时进入该调度器。任务详情提供进队原因、入队时的位置和实际等待毫秒数。相同幂等键和相同请求可取回原作业，键冲突返回 409，满载返回 429。作业历史回收后，重试原键返回 410。幂等键与请求摘要随该状态库保留，当前没有到期清理。对于尚未启动的作业，服务重启后从 SQLite 继续派发。已启动的外部操作按照检查点和回执核对重放条件。
 
 ## 看清让槽与恢复
 
@@ -62,3 +62,18 @@ tools/run_delegated.sh python3 -B tests/native_linux.py
 ```
 
 归档标签 `archive/pre-prototype-20261203` 固定修改前的 Rust 源码，标签说明含原有分支和提交的完整映射。`archive/proj3-r6.2.1` 保留旧 Python 发布、答辩材料和当时的验收证据。
+
+## 首轮实测 · 2026-12-03
+
+被测代码为 `406e0d3`。每轮 8 个订单，每 25 ms 到达一个，客户端从计划到达到 ZIP 和业务测试全部通过计时，期限 30 秒。宿主机固定两个逻辑 CPU，轮换执行十轮。openEuler 24.03 LTS SP4 虚拟机分配 2 vCPU，另作一轮四路对照。两组四路对照均使用运行时资源记账，内核硬限额另作独立试验。
+
+| 执行路径 | 宿主十轮按时交付 | openEuler 单轮按时交付 | openEuler 通过验收请求的 P95 |
+| --- | ---: | ---: | ---: |
+| 原 CP | 20/80 | 1/8 | 0.86 秒，仅 1 个样本 |
+| DZH 冻结服务 | 80/80 | 8/8 | 1.12 秒 |
+| 雏形，整段验证 | 80/80 | 8/8 | 5.18 秒 |
+| 雏形，分组验证 | 80/80 | 8/8 | 5.34 秒 |
+
+原 CP 其余请求均被入口拒绝。新队列让同一批请求全部进入并交付。DZH 在这轮 openEuler 工程负载上用时最短。宿主机按轮计算并取中位数，整段与分组的验收 P95 分别为 566 和 911 ms。下一轮可给各组分别记录工作进程启动与 SQLite 提交时间，分开衡量新增的恢复能力和对应的正常路径开销。[宿主 320 次请求](../benchmarks/results/2026-12-03/host-http.json.gz) · [openEuler 32 次请求](../benchmarks/results/2026-12-03/openeuler-http.json.gz)
+
+启用 openEuler 的 cgroup v2 委派后，CPU 限额测试产生 11 次节流，内核记录了内存 OOM 终止和 PID 限额拒绝，回收后遗留子组为零。一次受限分组交付试验以 50 ms 间隔投放 8 个订单，全部按时验收，P95 为 18.16 秒。单槽中断试验恢复后的四组尝试次数为 `[1,2,1,1]`。同一订单和分组在宿主机 LangGraph 1.2.24 的原生 SqliteSaver 下也得到该次数。宿主和 openEuler 均通过 37 项常规 Rust 测试，另以历史 Python 参考实现通过 1 项可选兼容测试。[构建指纹、内核计数和恢复记录](../benchmarks/results/2026-12-03/verification.json)
