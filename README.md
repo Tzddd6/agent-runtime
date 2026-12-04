@@ -4,6 +4,12 @@
 
 竞赛雏形用一个订单服务修复任务展示三个动作：多个请求通过有界队列进入运行时，长验证在测试组之间释放执行槽，工作进程中断后从已提交的组继续。修复采用固定候选，验收会执行实际的 Python 业务测试并下载交付 ZIP。开发和测试均可在本机完成。[演示、对照实验与复跑方法](docs/prototype.md)
 
+## DZH 分段执行
+
+DZH 的 Rust Tool broker 接收 mini-SWE-agent 的分段验证计划。每段执行前持久化租约，执行结束并核对容器进程后提交回执，再归还执行槽。broker 重启时核对旧租约，确认旧容器已清理后续跑缺失的段。同一个回执也标记运行时可在什么位置把槽位交给急件。 [构建、运行和复现](integrations/swe-pilot/README.md) · [原生 openEuler 实机报告](benchmarks/evidence/openEuler-2026-12-04/README.md)
+
+固定 SymPy 工作负载已核验 96 个混合负载案例。相同分段下，DZH 与 EDF 的 24 对按时结果一致。真实 broker 中断后已提交段可复用，正式恢复矩阵已核验 13/126 例。订单服务和 SymPy 分别运行在各自的入口。 [完整数据与范围](benchmarks/evidence/openEuler-2026-12-04/RESULTS.md)
+
 ## 构建与启动
 
 构建需要 Rust 1.89 或更新版本以及 C 编译器。SQLite 随依赖构建。工程验证需要 Linux 上的 `/usr/bin/python3`，测试脚本和工程夹具已内嵌在二进制中。日常运行只需发布二进制、系统依赖和状态目录。

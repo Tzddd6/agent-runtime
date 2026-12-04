@@ -1,0 +1,61 @@
+{
+  "policy": "segment-fifo",
+  "layout": "coarse",
+  "scenario": "long-segment",
+  "pair": 4,
+  "urgent_ms": 26007.408416,
+  "urgent_deadline_ms": 6000,
+  "urgent_on_time": false,
+  "latencies_ms": {
+    "long-a": 62973.350037,
+    "long-b": 62842.284952,
+    "urgent": 26007.408416
+  },
+  "makespan_ms": 62973.350037,
+  "reports_per_hour": 171.50111902343545,
+  "shared_cpu_us": 122577267,
+  "starts": 11,
+  "containers": {
+    "long-a": {
+      "id": "c02d2d0e182056f6aa38fb313db23de9a06dc4b84640daa7926b83ee64acd047",
+      "tree": "7d23c0279ecd62722b2c0d71d6596bbd9eabdd32",
+      "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/app-swemixedd2d4e93f.slice/docker-c02d2d0e182056f6aa38fb313db23de9a06dc4b84640daa7926b83ee64acd047.scope",
+      "limits": [
+        "100000 100000",
+        "4294967296",
+        "512"
+      ]
+    },
+    "long-b": {
+      "id": "18aaf7250d949ddb6ea14056064a3ee1586c4ca26460a0f390989aaf7b648a33",
+      "tree": "7d23c0279ecd62722b2c0d71d6596bbd9eabdd32",
+      "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/app-swemixedd2d4e93f.slice/docker-18aaf7250d949ddb6ea14056064a3ee1586c4ca26460a0f390989aaf7b648a33.scope",
+      "limits": [
+        "100000 100000",
+        "4294967296",
+        "512"
+      ]
+    },
+    "urgent": {
+      "id": "cfe78f354cdd4fa8b6a8b17cfffd7e500c6cce80ce59c4c8e3e80d441fe81bd7",
+      "tree": "7d23c0279ecd62722b2c0d71d6596bbd9eabdd32",
+      "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/app-swemixedd2d4e93f.slice/docker-cfe78f354cdd4fa8b6a8b17cfffd7e500c6cce80ce59c4c8e3e80d441fe81bd7.scope",
+      "limits": [
+        "100000 100000",
+        "4294967296",
+        "512"
+      ]
+    }
+  },
+  "arrivals_unix_ns": {
+    "long-a": 1796322902163359334,
+    "long-b": 1796322902239228478,
+    "urgent": 1796322909744301479
+  },
+  "published_unix_ns": {
+    "urgent": 1796322935751710024,
+    "long-b": 1796322965081513067,
+    "long-a": 1796322965136709360
+  },
+  "containers_removed": true
+}

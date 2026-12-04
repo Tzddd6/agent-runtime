@@ -1,0 +1,61 @@
+{
+  "policy": "segment-fifo",
+  "layout": "coarse",
+  "scenario": "busy",
+  "pair": 4,
+  "urgent_ms": 7166.772694,
+  "urgent_deadline_ms": 6000,
+  "urgent_on_time": false,
+  "latencies_ms": {
+    "long-a": 62538.437096,
+    "long-b": 61299.60614,
+    "urgent": 7166.772694
+  },
+  "makespan_ms": 62538.437096,
+  "reports_per_hour": 172.69379443271657,
+  "shared_cpu_us": 120536773,
+  "starts": 11,
+  "containers": {
+    "long-a": {
+      "id": "557a154faee34a2f1b470d4f9d3101e79947fffeb1941066952e7b6b34e2c639",
+      "tree": "7d23c0279ecd62722b2c0d71d6596bbd9eabdd32",
+      "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/app-swemixedd2d4e93f.slice/docker-557a154faee34a2f1b470d4f9d3101e79947fffeb1941066952e7b6b34e2c639.scope",
+      "limits": [
+        "100000 100000",
+        "4294967296",
+        "512"
+      ]
+    },
+    "long-b": {
+      "id": "e159ce2fe83b0ca26298a72ee7de58be2b637724e3080dfffa0dc7db00635deb",
+      "tree": "7d23c0279ecd62722b2c0d71d6596bbd9eabdd32",
+      "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/app-swemixedd2d4e93f.slice/docker-e159ce2fe83b0ca26298a72ee7de58be2b637724e3080dfffa0dc7db00635deb.scope",
+      "limits": [
+        "100000 100000",
+        "4294967296",
+        "512"
+      ]
+    },
+    "urgent": {
+      "id": "e2b9b91545be3af0fc7c2960bf939aac3dd44f6c9fbf8150a5a6570a919d23fa",
+      "tree": "7d23c0279ecd62722b2c0d71d6596bbd9eabdd32",
+      "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/app-swemixedd2d4e93f.slice/docker-e2b9b91545be3af0fc7c2960bf939aac3dd44f6c9fbf8150a5a6570a919d23fa.scope",
+      "limits": [
+        "100000 100000",
+        "4294967296",
+        "512"
+      ]
+    }
+  },
+  "arrivals_unix_ns": {
+    "long-a": 1796322597615243016,
+    "long-b": 1796322597691929836,
+    "urgent": 1796322599783033391
+  },
+  "published_unix_ns": {
+    "urgent": 1796322606949806304,
+    "long-b": 1796322658991519459,
+    "long-a": 1796322660153680166
+  },
+  "containers_removed": true
+}

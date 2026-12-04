@@ -1,0 +1,177 @@
+{
+  "workloads": {
+    "short_printf": {
+      "triples": 24,
+      "order_counts": {
+        "direct / dzh-cli / dzh": 4,
+        "direct / dzh / dzh-cli": 4,
+        "dzh-cli / direct / dzh": 4,
+        "dzh-cli / dzh / direct": 4,
+        "dzh / direct / dzh-cli": 4,
+        "dzh / dzh-cli / direct": 4
+      },
+      "backends": {
+        "direct": {
+          "total_ms": {
+            "n": 24,
+            "p50_ms": 159.424094,
+            "p95_ms": 165.284839
+          }
+        },
+        "dzh-cli": {
+          "total_ms": {
+            "n": 24,
+            "p50_ms": 185.55946799999998,
+            "p95_ms": 196.702589
+          },
+          "pre_queue_ms": {
+            "n": 24,
+            "p50_ms": 23.176910999999997,
+            "p95_ms": 26.763127
+          },
+          "queue_ms": {
+            "n": 24,
+            "p50_ms": 0.17675449999999998,
+            "p95_ms": 0.229062
+          },
+          "post_completed_ms": {
+            "n": 24,
+            "p50_ms": 3.8392075,
+            "p95_ms": 3.995379
+          }
+        },
+        "dzh": {
+          "total_ms": {
+            "n": 24,
+            "p50_ms": 158.569777,
+            "p95_ms": 167.321526
+          },
+          "pre_queue_ms": {
+            "n": 24,
+            "p50_ms": 0.18190499999999998,
+            "p95_ms": 0.326326
+          },
+          "queue_ms": {
+            "n": 24,
+            "p50_ms": 0.132332,
+            "p95_ms": 0.246852
+          },
+          "post_completed_ms": {
+            "n": 24,
+            "p50_ms": 0.1819325,
+            "p95_ms": 0.29418
+          }
+        }
+      },
+      "paired": {
+        "resident_minus_direct": {
+          "n": 24,
+          "p50_ms": -1.2173629999999918,
+          "p95_ms": 10.274840000000012,
+          "positive": 9
+        },
+        "resident_minus_dzh-cli": {
+          "n": 24,
+          "p50_ms": -28.231295499999987,
+          "p95_ms": -17.40790100000001,
+          "positive": 0
+        },
+        "cli_minus_direct": {
+          "n": 24,
+          "p50_ms": 25.858080499999986,
+          "p95_ms": 44.04741900000002,
+          "positive": 24
+        }
+      }
+    },
+    "short_git": {
+      "triples": 24,
+      "order_counts": {
+        "direct / dzh-cli / dzh": 4,
+        "direct / dzh / dzh-cli": 4,
+        "dzh-cli / direct / dzh": 4,
+        "dzh-cli / dzh / direct": 4,
+        "dzh / direct / dzh-cli": 4,
+        "dzh / dzh-cli / direct": 4
+      },
+      "backends": {
+        "direct": {
+          "total_ms": {
+            "n": 24,
+            "p50_ms": 162.45332000000002,
+            "p95_ms": 167.820656
+          }
+        },
+        "dzh-cli": {
+          "total_ms": {
+            "n": 24,
+            "p50_ms": 192.04109549999998,
+            "p95_ms": 206.837312
+          },
+          "pre_queue_ms": {
+            "n": 24,
+            "p50_ms": 23.2249785,
+            "p95_ms": 23.756423
+          },
+          "queue_ms": {
+            "n": 24,
+            "p50_ms": 0.18650450000000002,
+            "p95_ms": 0.211464
+          },
+          "post_completed_ms": {
+            "n": 24,
+            "p50_ms": 3.8541024999999998,
+            "p95_ms": 4.049194
+          }
+        },
+        "dzh": {
+          "total_ms": {
+            "n": 24,
+            "p50_ms": 165.271075,
+            "p95_ms": 171.382213
+          },
+          "pre_queue_ms": {
+            "n": 24,
+            "p50_ms": 0.19416,
+            "p95_ms": 0.29498
+          },
+          "queue_ms": {
+            "n": 24,
+            "p50_ms": 0.10412550000000001,
+            "p95_ms": 0.183821
+          },
+          "post_completed_ms": {
+            "n": 24,
+            "p50_ms": 0.17931550000000002,
+            "p95_ms": 0.275746
+          }
+        }
+      },
+      "paired": {
+        "resident_minus_direct": {
+          "n": 24,
+          "p50_ms": 2.7336324999999846,
+          "p95_ms": 9.307713000000007,
+          "positive": 19
+        },
+        "resident_minus_dzh-cli": {
+          "n": 24,
+          "p50_ms": -26.670243499999998,
+          "p95_ms": -19.235770000000002,
+          "positive": 0
+        },
+        "cli_minus_direct": {
+          "n": 24,
+          "p50_ms": 29.614336999999992,
+          "p95_ms": 44.384997999999996,
+          "positive": 24
+        }
+      }
+    }
+  },
+  "gate": {
+    "passed": true,
+    "resident_direct_p50_abs_max_ms": 10,
+    "resident_cli_p50_min_saved_ms": 15
+  }
+}

@@ -1,0 +1,9 @@
+{"event": "dispatch", "ts_ns": 2308616039119, "segment": 0, "container": "2594ae6417cd5d577b366795fa3ac5f6be75e948e47111fd0dbf082dccb95a88", "command_sha256": "994447111d291e468008bb28baea16bfb1eab2cf6ee5e164bb4d19da44cea24a"}
+{"event": "exec_complete", "ts_ns": 2310453190219, "segment": 0, "container": "2594ae6417cd5d577b366795fa3ac5f6be75e948e47111fd0dbf082dccb95a88"}
+{"event": "dispatch", "ts_ns": 2310516205387, "segment": 1, "container": "2594ae6417cd5d577b366795fa3ac5f6be75e948e47111fd0dbf082dccb95a88", "command_sha256": "5a1b282d13f5eba49036d877b11da0b0f7dfcb12926513eb9b47807deecf331c"}
+{"event": "exec_complete", "ts_ns": 2315417433167, "segment": 1, "container": "2594ae6417cd5d577b366795fa3ac5f6be75e948e47111fd0dbf082dccb95a88"}
+{"event": "dispatch", "ts_ns": 2315478909764, "segment": 2, "container": "2594ae6417cd5d577b366795fa3ac5f6be75e948e47111fd0dbf082dccb95a88", "command_sha256": "138f96bae077fbca6f2e40726d33a30c7e9991e784cfad685bbad45dc6474cff"}
+{"event": "exec_complete", "ts_ns": 2338477452663, "segment": 2, "container": "2594ae6417cd5d577b366795fa3ac5f6be75e948e47111fd0dbf082dccb95a88"}
+{"event": "dispatch", "ts_ns": 2338539368119, "segment": 3, "container": "2594ae6417cd5d577b366795fa3ac5f6be75e948e47111fd0dbf082dccb95a88", "command_sha256": "9b6d98733e8dfd9f31ba334ab4d71a6dbe0bfb33c42f88f74dc87e8f31e0440a"}
+{"event": "exec_complete", "ts_ns": 2364914656500, "segment": 3, "container": "2594ae6417cd5d577b366795fa3ac5f6be75e948e47111fd0dbf082dccb95a88"}
+{"event": "dispatch", "ts_ns": 2364976637091, "segment": 4, "container": "2594ae6417cd5d577b366795fa3ac5f6be75e948e47111fd0dbf082dccb95a88", "command_sha256": "4596f5aebee0cf09e93e7300ef7c0de041917c81765bf8d742599b5501a8270b"}

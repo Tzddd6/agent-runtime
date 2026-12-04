@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(cd -- "$(dirname -- "$0")" && pwd)
+export PYTHONPATH="$root/site"
+export MODEL_ID="${MODEL_ID:-gpt-6.2-sol}"
+export SWE_MODEL_BASE_URL="${SWE_MODEL_BASE_URL:-http://127.0.0.1:39652/v1}"
+export MSWEA_SILENT_STARTUP=1
+export MSWEA_GLOBAL_CONFIG_DIR="$root/settings"
+export LITELLM_LOCAL_MODEL_COST_MAP=True
+if [[ -r "$root/../.relay-token" ]]; then
+    SWE_MODEL_API_KEY=$(<"$root/../.relay-token")
+    export SWE_MODEL_API_KEY
+fi
+exec "${DZH_PYTHON:-python3}" -B "$root/pilot.py" "$@"

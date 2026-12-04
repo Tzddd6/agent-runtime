@@ -1,0 +1,61 @@
+{
+  "policy": "edf",
+  "layout": "fine",
+  "scenario": "long-segment",
+  "pair": 2,
+  "urgent_ms": 4994.259589,
+  "urgent_deadline_ms": 6000,
+  "urgent_on_time": true,
+  "latencies_ms": {
+    "long-a": 69492.725289,
+    "long-b": 70787.784878,
+    "urgent": 4994.259589
+  },
+  "makespan_ms": 70889.440422,
+  "reports_per_hour": 152.34991185863984,
+  "shared_cpu_us": 133777474,
+  "starts": 29,
+  "containers": {
+    "long-a": {
+      "id": "c4d24ec1ef1ee19fb7f14b9dd829525a9b9f2fdec261019eb6352de6bb789aec",
+      "tree": "7d23c0279ecd62722b2c0d71d6596bbd9eabdd32",
+      "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/app-swemixeddf424258.slice/docker-c4d24ec1ef1ee19fb7f14b9dd829525a9b9f2fdec261019eb6352de6bb789aec.scope",
+      "limits": [
+        "100000 100000",
+        "4294967296",
+        "512"
+      ]
+    },
+    "long-b": {
+      "id": "22e4d37f56559a94054f0a19a95558a7e908136e975728f0148b30eeacbfc5b1",
+      "tree": "7d23c0279ecd62722b2c0d71d6596bbd9eabdd32",
+      "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/app-swemixeddf424258.slice/docker-22e4d37f56559a94054f0a19a95558a7e908136e975728f0148b30eeacbfc5b1.scope",
+      "limits": [
+        "100000 100000",
+        "4294967296",
+        "512"
+      ]
+    },
+    "urgent": {
+      "id": "242f60f8900229274a4d1f1ec3e34a2ac75556d1a62465a240bc036bc5d2cfdf",
+      "tree": "7d23c0279ecd62722b2c0d71d6596bbd9eabdd32",
+      "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/app-swemixeddf424258.slice/docker-242f60f8900229274a4d1f1ec3e34a2ac75556d1a62465a240bc036bc5d2cfdf.scope",
+      "limits": [
+        "100000 100000",
+        "4294967296",
+        "512"
+      ]
+    }
+  },
+  "arrivals_unix_ns": {
+    "long-a": 1796324909065142876,
+    "long-b": 1796324909166798836,
+    "urgent": 1796324918413489549
+  },
+  "published_unix_ns": {
+    "urgent": 1796324923407749034,
+    "long-a": 1796324978557868261,
+    "long-b": 1796324979954583447
+  },
+  "containers_removed": true
+}

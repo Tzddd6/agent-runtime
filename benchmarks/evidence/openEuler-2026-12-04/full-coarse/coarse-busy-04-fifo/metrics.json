@@ -1,0 +1,61 @@
+{
+  "policy": "fifo",
+  "layout": "coarse",
+  "scenario": "busy",
+  "pair": 4,
+  "urgent_ms": 60025.099516,
+  "urgent_deadline_ms": 6000,
+  "urgent_on_time": false,
+  "latencies_ms": {
+    "long-a": 60892.239129,
+    "long-b": 60366.072958,
+    "urgent": 60025.099516
+  },
+  "makespan_ms": 62224.774844,
+  "reports_per_hour": 173.56430822089806,
+  "shared_cpu_us": 119652282,
+  "starts": 11,
+  "containers": {
+    "long-a": {
+      "id": "013e97dfbf13ac306cdbaed16fda41755c19d03672a0e8dad86ed99441dbbb55",
+      "tree": "7d23c0279ecd62722b2c0d71d6596bbd9eabdd32",
+      "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/app-swemixedd2d4e93f.slice/docker-013e97dfbf13ac306cdbaed16fda41755c19d03672a0e8dad86ed99441dbbb55.scope",
+      "limits": [
+        "100000 100000",
+        "4294967296",
+        "512"
+      ]
+    },
+    "long-b": {
+      "id": "94ec82621e4392626c873c08f2d8ff59c76d53e759eb9f9981c71cc28ef821e8",
+      "tree": "7d23c0279ecd62722b2c0d71d6596bbd9eabdd32",
+      "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/app-swemixedd2d4e93f.slice/docker-94ec82621e4392626c873c08f2d8ff59c76d53e759eb9f9981c71cc28ef821e8.scope",
+      "limits": [
+        "100000 100000",
+        "4294967296",
+        "512"
+      ]
+    },
+    "urgent": {
+      "id": "5c253fc278f2e7db27bfdd922ade6517bbd877e5ab3cb70bd8ca9ac482aefab7",
+      "tree": "7d23c0279ecd62722b2c0d71d6596bbd9eabdd32",
+      "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/app-swemixedd2d4e93f.slice/docker-5c253fc278f2e7db27bfdd922ade6517bbd877e5ab3cb70bd8ca9ac482aefab7.scope",
+      "limits": [
+        "100000 100000",
+        "4294967296",
+        "512"
+      ]
+    }
+  },
+  "arrivals_unix_ns": {
+    "long-a": 1796322673238910444,
+    "long-b": 1796322673315745171,
+    "urgent": 1796322675438585823
+  },
+  "published_unix_ns": {
+    "long-b": 1796322733681817949,
+    "long-a": 1796322734131149591,
+    "urgent": 1796322735463685572
+  },
+  "containers_removed": true
+}

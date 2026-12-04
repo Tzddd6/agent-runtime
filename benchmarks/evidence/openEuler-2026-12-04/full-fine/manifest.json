@@ -1,0 +1,208 @@
+{
+  "kernel": "6.6.0-159.4.20.174.oe2403sp4.x86_64",
+  "host": "NNserver",
+  "mini": "2.4.6",
+  "scenarios": {
+    "early": [
+      0,
+      0,
+      6000
+    ],
+    "busy": [
+      1,
+      1,
+      6000
+    ],
+    "long-segment": [
+      2,
+      4,
+      6000
+    ]
+  },
+  "orders": [
+    [
+      "fifo",
+      "edf",
+      "segment-fifo",
+      "dzh"
+    ],
+    [
+      "edf",
+      "dzh",
+      "fifo",
+      "segment-fifo"
+    ],
+    [
+      "dzh",
+      "segment-fifo",
+      "edf",
+      "fifo"
+    ],
+    [
+      "segment-fifo",
+      "fifo",
+      "dzh",
+      "edf"
+    ]
+  ],
+  "policies": [
+    "fifo",
+    "edf",
+    "dzh",
+    "segment-fifo"
+  ],
+  "layout": "fine",
+  "groups": [
+    [
+      "sympy/polys/tests/test_fields.py"
+    ],
+    [
+      "sympy/printing/tests/test_codeprinter.py",
+      "sympy/printing/tests/test_conventions.py",
+      "sympy/printing/tests/test_lambdarepr.py",
+      "sympy/printing/tests/test_latex.py",
+      "sympy/printing/tests/test_maple.py",
+      "sympy/printing/tests/test_numpy.py",
+      "sympy/printing/tests/test_preview.py",
+      "sympy/printing/tests/test_pycode.py",
+      "sympy/printing/tests/test_rcode.py"
+    ],
+    [
+      "sympy/printing/tests/test_fortran.py",
+      "sympy/printing/tests/test_glsl.py",
+      "sympy/printing/tests/test_jscode.py",
+      "sympy/printing/tests/test_mathml.py",
+      "sympy/printing/tests/test_octave.py",
+      "sympy/printing/tests/test_precedence.py",
+      "sympy/printing/tests/test_python.py",
+      "sympy/printing/tests/test_tableform.py",
+      "sympy/printing/tests/test_tensorflow.py"
+    ],
+    [
+      "sympy/printing/tests/test_c.py",
+      "sympy/printing/tests/test_cxx.py",
+      "sympy/printing/tests/test_dot.py",
+      "sympy/printing/tests/test_gtk.py",
+      "sympy/printing/tests/test_julia.py",
+      "sympy/printing/tests/test_mathematica.py",
+      "sympy/printing/tests/test_repr.py",
+      "sympy/printing/tests/test_rust.py",
+      "sympy/printing/tests/test_str.py",
+      "sympy/printing/tests/test_tree.py"
+    ],
+    [
+      "sympy/combinatorics/tests/test_perm_groups.py"
+    ],
+    [
+      "sympy/combinatorics/tests/test_tensor_can.py"
+    ],
+    [
+      "sympy/combinatorics/tests/test_free_groups.py",
+      "sympy/combinatorics/tests/test_group_constructs.py",
+      "sympy/combinatorics/tests/test_polyhedron.py",
+      "sympy/combinatorics/tests/test_schur_number.py",
+      "sympy/combinatorics/tests/test_testutil.py"
+    ],
+    [
+      "sympy/combinatorics/tests/test_homomorphisms.py",
+      "sympy/combinatorics/tests/test_named_groups.py",
+      "sympy/combinatorics/tests/test_pc_groups.py",
+      "sympy/combinatorics/tests/test_permutations.py",
+      "sympy/combinatorics/tests/test_subsets.py"
+    ],
+    [
+      "sympy/combinatorics/tests/test_coset_table.py",
+      "sympy/combinatorics/tests/test_fp_groups.py",
+      "sympy/combinatorics/tests/test_generators.py",
+      "sympy/combinatorics/tests/test_graycode.py",
+      "sympy/combinatorics/tests/test_partitions.py",
+      "sympy/combinatorics/tests/test_prufer.py",
+      "sympy/combinatorics/tests/test_rewriting.py",
+      "sympy/combinatorics/tests/test_util.py"
+    ],
+    [
+      "sympy/core/tests/test_args.py"
+    ],
+    [
+      "sympy/core/tests/test_cache.py",
+      "sympy/core/tests/test_containers.py",
+      "sympy/core/tests/test_expr.py",
+      "sympy/core/tests/test_facts.py",
+      "sympy/core/tests/test_logic.py",
+      "sympy/core/tests/test_multidimensional.py",
+      "sympy/core/tests/test_operations.py",
+      "sympy/core/tests/test_power.py",
+      "sympy/core/tests/test_relational.py",
+      "sympy/core/tests/test_singleton.py",
+      "sympy/core/tests/test_subs.py",
+      "sympy/core/tests/test_var.py"
+    ],
+    [
+      "sympy/core/tests/test_assumptions.py",
+      "sympy/core/tests/test_compatibility.py",
+      "sympy/core/tests/test_equal.py",
+      "sympy/core/tests/test_eval.py",
+      "sympy/core/tests/test_match.py",
+      "sympy/core/tests/test_noncommutative.py",
+      "sympy/core/tests/test_numbers.py",
+      "sympy/core/tests/test_parameters.py",
+      "sympy/core/tests/test_rules.py",
+      "sympy/core/tests/test_symbol.py",
+      "sympy/core/tests/test_sympify.py",
+      "sympy/core/tests/test_trace.py"
+    ],
+    [
+      "sympy/core/tests/test_arit.py",
+      "sympy/core/tests/test_basic.py",
+      "sympy/core/tests/test_complex.py",
+      "sympy/core/tests/test_constructor_postprocessor.py",
+      "sympy/core/tests/test_count_ops.py",
+      "sympy/core/tests/test_diff.py",
+      "sympy/core/tests/test_evalf.py",
+      "sympy/core/tests/test_expand.py",
+      "sympy/core/tests/test_exprtools.py",
+      "sympy/core/tests/test_function.py",
+      "sympy/core/tests/test_priority.py",
+      "sympy/core/tests/test_truediv.py"
+    ],
+    [
+      "sympy/polys/tests/test_rings.py"
+    ]
+  ],
+  "estimates_ms": [
+    1900,
+    1860,
+    1861,
+    1866,
+    9801,
+    2169,
+    5125,
+    4971,
+    5125,
+    13566,
+    4774,
+    4775,
+    4762,
+    900
+  ],
+  "urgent": "cd /testbed && git diff --check && python - <<'PY'\nimport sympy\nx = sympy.Symbol('x')\nassert not hasattr(x, '__dict__')\nassert x + x == 2*x\nassert str(x) == 'x'\nprint('patch-validated')\nPY",
+  "benchmark_rounds": 4,
+  "shared_cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/app-swemixeddf424258.slice",
+  "parent_limits": {
+    "cpu.max": "200000 100000",
+    "memory.max": "8589934592",
+    "pids.max": "1024"
+  },
+  "flags": [
+    "--rm",
+    "--network=none",
+    "--cpus=1",
+    "--memory=4g",
+    "--pids-limit=512",
+    "--cap-drop=ALL",
+    "--security-opt=no-new-privileges"
+  ],
+  "image": "sha256:fcfe2aec281d3a1af6a71bedef4637a446bcb076e0acdec6fec03b9b25a346f2",
+  "patch_sha256": "fb98920b3f5e8182ebf169b56ec64eb1e564d8b4132a4ceff1400c68e4833472",
+  "broker_sha256": "93283a8bfb9e931196829bbd4acddcbb4b62c64499737728559f88d246e7e571"
+}

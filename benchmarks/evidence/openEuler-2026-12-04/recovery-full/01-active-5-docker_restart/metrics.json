@@ -1,0 +1,29 @@
+{
+  "mode": "docker_restart",
+  "fault": "active-5",
+  "pair": 1,
+  "first_process_id": 81606,
+  "second_process_id": 83101,
+  "fault_ns": 2365669297875,
+  "completed_ns": 2427012991206,
+  "case_elapsed_ms": 118556.566729,
+  "fault_to_report_ms": 61343.693331,
+  "segment_starts_before": [
+    0,
+    1,
+    2,
+    3,
+    4
+  ],
+  "segment_starts_after": [
+    0,
+    1,
+    2,
+    3,
+    4
+  ],
+  "already_committed_restarts": 4,
+  "old_container": "2594ae6417cd5d577b366795fa3ac5f6be75e948e47111fd0dbf082dccb95a88",
+  "new_container": "2cb6dd9879b71a7ea096b10e7272b09d3831432b75b7c028e53e1fb76463095e",
+  "report_id": "docker-6c9861ba9a1a48a2aeae5e071b4739d9"
+}

@@ -1,0 +1,10 @@
+{"event": "dispatch", "ts_ns": 2369441328279, "segment": 0, "container": "2cb6dd9879b71a7ea096b10e7272b09d3831432b75b7c028e53e1fb76463095e", "command_sha256": "994447111d291e468008bb28baea16bfb1eab2cf6ee5e164bb4d19da44cea24a"}
+{"event": "exec_complete", "ts_ns": 2371235862135, "segment": 0, "container": "2cb6dd9879b71a7ea096b10e7272b09d3831432b75b7c028e53e1fb76463095e"}
+{"event": "dispatch", "ts_ns": 2371299144194, "segment": 1, "container": "2cb6dd9879b71a7ea096b10e7272b09d3831432b75b7c028e53e1fb76463095e", "command_sha256": "5a1b282d13f5eba49036d877b11da0b0f7dfcb12926513eb9b47807deecf331c"}
+{"event": "exec_complete", "ts_ns": 2376124222265, "segment": 1, "container": "2cb6dd9879b71a7ea096b10e7272b09d3831432b75b7c028e53e1fb76463095e"}
+{"event": "dispatch", "ts_ns": 2376186867537, "segment": 2, "container": "2cb6dd9879b71a7ea096b10e7272b09d3831432b75b7c028e53e1fb76463095e", "command_sha256": "138f96bae077fbca6f2e40726d33a30c7e9991e784cfad685bbad45dc6474cff"}
+{"event": "exec_complete", "ts_ns": 2399876351166, "segment": 2, "container": "2cb6dd9879b71a7ea096b10e7272b09d3831432b75b7c028e53e1fb76463095e"}
+{"event": "dispatch", "ts_ns": 2399883163667, "segment": 3, "container": "2cb6dd9879b71a7ea096b10e7272b09d3831432b75b7c028e53e1fb76463095e", "command_sha256": "9b6d98733e8dfd9f31ba334ab4d71a6dbe0bfb33c42f88f74dc87e8f31e0440a"}
+{"event": "exec_complete", "ts_ns": 2426047278909, "segment": 3, "container": "2cb6dd9879b71a7ea096b10e7272b09d3831432b75b7c028e53e1fb76463095e"}
+{"event": "dispatch", "ts_ns": 2426108710912, "segment": 4, "container": "2cb6dd9879b71a7ea096b10e7272b09d3831432b75b7c028e53e1fb76463095e", "command_sha256": "50cb3a962a621a1fd107164f651fa71c736757167ad8e83686f74f8a63e98c1c"}
+{"event": "exec_complete", "ts_ns": 2426897839709, "segment": 4, "container": "2cb6dd9879b71a7ea096b10e7272b09d3831432b75b7c028e53e1fb76463095e"}

@@ -1,0 +1,61 @@
+{
+  "policy": "edf",
+  "layout": "coarse",
+  "scenario": "early",
+  "pair": 3,
+  "urgent_ms": 3774.621787,
+  "urgent_deadline_ms": 6000,
+  "urgent_on_time": true,
+  "latencies_ms": {
+    "long-a": 62808.959314,
+    "long-b": 62018.874733,
+    "urgent": 3774.621787
+  },
+  "makespan_ms": 62808.959314,
+  "reports_per_hour": 171.94999117892883,
+  "shared_cpu_us": 121380971,
+  "starts": 11,
+  "containers": {
+    "long-a": {
+      "id": "96f6e80c78e7dc8f180f9905481b04a6aaf9f891a141cde23064544d45cf8c85",
+      "tree": "7d23c0279ecd62722b2c0d71d6596bbd9eabdd32",
+      "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/app-swemixedd2d4e93f.slice/docker-96f6e80c78e7dc8f180f9905481b04a6aaf9f891a141cde23064544d45cf8c85.scope",
+      "limits": [
+        "100000 100000",
+        "4294967296",
+        "512"
+      ]
+    },
+    "long-b": {
+      "id": "91dd3fb9abccad98f31e7307daddcabdfb8994ce3f7c7469c20f5a0776d44a16",
+      "tree": "7d23c0279ecd62722b2c0d71d6596bbd9eabdd32",
+      "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/app-swemixedd2d4e93f.slice/docker-91dd3fb9abccad98f31e7307daddcabdfb8994ce3f7c7469c20f5a0776d44a16.scope",
+      "limits": [
+        "100000 100000",
+        "4294967296",
+        "512"
+      ]
+    },
+    "urgent": {
+      "id": "b6f1beb39d351e2bc1d004bf976d2f4fcba549d3d694596b0cc7f51abb4b2f8e",
+      "tree": "7d23c0279ecd62722b2c0d71d6596bbd9eabdd32",
+      "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/app-swemixedd2d4e93f.slice/docker-b6f1beb39d351e2bc1d004bf976d2f4fcba549d3d694596b0cc7f51abb4b2f8e.scope",
+      "limits": [
+        "100000 100000",
+        "4294967296",
+        "512"
+      ]
+    }
+  },
+  "arrivals_unix_ns": {
+    "long-a": 1796321532072799083,
+    "long-b": 1796321532149049578,
+    "urgent": 1796321532240531408
+  },
+  "published_unix_ns": {
+    "urgent": 1796321536015153227,
+    "long-b": 1796321594167924219,
+    "long-a": 1796321594881758467
+  },
+  "containers_removed": true
+}

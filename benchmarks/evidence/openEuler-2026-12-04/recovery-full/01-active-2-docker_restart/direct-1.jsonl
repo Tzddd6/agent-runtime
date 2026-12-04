@@ -1,0 +1,3 @@
+{"event": "dispatch", "ts_ns": 1693057985405, "segment": 0, "container": "df25514b3fd51a28174f0231b3d005a93d8d0b2e9b32c51dc3d57a0f759aa20a", "command_sha256": "994447111d291e468008bb28baea16bfb1eab2cf6ee5e164bb4d19da44cea24a"}
+{"event": "exec_complete", "ts_ns": 1694865203550, "segment": 0, "container": "df25514b3fd51a28174f0231b3d005a93d8d0b2e9b32c51dc3d57a0f759aa20a"}
+{"event": "dispatch", "ts_ns": 1694874200717, "segment": 1, "container": "df25514b3fd51a28174f0231b3d005a93d8d0b2e9b32c51dc3d57a0f759aa20a", "command_sha256": "fb9449e635a1083b898c2ffa62fb68764efcb8fe9dd8ee8ba577b688a1c8d6aa"}

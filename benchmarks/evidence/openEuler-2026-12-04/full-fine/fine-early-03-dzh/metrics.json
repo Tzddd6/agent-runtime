@@ -1,0 +1,61 @@
+{
+  "policy": "dzh",
+  "layout": "fine",
+  "scenario": "early",
+  "pair": 3,
+  "urgent_ms": 3755.666727,
+  "urgent_deadline_ms": 6000,
+  "urgent_on_time": true,
+  "latencies_ms": {
+    "long-a": 70395.539222,
+    "long-b": 71560.021011,
+    "urgent": 3755.666727
+  },
+  "makespan_ms": 71661.46646,
+  "reports_per_hour": 150.70860998955897,
+  "shared_cpu_us": 135301876,
+  "starts": 29,
+  "containers": {
+    "long-a": {
+      "id": "cfc96c0083c7fa2370c84256f3cc57b71639cc848f5715bc042359fbd45a5a72",
+      "tree": "7d23c0279ecd62722b2c0d71d6596bbd9eabdd32",
+      "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/app-swemixeddf424258.slice/docker-cfc96c0083c7fa2370c84256f3cc57b71639cc848f5715bc042359fbd45a5a72.scope",
+      "limits": [
+        "100000 100000",
+        "4294967296",
+        "512"
+      ]
+    },
+    "long-b": {
+      "id": "edfd9c0f2c47c78918472d5be633a320c2e108e9cb472182e6248146b834b106",
+      "tree": "7d23c0279ecd62722b2c0d71d6596bbd9eabdd32",
+      "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/app-swemixeddf424258.slice/docker-edfd9c0f2c47c78918472d5be633a320c2e108e9cb472182e6248146b834b106.scope",
+      "limits": [
+        "100000 100000",
+        "4294967296",
+        "512"
+      ]
+    },
+    "urgent": {
+      "id": "4f2103910b4b60bd60b27afc8a9cd4fd46bb8e050ed0df4abd29f0945148bdcf",
+      "tree": "7d23c0279ecd62722b2c0d71d6596bbd9eabdd32",
+      "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/app-swemixeddf424258.slice/docker-4f2103910b4b60bd60b27afc8a9cd4fd46bb8e050ed0df4abd29f0945148bdcf.scope",
+      "limits": [
+        "100000 100000",
+        "4294967296",
+        "512"
+      ]
+    }
+  },
+  "arrivals_unix_ns": {
+    "long-a": 1796325246571469993,
+    "long-b": 1796325246672915873,
+    "urgent": 1796325246805242228
+  },
+  "published_unix_ns": {
+    "urgent": 1796325250560908604,
+    "long-a": 1796325316967009120,
+    "long-b": 1796325318232936887
+  },
+  "containers_removed": true
+}

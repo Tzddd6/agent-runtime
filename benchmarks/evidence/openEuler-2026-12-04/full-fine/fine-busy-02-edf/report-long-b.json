@@ -1,0 +1,167 @@
+{
+  "active": null,
+  "command_sha256s": [
+    "a910a18294948dc896e0ee4894f87ca1f3b5587c3aacd577d52d4c33b05f0044",
+    "7e9db6698f7cff8c98563aa47e6e9f948219ea33e62faf8bbd3b8a9c36b5fb9e",
+    "1937150fe842c9bdc3c567ed334a32f8ecf4d67051d6ddc29187f002c5c50d9e",
+    "68ca70e8b8e8d432504ddc6f5e9ab9bce071b044b3a4d6d168b066e45e009fc7",
+    "30cf0a4d59c41031a87d9c33676385b6ce22367d9dca2488b699f08f9e9b98c9",
+    "9231888dce6a0846d2a78f129aa28adc2fa9385e1f52643f8432cdcc3cad4dd5",
+    "76feae3727cc326a2aef6fc710ae9d968749e117d9218a1adda0bb82658abd96",
+    "ce4f6219571c93d331d090857fdc6c06c1d852e3bdd232acbe244ab71cfd939a",
+    "92c74ff24fe053a306dfa7779d94f9680af36374b91f2e96ccadcb7f32adc24e",
+    "c2f0fbe0b5df7890027eebf7f1b17812a9f00ba0167e4747d62282afb180dc1a",
+    "84e11dd1e74c504d8dfed2d352c57ea40cc0b9af53a1adcfe421702cc5d1b4dc",
+    "b805f90bdc31d94d1198d46bd3ff679837759ea30360150b62cfbe874fb99915",
+    "3b96d9173fdd5677952f62e97fd5baba79bc2400e1b5ae1fc2b669e02813b253",
+    "94ed1f780727215af441edde5a4969bcdc531cd1c475d9bcf35c1044bc7ec0e6"
+  ],
+  "generation": 14,
+  "manifest_sha256": "84c0fc0402aea7b336116c0ba84d5d7737dd2a031bbd64ffc5d664adeeab26e6",
+  "publication": {
+    "id": "long-b:84c0fc0402aea7b336116c0ba84d5d7737dd2a031bbd64ffc5d664adeeab26e6"
+  },
+  "receipts": [
+    {
+      "generation": 1,
+      "result": {
+        "code": 0,
+        "elapsed_ms": 1939.1956019999998,
+        "finished_unix_ms": 1796324570656,
+        "output": "============================= test process starts ==============================\nexecutable:         /opt/miniconda3/envs/testbed/bin/python  (3.9.20-final-0) [CPython]\narchitecture:       64-bit\ncache:              yes\nground types:       python \nnumpy:              None\nrandom seed:        95714870\nhash randomization: off\n\nsympy/polys/tests/test_fields.py[21] .................f...                  [OK]\n\n======== tests finished: 20 passed, 1 expected to fail, in 0.19 seconds ========\n"
+      },
+      "segment": 0
+    },
+    {
+      "generation": 2,
+      "result": {
+        "code": 0,
+        "elapsed_ms": 2340.62543,
+        "finished_unix_ms": 1796324573027,
+        "output": "============================= test process starts ==============================\nexecutable:         /opt/miniconda3/envs/testbed/bin/python  (3.9.20-final-0) [CPython]\narchitecture:       64-bit\ncache:              yes\nground types:       python \nnumpy:              None\nrandom seed:        16662522\nhash randomization: off\n\nsympy/printing/tests/test_codeprinter.py[3] ...                             [OK]\nsympy/printing/tests/test_conventions.py[3] ..f                             [OK]\nsympy/printing/tests/test_lambdarepr.py[9] .........                        [OK]\nsympy/printing/tests/test_latex.py[155] .........f..............................\n......................................................................f.........\n...................................                                         [OK]\nsympy/printing/tests/test_maple.py[34] ..................................   [OK]\nsympy/printing/tests/test_numpy.py[21] ..sssssssssssssssssss                [OK]\nsympy/printing/tests/test_preview.py[3] ...                                 [OK]\nsympy/printing/tests/test_pycode.py[20] ....s...............                [OK]\nsympy/printing/tests/test_rcode.py[33] .................................    [OK]\n\n= tests finished: 258 passed, 20 skipped, 3 expected to fail, in 1.68 seconds ==\n"
+      },
+      "segment": 1
+    },
+    {
+      "generation": 3,
+      "result": {
+        "code": 0,
+        "elapsed_ms": 1949.622292,
+        "finished_unix_ms": 1796324575017,
+        "output": "============================= test process starts ==============================\nexecutable:         /opt/miniconda3/envs/testbed/bin/python  (3.9.20-final-0) [CPython]\narchitecture:       64-bit\ncache:              yes\nground types:       python \nnumpy:              None\nrandom seed:        44142583\nhash randomization: off\n\nsympy/printing/tests/test_fortran.py[42] .......................................\n...                                                                         [OK]\nsympy/printing/tests/test_glsl.py[29] .............................         [OK]\nsympy/printing/tests/test_jscode.py[24] ........................            [OK]\nsympy/printing/tests/test_mathml.py[108] .......................................\n.....................................................................       [OK]\nsympy/printing/tests/test_octave.py[43] ..................f.....................\n...                                                                         [OK]\nsympy/printing/tests/test_precedence.py[13] .............                   [OK]\nsympy/printing/tests/test_python.py[11] .....f.....                         [OK]\nsympy/printing/tests/test_tableform.py[2] ..                                [OK]\nsympy/printing/tests/test_tensorflow.py[9] .f.sfss..                        [OK]\n\n== tests finished: 274 passed, 3 skipped, 4 expected to fail, in 1.30 seconds ==\n"
+      },
+      "segment": 2
+    },
+    {
+      "generation": 4,
+      "result": {
+        "code": 0,
+        "elapsed_ms": 2833.138892,
+        "finished_unix_ms": 1796324577883,
+        "output": "============================= test process starts ==============================\nexecutable:         /opt/miniconda3/envs/testbed/bin/python  (3.9.20-final-0) [CPython]\narchitecture:       64-bit\ncache:              yes\nground types:       python \nnumpy:              None\nrandom seed:        62135297\nhash randomization: off\n\nsympy/printing/tests/test_c.py[50] ........................................f....\n.....                                                                       [OK]\nsympy/printing/tests/test_cxx.py[7] .......                                 [OK]\nsympy/printing/tests/test_dot.py[10] ..........                             [OK]\nsympy/printing/tests/test_gtk.py[2] f.                                      [OK]\nsympy/printing/tests/test_julia.py[33] ...............f.................    [OK]\nsympy/printing/tests/test_mathematica.py[16] ................               [OK]\nsympy/printing/tests/test_repr.py[43] ..........................................\n.                                                                           [OK]\nsympy/printing/tests/test_rust.py[25] .........................             [OK]\nsympy/printing/tests/test_str.py[94] ...........................................\n...................................................                         [OK]\nsympy/printing/tests/test_tree.py[2] f.                                     [OK]\n\n======= tests finished: 278 passed, 4 expected to fail, in 2.18 seconds ========\n"
+      },
+      "segment": 3
+    },
+    {
+      "generation": 5,
+      "result": {
+        "code": 0,
+        "elapsed_ms": 3048.041146,
+        "finished_unix_ms": 1796324581019,
+        "output": "============================= test process starts ==============================\nexecutable:         /opt/miniconda3/envs/testbed/bin/python  (3.9.20-final-0) [CPython]\narchitecture:       64-bit\ncache:              yes\nground types:       python \nnumpy:              None\nrandom seed:        79375158\nhash randomization: off\n\nsympy/combinatorics/tests/test_perm_groups.py[61] ...............f..............\n.f................w............                                             [OK]\n\n== tests finished: 58 passed, 1 skipped, 2 expected to fail, in 2.44 seconds ===\n"
+      },
+      "segment": 4
+    },
+    {
+      "generation": 6,
+      "result": {
+        "code": 0,
+        "elapsed_ms": 1086.1318820000001,
+        "finished_unix_ms": 1796324582196,
+        "output": "============================= test process starts ==============================\nexecutable:         /opt/miniconda3/envs/testbed/bin/python  (3.9.20-final-0) [CPython]\narchitecture:       64-bit\ncache:              yes\nground types:       python \nnumpy:              None\nrandom seed:        16572798\nhash randomization: off\n\nsympy/combinatorics/tests/test_tensor_can.py[12] .........f..               [OK]\n\n======== tests finished: 11 passed, 1 expected to fail, in 0.50 seconds ========\n"
+      },
+      "segment": 5
+    },
+    {
+      "generation": 7,
+      "result": {
+        "code": 0,
+        "elapsed_ms": 1870.1953549999998,
+        "finished_unix_ms": 1796324584101,
+        "output": "============================= test process starts ==============================\nexecutable:         /opt/miniconda3/envs/testbed/bin/python  (3.9.20-final-0) [CPython]\narchitecture:       64-bit\ncache:              yes\nground types:       python \nnumpy:              None\nrandom seed:        28061161\nhash randomization: off\n\nsympy/combinatorics/tests/test_free_groups.py[21] .....................     [OK]\nsympy/combinatorics/tests/test_group_constructs.py[1] .                     [OK]\nsympy/combinatorics/tests/test_polyhedron.py[2] ..                          [OK]\nsympy/combinatorics/tests/test_schur_number.py[2] ..                        [OK]\nsympy/combinatorics/tests/test_testutil.py[5] .....                         [OK]\n\n================== tests finished: 31 passed, in 1.28 seconds ==================\n"
+      },
+      "segment": 6
+    },
+    {
+      "generation": 8,
+      "result": {
+        "code": 0,
+        "elapsed_ms": 10102.25909,
+        "finished_unix_ms": 1796324594297,
+        "output": "============================= test process starts ==============================\nexecutable:         /opt/miniconda3/envs/testbed/bin/python  (3.9.20-final-0) [CPython]\narchitecture:       64-bit\ncache:              yes\nground types:       python \nnumpy:              None\nrandom seed:        53383586\nhash randomization: off\n\nsympy/combinatorics/tests/test_homomorphisms.py[3] ...                      [OK]\nsympy/combinatorics/tests/test_named_groups.py[6] ......                    [OK]\nsympy/combinatorics/tests/test_pc_groups.py[3] ...                          [OK]\nsympy/combinatorics/tests/test_permutations.py[16] ................         [OK]\nsympy/combinatorics/tests/test_subsets.py[2] ..                             [OK]\n\n================== tests finished: 30 passed, in 9.47 seconds ==================\n"
+      },
+      "segment": 7
+    },
+    {
+      "generation": 9,
+      "result": {
+        "code": 0,
+        "elapsed_ms": 13083.606952,
+        "finished_unix_ms": 1796324607470,
+        "output": "============================= test process starts ==============================\nexecutable:         /opt/miniconda3/envs/testbed/bin/python  (3.9.20-final-0) [CPython]\narchitecture:       64-bit\ncache:              yes\nground types:       python \nnumpy:              None\nrandom seed:        54724619\nhash randomization: off\n\nsympy/combinatorics/tests/test_coset_table.py[4] .w..                       [OK]\nsympy/combinatorics/tests/test_fp_groups.py[8] ..w.....                     [OK]\nsympy/combinatorics/tests/test_generators.py[1] .                           [OK]\nsympy/combinatorics/tests/test_graycode.py[2] ..                            [OK]\nsympy/combinatorics/tests/test_partitions.py[5] .....                       [OK]\nsympy/combinatorics/tests/test_prufer.py[2] ..                              [OK]\nsympy/combinatorics/tests/test_rewriting.py[1] .                            [OK]\nsympy/combinatorics/tests/test_util.py[8] ........                          [OK]\n\n============ tests finished: 29 passed, 2 skipped, in 12.48 seconds ============\n"
+      },
+      "segment": 8
+    },
+    {
+      "generation": 10,
+      "result": {
+        "code": 0,
+        "elapsed_ms": 2349.98915,
+        "finished_unix_ms": 1796324609913,
+        "output": "============================= test process starts ==============================\nexecutable:         /opt/miniconda3/envs/testbed/bin/python  (3.9.20-final-0) [CPython]\narchitecture:       64-bit\ncache:              yes\nground types:       python \nnumpy:              None\nrandom seed:        84398773\nhash randomization: off\n\nsympy/core/tests/test_args.py[950] .........ss..................................\n..............................f.....f.f.sss............s................s.......\n.s.ss.....s...............s..........................s...........sss.....s.s....\n..................ss............................................................\n.................................................s..............................\ns...sss............s......s..sss..............sss..............................s\n......s...................ss..s............s......................s....s..s....s\n..fffffffffff.s.s............s........s...................................s.....\n....................................s...........................................\n...s...............................................s..s...s.....................\n......s....s.s......s....s.....s...........s...s.............s...s...s........s.\n...........X...f................................................................\n.........................                                                   [OK]\n\n________________________________ xpassed tests _________________________________\nsympy/core/tests/test_args.py: test_sympy__diffgeom__diffgeom__BaseCovarDerivativeOp\n\n tests finished: 869 passed, 65 skipped, 15 expected to fail, \n1 expected to fail but passed, in 1.69 seconds \n"
+      },
+      "segment": 9
+    },
+    {
+      "generation": 11,
+      "result": {
+        "code": 0,
+        "elapsed_ms": 8500.819439,
+        "finished_unix_ms": 1796324618504,
+        "output": "============================= test process starts ==============================\nexecutable:         /opt/miniconda3/envs/testbed/bin/python  (3.9.20-final-0) [CPython]\narchitecture:       64-bit\ncache:              yes\nground types:       python \nnumpy:              None\nrandom seed:        54555907\nhash randomization: off\n\nsympy/core/tests/test_cache.py[2] ..                                        [OK]\nsympy/core/tests/test_containers.py[13] .............                       [OK]\nsympy/core/tests/test_expr.py[100] ................................f............\n...........................................f...........                     [OK]\nsympy/core/tests/test_facts.py[10] ..........                               [OK]\nsympy/core/tests/test_logic.py[16] ................                         [OK]\nsympy/core/tests/test_multidimensional.py[1] .                              [OK]\nsympy/core/tests/test_operations.py[8] ........                             [OK]\nsympy/core/tests/test_power.py[34] ..................................       [OK]\nsympy/core/tests/test_relational.py[63] ...............f.....................f..\n.......................                                                     [OK]\nsympy/core/tests/test_singleton.py[3] ...                                   [OK]\nsympy/core/tests/test_subs.py[66] ..............................................\n.f..................                                                        [OK]\nsympy/core/tests/test_var.py[5] .....                                       [OK]\n\n======= tests finished: 316 passed, 5 expected to fail, in 7.85 seconds ========\n"
+      },
+      "segment": 10
+    },
+    {
+      "generation": 12,
+      "result": {
+        "code": 0,
+        "elapsed_ms": 3584.236456,
+        "finished_unix_ms": 1796324622155,
+        "output": "============================= test process starts ==============================\nexecutable:         /opt/miniconda3/envs/testbed/bin/python  (3.9.20-final-0) [CPython]\narchitecture:       64-bit\ncache:              yes\nground types:       python \nnumpy:              None\nrandom seed:        65160840\nhash randomization: off\n\nsympy/core/tests/test_assumptions.py[78] .......................f.....f.........\n..............f........f...............                                     [OK]\nsympy/core/tests/test_compatibility.py[4] ....                              [OK]\nsympy/core/tests/test_equal.py[6] ......                                    [OK]\nsympy/core/tests/test_eval.py[8] ...f....                                   [OK]\nsympy/core/tests/test_match.py[42] ..........f......................f........ \n                                                                            [OK]\nsympy/core/tests/test_noncommutative.py[16] ..f.......ff....                [OK]\nsympy/core/tests/test_numbers.py[99] ...........................................\n.......................f.......................s........                    [OK]\nsympy/core/tests/test_parameters.py[2] ..                                   [OK]\nsympy/core/tests/test_rules.py[1] .                                         [OK]\nsympy/core/tests/test_symbol.py[12] ............                            [OK]\nsympy/core/tests/test_sympify.py[50] ...........f...........................s..s\nfss...s                                                                     [OK]\nsympy/core/tests/test_trace.py[3] ...                                       [OK]\n\n= tests finished: 302 passed, 6 skipped, 13 expected to fail, in 2.94 seconds ==\n"
+      },
+      "segment": 11
+    },
+    {
+      "generation": 13,
+      "result": {
+        "code": 0,
+        "elapsed_ms": 16928.112371,
+        "finished_unix_ms": 1796324639170,
+        "output": "============================= test process starts ==============================\nexecutable:         /opt/miniconda3/envs/testbed/bin/python  (3.9.20-final-0) [CPython]\narchitecture:       64-bit\ncache:              yes\nground types:       python \nnumpy:              None\nrandom seed:        75811151\nhash randomization: off\n\nsympy/core/tests/test_arit.py[93] .....................f.f......................\n...............................................                             [OK]\nsympy/core/tests/test_basic.py[22] ......................                   [OK]\nsympy/core/tests/test_complex.py[18] ..................                     [OK]\nsympy/core/tests/test_constructor_postprocessor.py[3] ..f                   [OK]\nsympy/core/tests/test_count_ops.py[3] ...                                   [OK]\nsympy/core/tests/test_diff.py[8] ........                                   [OK]\nsympy/core/tests/test_evalf.py[54] ......f.f....................................\n.........                                                                   [OK]\nsympy/core/tests/test_expand.py[14] ..............                          [OK]\nsympy/core/tests/test_exprtools.py[12] ............                         [OK]\nsympy/core/tests/test_function.py[83] .....................f....................\n.........................................                                   [OK]\nsympy/core/tests/test_priority.py[7] .......                                [OK]\nsympy/core/tests/test_truediv.py[3] ...                                     [OK]\n\n======= tests finished: 314 passed, 6 expected to fail, in 16.29 seconds =======\n"
+      },
+      "segment": 12
+    },
+    {
+      "generation": 14,
+      "result": {
+        "code": 0,
+        "elapsed_ms": 903.872681,
+        "finished_unix_ms": 1796324640161,
+        "output": "============================= test process starts ==============================\nexecutable:         /opt/miniconda3/envs/testbed/bin/python  (3.9.20-final-0) [CPython]\narchitecture:       64-bit\ncache:              yes\nground types:       python \nnumpy:              None\nrandom seed:        26330923\nhash randomization: off\n\nsympy/polys/tests/test_rings.py[62] ............................................\n..................                                                          [OK]\n\n================== tests finished: 62 passed, in 0.26 seconds ==================\n"
+      },
+      "segment": 13
+    }
+  ],
+  "workflow": "long-b"
+}

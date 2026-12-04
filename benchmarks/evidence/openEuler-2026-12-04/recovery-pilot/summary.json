@@ -1,0 +1,201 @@
+{
+  "pairs": 1,
+  "comparisons": {
+    "active-3": {
+      "metric": "fault_to_report_ms",
+      "controls": {
+        "docker_restart": {
+          "paired_saving_ms": [
+            3450.842509000002
+          ],
+          "median_saving_ms": 3450.842509000002
+        },
+        "dzh_restart": {
+          "paired_saving_ms": [
+            7138.555744999998
+          ],
+          "median_saving_ms": 7138.555744999998
+        }
+      }
+    },
+    "before-publish": {
+      "metric": "fault_to_report_ms",
+      "controls": {
+        "docker_restart": {
+          "paired_saving_ms": [
+            61979.351319
+          ],
+          "median_saving_ms": 61979.351319
+        },
+        "dzh_restart": {
+          "paired_saving_ms": [
+            63008.050043
+          ],
+          "median_saving_ms": 63008.050043
+        }
+      }
+    }
+  },
+  "cases": [
+    {
+      "mode": "dzh_restart",
+      "fault": "active-3",
+      "pair": 1,
+      "first_process_id": 17204,
+      "second_process_id": 17899,
+      "fault_ns": 984437796953,
+      "completed_ns": 1049056753902,
+      "case_elapsed_ms": 72745.115851,
+      "fault_to_report_ms": 64618.956949,
+      "segment_starts_before": [
+        0,
+        1,
+        2
+      ],
+      "segment_starts_after": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "already_committed_restarts": 2,
+      "old_container": "2749ab9fdeecabdef9453b6f3a3295d74447e208724cdcb915fe0aadd0bf2dbf",
+      "new_container": "c13f5a98b66b72dd4d7aacef561c78aae0558017c558c45bca0f13b409da895e",
+      "report_id": "regression-restart:5777d7787b6a509cc34bd4cf680ac9796fe317e37d20b19c3f37639450ce5e38"
+    },
+    {
+      "mode": "docker_restart",
+      "fault": "active-3",
+      "pair": 1,
+      "first_process_id": 22333,
+      "second_process_id": 23081,
+      "fault_ns": 1060373077718,
+      "completed_ns": 1121304321431,
+      "case_elapsed_ms": 68605.272818,
+      "fault_to_report_ms": 60931.243713,
+      "segment_starts_before": [
+        0,
+        1,
+        2
+      ],
+      "segment_starts_after": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "already_committed_restarts": 2,
+      "old_container": "d015c5ca6a5a2d3fa7864b6b60d4eae5c81f6965fdacf854cf21c68e593d96f0",
+      "new_container": "6e4d256ec5563b750963d1c3d845d6c996c876849c00f37c02c7501b5ffb7fe6",
+      "report_id": "docker-aed49e6f2c1b47789dcbcabeeeff7219"
+    },
+    {
+      "mode": "dzh_resume",
+      "fault": "active-3",
+      "pair": 1,
+      "first_process_id": 24287,
+      "second_process_id": 24928,
+      "fault_ns": 1132808483096,
+      "completed_ns": 1190288884300,
+      "case_elapsed_ms": 65382.358618,
+      "fault_to_report_ms": 57480.401204,
+      "segment_starts_before": [
+        0,
+        1,
+        2
+      ],
+      "segment_starts_after": [
+        2,
+        3,
+        4
+      ],
+      "already_committed_restarts": 0,
+      "old_container": "afdefa0f28afa98f99cce326bccf57995b82fcdc27648a722c1b234d6338887f",
+      "new_container": "504c5cdcef786d8a27bbb90f908d6851b8ba1b85098db2d846378f6fee4903d0",
+      "report_id": "regression:5777d7787b6a509cc34bd4cf680ac9796fe317e37d20b19c3f37639450ce5e38"
+    },
+    {
+      "mode": "docker_restart",
+      "fault": "before-publish",
+      "pair": 1,
+      "first_process_id": 28640,
+      "second_process_id": 29842,
+      "fault_ns": 1252558831834,
+      "completed_ns": 1314701666143,
+      "case_elapsed_ms": 120621.796116,
+      "fault_to_report_ms": 62142.834309,
+      "segment_starts_before": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "segment_starts_after": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "already_committed_restarts": 5,
+      "old_container": "5bf3be504ba4cd4de22bcfa32ba29fd6678f9e50e57c48a7c2df2f0588686a8e",
+      "new_container": "453981619da18768c6712ffe7fe612434a7dc9a89e04e3744e7b40600b65bf8c",
+      "report_id": "docker-82bbe4a274a7451688220318b29aa59e"
+    },
+    {
+      "mode": "dzh_restart",
+      "fault": "before-publish",
+      "pair": 1,
+      "first_process_id": 31035,
+      "second_process_id": 34518,
+      "fault_ns": 1377072246040,
+      "completed_ns": 1440243779073,
+      "case_elapsed_ms": 121922.630666,
+      "fault_to_report_ms": 63171.533033,
+      "segment_starts_before": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "segment_starts_after": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "already_committed_restarts": 5,
+      "old_container": "fc5551aff5828680e2b984633cbc08165542fc87e7abb548a141bd497eaf1b92",
+      "new_container": "fa365b03f5d13f9de40822bcac5cd7813a2ca2de5093095d2452e6375a85905c",
+      "report_id": "regression-restart:efeeb785b8caebe2a66f0837026c7f0ed61eb6be5cd3d34ea5d7f6136df89bd3"
+    },
+    {
+      "mode": "dzh_resume",
+      "fault": "before-publish",
+      "pair": 1,
+      "first_process_id": 38746,
+      "second_process_id": 42159,
+      "fault_ns": 1502442185382,
+      "completed_ns": 1502605668372,
+      "case_elapsed_ms": 58737.167344,
+      "fault_to_report_ms": 163.48299,
+      "segment_starts_before": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "segment_starts_after": [],
+      "already_committed_restarts": 0,
+      "old_container": "424ba2003fd291b5f5e4f153ce01b6f6c4ad39ce578dbf2c8bffc61a52cf1f33",
+      "new_container": null,
+      "report_id": "regression:efeeb785b8caebe2a66f0837026c7f0ed61eb6be5cd3d34ea5d7f6136df89bd3"
+    }
+  ]
+}

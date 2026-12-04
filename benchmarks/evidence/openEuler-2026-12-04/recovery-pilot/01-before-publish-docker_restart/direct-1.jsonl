@@ -1,0 +1,11 @@
+{"event": "dispatch", "ts_ns": 1194242879749, "segment": 0, "container": "5bf3be504ba4cd4de22bcfa32ba29fd6678f9e50e57c48a7c2df2f0588686a8e", "command_sha256": "994447111d291e468008bb28baea16bfb1eab2cf6ee5e164bb4d19da44cea24a"}
+{"event": "exec_complete", "ts_ns": 1196018218642, "segment": 0, "container": "5bf3be504ba4cd4de22bcfa32ba29fd6678f9e50e57c48a7c2df2f0588686a8e"}
+{"event": "dispatch", "ts_ns": 1196080131069, "segment": 1, "container": "5bf3be504ba4cd4de22bcfa32ba29fd6678f9e50e57c48a7c2df2f0588686a8e", "command_sha256": "5a1b282d13f5eba49036d877b11da0b0f7dfcb12926513eb9b47807deecf331c"}
+{"event": "exec_complete", "ts_ns": 1201021035550, "segment": 1, "container": "5bf3be504ba4cd4de22bcfa32ba29fd6678f9e50e57c48a7c2df2f0588686a8e"}
+{"event": "dispatch", "ts_ns": 1201083124790, "segment": 2, "container": "5bf3be504ba4cd4de22bcfa32ba29fd6678f9e50e57c48a7c2df2f0588686a8e", "command_sha256": "138f96bae077fbca6f2e40726d33a30c7e9991e784cfad685bbad45dc6474cff"}
+{"event": "exec_complete", "ts_ns": 1225088156059, "segment": 2, "container": "5bf3be504ba4cd4de22bcfa32ba29fd6678f9e50e57c48a7c2df2f0588686a8e"}
+{"event": "dispatch", "ts_ns": 1225149107147, "segment": 3, "container": "5bf3be504ba4cd4de22bcfa32ba29fd6678f9e50e57c48a7c2df2f0588686a8e", "command_sha256": "9b6d98733e8dfd9f31ba334ab4d71a6dbe0bfb33c42f88f74dc87e8f31e0440a"}
+{"event": "exec_complete", "ts_ns": 1251611453474, "segment": 3, "container": "5bf3be504ba4cd4de22bcfa32ba29fd6678f9e50e57c48a7c2df2f0588686a8e"}
+{"event": "dispatch", "ts_ns": 1251672870420, "segment": 4, "container": "5bf3be504ba4cd4de22bcfa32ba29fd6678f9e50e57c48a7c2df2f0588686a8e", "command_sha256": "50cb3a962a621a1fd107164f651fa71c736757167ad8e83686f74f8a63e98c1c"}
+{"event": "exec_complete", "ts_ns": 1252487149107, "segment": 4, "container": "5bf3be504ba4cd4de22bcfa32ba29fd6678f9e50e57c48a7c2df2f0588686a8e"}
+{"event": "fault_ready", "ts_ns": 1252549236626, "segment": 4, "phase": "before_publish", "container": "5bf3be504ba4cd4de22bcfa32ba29fd6678f9e50e57c48a7c2df2f0588686a8e"}

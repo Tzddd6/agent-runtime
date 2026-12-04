@@ -1,0 +1,29 @@
+{
+  "mode": "docker_restart",
+  "fault": "before-publish",
+  "pair": 1,
+  "first_process_id": 28640,
+  "second_process_id": 29842,
+  "fault_ns": 1252558831834,
+  "completed_ns": 1314701666143,
+  "case_elapsed_ms": 120621.796116,
+  "fault_to_report_ms": 62142.834309,
+  "segment_starts_before": [
+    0,
+    1,
+    2,
+    3,
+    4
+  ],
+  "segment_starts_after": [
+    0,
+    1,
+    2,
+    3,
+    4
+  ],
+  "already_committed_restarts": 5,
+  "old_container": "5bf3be504ba4cd4de22bcfa32ba29fd6678f9e50e57c48a7c2df2f0588686a8e",
+  "new_container": "453981619da18768c6712ffe7fe612434a7dc9a89e04e3744e7b40600b65bf8c",
+  "report_id": "docker-82bbe4a274a7451688220318b29aa59e"
+}

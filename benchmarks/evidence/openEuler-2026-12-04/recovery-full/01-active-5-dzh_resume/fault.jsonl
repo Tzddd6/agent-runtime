@@ -1,0 +1,1 @@
+{"event": "sigkill", "ts_ns": 2298921352492, "fault": "active-5", "witness": {"segment": 4, "container_pid": 146, "command_started_ns": 2298543449697}, "fault_ns": 2298695103963, "killed_process": 79328, "old_container": "9d93391a9db6b49aee3a022fdab6d7a1049c6274eec76fb7818fa00c99f84954", "receipts_before": 4, "reclaim_refused": "remove the old leased container before reclaiming"}

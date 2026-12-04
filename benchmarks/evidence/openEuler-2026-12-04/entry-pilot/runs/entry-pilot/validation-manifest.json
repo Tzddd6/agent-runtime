@@ -1,0 +1,74 @@
+{
+  "workflow": "entry-pilot",
+  "input_sha256": "a039fd62aa8bbeae6f7b3d00494e9be27c275f101bd95986d795b08311937e28",
+  "manifest": {
+    "version": 1,
+    "image_id": "sha256:fcfe2aec281d3a1af6a71bedef4637a446bcb076e0acdec6fec03b9b25a346f2",
+    "base": "cffd4e0f86fefd4802349a9f9b19ed70934ea354",
+    "base_tree": "7d23c0279ecd62722b2c0d71d6596bbd9eabdd32",
+    "worktree_tree": "762dc917ba4b3b68f2c571a67c42ad955e46d53f",
+    "diff_sha256": "fb98920b3f5e8182ebf169b56ec64eb1e564d8b4132a4ceff1400c68e4833472",
+    "patch_sha256": "fb98920b3f5e8182ebf169b56ec64eb1e564d8b4132a4ceff1400c68e4833472",
+    "run_args": [
+      "--rm",
+      "--network=none",
+      "--cpus=2",
+      "--memory=4g",
+      "--pids-limit=512",
+      "--cap-drop=ALL",
+      "--security-opt=no-new-privileges"
+    ],
+    "segments": [
+      {
+        "args": [
+          "exec",
+          "-w",
+          "/testbed",
+          "-e",
+          "PAGER=cat",
+          "-e",
+          "MANPAGER=cat",
+          "-e",
+          "LESS=-R",
+          "-e",
+          "PIP_PROGRESS_BAR=off",
+          "-e",
+          "TQDM_DISABLE=1",
+          "-e",
+          "BASH_ENV=/root/.bashrc",
+          "<container>",
+          "bash",
+          "-c",
+          "cd /testbed && git diff --cached --check"
+        ],
+        "estimate_ms": 300
+      },
+      {
+        "args": [
+          "exec",
+          "-w",
+          "/testbed",
+          "-e",
+          "PAGER=cat",
+          "-e",
+          "MANPAGER=cat",
+          "-e",
+          "LESS=-R",
+          "-e",
+          "PIP_PROGRESS_BAR=off",
+          "-e",
+          "TQDM_DISABLE=1",
+          "-e",
+          "BASH_ENV=/root/.bashrc",
+          "<container>",
+          "bash",
+          "-c",
+          "cd /testbed && python -c 'import sympy; x = sympy.Symbol(\"x\"); assert not hasattr(x, \"__dict__\"); assert x + x == 2*x; print(\"patch-validated\")'"
+        ],
+        "estimate_ms": 1300
+      }
+    ],
+    "deadline_ms": null,
+    "restore_cost_ms": 0
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "mode": "dzh_resume",
+  "fault": "before-commit-3",
+  "pair": 1,
+  "first_process_id": 84252,
+  "second_process_id": 84936,
+  "fault_ns": 2461120152057,
+  "completed_ns": 2518362265647,
+  "case_elapsed_ms": 87667.539093,
+  "fault_to_report_ms": 57242.11359,
+  "segment_starts_before": [
+    0,
+    1,
+    2
+  ],
+  "segment_starts_after": [
+    2,
+    3,
+    4
+  ],
+  "already_committed_restarts": 0,
+  "old_container": "9a92b53d02380c8051eb2672e045aebacaa8467a3f53ee37df2518d41b432b00",
+  "new_container": "cf4c7f55313a6f97b918fae2dfe26588c4af64899a79574b658992d91bc33afb",
+  "report_id": "regression:674abae2c613fce684314b0ac9aac91876c9ba70654420347680e3470dc0c36a"
+}

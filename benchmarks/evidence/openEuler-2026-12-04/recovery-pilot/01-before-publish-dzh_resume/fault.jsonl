@@ -1,0 +1,1 @@
+{"event": "sigkill", "ts_ns": 1502594579469, "fault": "before-publish", "witness": {"segment": 4, "phase": "before_publish", "receipts": 5}, "fault_ns": 1502442185382, "killed_process": 38746, "old_container": "424ba2003fd291b5f5e4f153ce01b6f6c4ad39ce578dbf2c8bffc61a52cf1f33", "receipts_before": 5, "reclaim_refused": null}

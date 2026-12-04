@@ -1,0 +1,23 @@
+{
+  "mode": "dzh_restart",
+  "fault": "none",
+  "pair": 1,
+  "first_process_id": 43803,
+  "second_process_id": null,
+  "fault_ns": null,
+  "completed_ns": 1626619144502,
+  "case_elapsed_ms": 58775.969272,
+  "fault_to_report_ms": null,
+  "segment_starts_before": [
+    0,
+    1,
+    2,
+    3,
+    4
+  ],
+  "segment_starts_after": [],
+  "already_committed_restarts": 0,
+  "old_container": "b1d39c0478a706d51d1e6d0436ecb90916c379ec4fb74407eecfac3f99f653a4",
+  "new_container": null,
+  "report_id": "regression:887ee16059e9238c8655f76c40a18bf14f27632d761131f15b2540a142440ba6"
+}

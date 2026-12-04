@@ -1,0 +1,21 @@
+{
+  "cases_verified": 13,
+  "total_expected": 126,
+  "counts": {
+    "active-2/docker_restart": 1,
+    "active-2/dzh_restart": 1,
+    "active-2/dzh_resume": 1,
+    "active-3/docker_restart": 1,
+    "active-3/dzh_restart": 1,
+    "active-3/dzh_resume": 1,
+    "active-5/docker_restart": 1,
+    "active-5/dzh_restart": 1,
+    "active-5/dzh_resume": 1,
+    "before-commit-3/dzh_resume": 1,
+    "none/docker_restart": 1,
+    "none/dzh_restart": 1,
+    "none/dzh_resume": 1
+  },
+  "real_file_count": 87,
+  "prior_group_restarts": 14
+}

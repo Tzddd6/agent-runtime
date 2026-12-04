@@ -1,0 +1,24 @@
+{
+  "active": null,
+  "command_sha256s": [
+    "b3b36e5a6cded3a552a9ba5f5633b2bcb0f740a19473496a5501c34224bc98ca"
+  ],
+  "generation": 1,
+  "manifest_sha256": "deb1611b8da10fbd25da567caeffae91b4e52532ce7ca2d29b35793978a2a908",
+  "publication": {
+    "id": "urgent:deb1611b8da10fbd25da567caeffae91b4e52532ce7ca2d29b35793978a2a908"
+  },
+  "receipts": [
+    {
+      "generation": 1,
+      "result": {
+        "code": 0,
+        "elapsed_ms": 1670.04324,
+        "finished_unix_ms": 1796321671060,
+        "output": "patch-validated\n"
+      },
+      "segment": 0
+    }
+  ],
+  "workflow": "urgent"
+}
