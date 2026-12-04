@@ -1,0 +1,341 @@
+//! Concurrent request dispatcher with per-request timeout, cancellation, and zero retries.
+
+use crate::mock::run_mock;
+use crate::profiles::{ActiveCallGuard, Broker, ResolvedModelConfig};
+use crate::protocol::{ClientFrame, ServerFrame, DEFAULT_TIMEOUT_MS};
+use crate::upstream::UpstreamClient;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot, Semaphore};
+
+const MAX_CONCURRENT_COMPLETIONS: usize = 64;
+
+pub type DeltaSink = mpsc::Sender<String>;
+
+type Inflight = Arc<Mutex<HashMap<u64, Option<oneshot::Sender<()>>>>>;
+
+struct InflightGuard {
+    id: u64,
+    inflight: Inflight,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.inflight.lock() {
+            map.remove(&self.id);
+        }
+    }
+}
+
+enum CompletionTarget {
+    Mock { model_name: String },
+    Upstream(ResolvedModelConfig),
+}
+
+pub(crate) struct Completion {
+    frame: ClientFrame,
+    target: CompletionTarget,
+    cancel: oneshot::Receiver<()>,
+    deadline: tokio::time::Instant,
+    _inflight: InflightGuard,
+    _active_call: ActiveCallGuard,
+}
+
+pub struct Engine {
+    pub broker: Broker,
+    upstream: UpstreamClient,
+    semaphore: Arc<Semaphore>,
+    inflight: Inflight,
+    admission: Mutex<()>,
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Engine {
+    pub fn try_new() -> Result<Self, reqwest::Error> {
+        Ok(Self {
+            broker: Broker::default(),
+            upstream: UpstreamClient::new()?,
+            semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_COMPLETIONS)),
+            inflight: Arc::new(Mutex::new(HashMap::new())),
+            admission: Mutex::new(()),
+        })
+    }
+
+    pub fn new() -> Self {
+        Self::try_new().expect("failed to initialize upstream HTTP client")
+    }
+
+    pub async fn dispatch(&self, frame: ClientFrame, sink: DeltaSink) -> ServerFrame {
+        if frame.op == "complete" {
+            return match self.admit(frame) {
+                Ok(completion) => self.run(completion, sink).await,
+                Err(response) => response,
+            };
+        }
+        self.control(frame)
+    }
+
+    pub(crate) fn control(&self, frame: ClientFrame) -> ServerFrame {
+        let _order = self.admission.lock().expect("admission lock poisoned");
+        match frame.op.as_str() {
+            "status" => ServerFrame::result(frame.id, self.broker.status()),
+            "profiles" => ServerFrame::result(frame.id, self.broker.profiles_info()),
+            "save" => match self.broker.save_profile(&frame.value) {
+                Ok(res) => ServerFrame::result(frame.id, res),
+                Err(err) => {
+                    ServerFrame::error(frame.id, err.code, "Model service operation failed")
+                }
+            },
+            "select" => {
+                let Some(profile_id) = frame.value.get("id").and_then(Value::as_str) else {
+                    return ServerFrame::error(
+                        frame.id,
+                        "INVALID_PROFILE",
+                        "Model service operation failed",
+                    );
+                };
+                match self.broker.select_profile(profile_id) {
+                    Ok(res) => ServerFrame::result(frame.id, res),
+                    Err(err) => {
+                        ServerFrame::error(frame.id, err.code, "Model service operation failed")
+                    }
+                }
+            }
+            "remove" => {
+                let Some(profile_id) = frame.value.get("id").and_then(Value::as_str) else {
+                    return ServerFrame::error(
+                        frame.id,
+                        "INVALID_PROFILE",
+                        "Model service operation failed",
+                    );
+                };
+                match self.broker.remove_profile(profile_id) {
+                    Ok(res) => ServerFrame::result(frame.id, res),
+                    Err(err) => {
+                        ServerFrame::error(frame.id, err.code, "Model service operation failed")
+                    }
+                }
+            }
+            "ping" => ServerFrame::result(frame.id, json!({ "ok": true })),
+            "cancel" => {
+                let Some(target_id) = frame.value.get("id").and_then(Value::as_u64) else {
+                    return ServerFrame::error(
+                        frame.id,
+                        "INVALID_REQUEST",
+                        "Model service operation failed",
+                    );
+                };
+                let cancelled = self.cancel(target_id);
+                ServerFrame::result(frame.id, json!({ "cancelled": cancelled, "id": target_id }))
+            }
+            _ => ServerFrame::error(frame.id, "UNSUPPORTED_OP", "Model service operation failed"),
+        }
+    }
+
+    pub(crate) fn admit(&self, frame: ClientFrame) -> Result<Completion, ServerFrame> {
+        let _order = self.admission.lock().expect("admission lock poisoned");
+        let requested_model = frame.value.get("model").and_then(Value::as_str);
+        let is_mock_requested = requested_model == Some("mock-aios-core");
+        let configured = self
+            .broker
+            .status()
+            .get("configured")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        if !is_mock_requested && !configured {
+            return Err(ServerFrame::error(
+                frame.id,
+                "MODEL_NOT_CONFIGURED",
+                "Model service operation failed",
+            ));
+        }
+
+        let target = if is_mock_requested {
+            CompletionTarget::Mock {
+                model_name: "mock-aios-core".to_string(),
+            }
+        } else if let Some(cfg) = self.broker.resolve_selected(requested_model) {
+            CompletionTarget::Upstream(cfg)
+        } else {
+            CompletionTarget::Mock {
+                model_name: "mock-aios-core".to_string(),
+            }
+        };
+
+        let timeout_ms = frame
+            .value
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_TIMEOUT_MS);
+        let timeout = Duration::from_millis(timeout_ms);
+
+        let deadline = tokio::time::Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| {
+                ServerFrame::error(
+                    frame.id,
+                    "INVALID_TIMEOUT",
+                    "Model service operation failed",
+                )
+            })?;
+        let (cancel_tx, cancel) = oneshot::channel();
+        let mut map = self.inflight.lock().expect("inflight lock poisoned");
+        if map.contains_key(&frame.id) {
+            return Err(ServerFrame::error(
+                frame.id,
+                "DUPLICATE_ID",
+                "Model service operation failed",
+            ));
+        }
+        map.insert(frame.id, Some(cancel_tx));
+        let pending = InflightGuard {
+            id: frame.id,
+            inflight: Arc::clone(&self.inflight),
+        };
+        Ok(Completion {
+            frame,
+            target,
+            cancel,
+            deadline,
+            _inflight: pending,
+            _active_call: self.broker.begin_call(),
+        })
+    }
+
+    pub(crate) async fn run(&self, completion: Completion, sink: DeltaSink) -> ServerFrame {
+        let Completion {
+            frame,
+            target,
+            mut cancel,
+            deadline,
+            _inflight,
+            _active_call,
+        } = completion;
+        let work = async {
+            match target {
+                CompletionTarget::Upstream(cfg) => {
+                    let _permit = self
+                        .semaphore
+                        .acquire()
+                        .await
+                        .expect("engine semaphore closed");
+                    match self.upstream.complete(&cfg, &frame.value, sink).await {
+                        Ok(outcome) => {
+                            if outcome.finish_reason != "stop"
+                                && outcome.finish_reason != "tool_calls"
+                            {
+                                ServerFrame::result(
+                                    frame.id,
+                                    json!({
+                                        "response_message": Value::Null,
+                                        "tool_calls": Value::Null,
+                                        "finished": true,
+                                        "error": "Incomplete model output; no replay",
+                                        "status_code": 502,
+                                        "finish_reason": outcome.finish_reason,
+                                        "model": outcome.model,
+                                        "usage": outcome.usage,
+                                    }),
+                                )
+                            } else {
+                                ServerFrame::result(
+                                    frame.id,
+                                    json!({
+                                        "response_message": outcome.content,
+                                        "tool_calls": outcome.tool_calls,
+                                        "finished": true,
+                                        "error": Value::Null,
+                                        "status_code": 200,
+                                        "finish_reason": outcome.finish_reason,
+                                        "model": outcome.model,
+                                        "usage": outcome.usage,
+                                    }),
+                                )
+                            }
+                        }
+                        Err(err) => ServerFrame::result(
+                            frame.id,
+                            json!({
+                                "response_message": Value::Null,
+                                "tool_calls": Value::Null,
+                                "finished": true,
+                                "error": err.message,
+                                "status_code": err.status_code,
+                                "finish_reason": "error",
+                                "metadata": err.metadata,
+                                "usage": {},
+                            }),
+                        ),
+                    }
+                }
+                CompletionTarget::Mock { model_name } => {
+                    let _permit = self
+                        .semaphore
+                        .acquire()
+                        .await
+                        .expect("engine semaphore closed");
+                    let delay = frame
+                        .value
+                        .get("per_token_delay")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
+                    let stream = frame.value["stream"].as_bool().unwrap_or(false);
+                    let resp = run_mock(&frame.value, &model_name, delay, stream.then_some(&sink)).await;
+                    ServerFrame::result(frame.id, resp)
+                }
+            }
+        };
+
+        tokio::select! {
+            biased;
+            _ = &mut cancel => {
+                ServerFrame::error(frame.id, "MODEL_CANCELLED", "Model service operation failed")
+            }
+            _ = tokio::time::sleep_until(deadline) => ServerFrame::result(
+                frame.id,
+                json!({
+                    "response_message": Value::Null,
+                    "tool_calls": Value::Null,
+                    "finished": true,
+                    "error": "Model request timed out; no replay",
+                    "status_code": 504,
+                    "finish_reason": "timeout",
+                    "usage": {},
+                }),
+            ),
+            response = work => response,
+        }
+    }
+
+    pub fn cancel(&self, id: u64) -> bool {
+        let tx = {
+            let mut map = self.inflight.lock().expect("inflight lock poisoned");
+            map.get_mut(&id).and_then(Option::take)
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear(&self) {
+        let txs: Vec<oneshot::Sender<()>> = {
+            let mut map = self.inflight.lock().expect("inflight lock poisoned");
+            map.drain().filter_map(|(_, tx)| tx).collect()
+        };
+        for tx in txs {
+            let _ = tx.send(());
+        }
+        self.broker.clear();
+    }
+}

@@ -1,1 +1,0 @@
-{"segments":[{"command":"cd /testbed && git diff --cached --check","estimate_ms":300},{"command":"cd /testbed && python -c 'import sympy; x = sympy.Symbol(\"x\"); assert not hasattr(x, \"__dict__\"); assert x + x == 2*x; print(\"patch-validated\")'","estimate_ms":1300}]}

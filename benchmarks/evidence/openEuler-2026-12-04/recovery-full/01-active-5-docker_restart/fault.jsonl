@@ -1,1 +1,0 @@
-{"event": "sigkill", "ts_ns": 2365852547927, "fault": "active-5", "witness": {"segment": 4, "container_pid": 147, "command_started_ns": 2365518766496}, "fault_ns": 2365669297875, "killed_process": 81606, "old_container": "2594ae6417cd5d577b366795fa3ac5f6be75e948e47111fd0dbf082dccb95a88", "receipts_before": 4, "reclaim_refused": null}

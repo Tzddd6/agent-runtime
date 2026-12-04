@@ -1,0 +1,324 @@
+//! HTTP/2 + rustls upstream client with no redirects and per-request streaming.
+
+use crate::profiles::{provider_endpoint, ResolvedModelConfig};
+use crate::streaming::{
+    encode_responses_input, error_metadata, parse_chat_json_body, ChatStreamParser, ErrorMetadata,
+    ResponsesStreamParser, StreamError, StreamOutcome, MAX_BYTES,
+};
+use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use serde_json::{json, Value};
+use std::time::Duration;
+use tokio::sync::mpsc;
+use zeroize::Zeroizing;
+
+const MAX_JSON_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+fn thinking_parameter(cfg: &ResolvedModelConfig, query: &Value) -> Result<Option<Value>, UpstreamError> {
+    let Some(requested) = query.get("thinking_mode") else {
+        return Ok(None);
+    };
+    let value = requested.as_str();
+    let supports_thinking = cfg.protocol != "responses"
+        && (cfg.backend == "deepseek"
+            || (matches!(cfg.backend.as_str(), "ollama" | "vllm")
+                && cfg.name.starts_with("deepseek-")));
+    if !supports_thinking || !matches!(value, Some("enabled" | "disabled")) {
+        return Err(UpstreamError {
+            status_code: 400,
+            message: "Explicit thinking mode requires a compatible DeepSeek Chat Completions profile",
+            metadata: ErrorMetadata::default(),
+        });
+    }
+    Ok(Some(json!({"type": value})))
+}
+
+pub struct UpstreamClient {
+    client: reqwest::Client,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamError {
+    pub status_code: u16,
+    pub message: &'static str,
+    pub metadata: ErrorMetadata,
+}
+
+impl UpstreamError {
+    pub fn internal() -> Self {
+        Self {
+            status_code: 500,
+            message: "Model request could not be completed",
+            metadata: ErrorMetadata::default(),
+        }
+    }
+
+    pub fn missing_credential() -> Self {
+        Self {
+            status_code: 503,
+            message: "Model provider credential is missing",
+            metadata: ErrorMetadata::default(),
+        }
+    }
+
+    pub fn stream_mismatch() -> Self {
+        Self {
+            status_code: 502,
+            message: "MODEL_STREAM_MISMATCH: final text differs from stream; no replay",
+            metadata: ErrorMetadata::default(),
+        }
+    }
+
+    fn from_stream_error(err: StreamError) -> Self {
+        let mut result = if err.code == "MODEL_STREAM_MISMATCH" {
+            Self::stream_mismatch()
+        } else {
+            Self::internal()
+        };
+        result.metadata = err.metadata;
+        result
+    }
+}
+
+impl UpstreamClient {
+    pub fn new() -> Result<Self, reqwest::Error> {
+        let client = reqwest::Client::builder()
+            .use_rustls_tls()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(10))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(8)
+            .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+            .http2_keep_alive_while_idle(true)
+            .http2_adaptive_window(true)
+            .build()?;
+        Ok(Self { client })
+    }
+
+    fn request(
+        &self,
+        cfg: &ResolvedModelConfig,
+        route: &str,
+        payload: &Value,
+    ) -> Result<reqwest::RequestBuilder, UpstreamError> {
+        let is_loopback_provider = matches!(cfg.backend.as_str(), "vllm" | "ollama");
+        let has_key = cfg.api_key.as_ref().is_some_and(|k| !k.is_empty());
+        if !is_loopback_provider && !has_key {
+            return Err(UpstreamError::missing_credential());
+        }
+        let base = provider_endpoint(&cfg.backend, &cfg.hostname)
+            .map_err(|_| UpstreamError::internal())?;
+        let bytes = serde_json::to_vec(payload).map_err(|_| UpstreamError::internal())?;
+        let mut req = self
+            .client
+            .post(format!("{base}/{route}"))
+            .header(CONTENT_TYPE, "application/json")
+            .body(bytes);
+        if let Some(key) = &cfg.api_key {
+            if !key.is_empty() {
+                let bearer = Zeroizing::new(format!("Bearer {}", key.as_str()));
+                let mut val =
+                    HeaderValue::from_str(&bearer).map_err(|_| UpstreamError::internal())?;
+                val.set_sensitive(true);
+                req = req.header(AUTHORIZATION, val);
+            }
+        }
+        Ok(req)
+    }
+
+    /// Never propagate an upstream error body. Only its two allowlisted categories cross IPC.
+    async fn send(req: reqwest::RequestBuilder) -> Result<reqwest::Response, UpstreamError> {
+        let mut response = req.send().await.map_err(|_| UpstreamError::internal())?;
+        if response.status().is_success() {
+            return Ok(response);
+        }
+        let mut error = UpstreamError::internal();
+        if response.status().is_client_error() || response.status().is_server_error() {
+            let mut bytes = Vec::new();
+            while let Ok(Some(chunk)) = response.chunk().await {
+                if bytes.len().saturating_add(chunk.len()) > MAX_BYTES {
+                    return Err(error);
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            if let Ok(body) = serde_json::from_slice(&bytes) {
+                error.metadata = error_metadata(&body);
+            }
+        }
+        Err(error)
+    }
+
+    pub async fn complete(
+        &self,
+        cfg: &ResolvedModelConfig,
+        query: &Value,
+        sink: mpsc::Sender<String>,
+    ) -> Result<StreamOutcome, UpstreamError> {
+        let thinking = thinking_parameter(cfg, query)?;
+        if cfg.backend == "aizex" || cfg.protocol == "responses" {
+            return self.complete_responses(cfg, query, sink).await;
+        }
+        self.complete_chat(cfg, query, sink, thinking).await
+    }
+
+    async fn complete_responses(
+        &self,
+        cfg: &ResolvedModelConfig,
+        query: &Value,
+        sink: mpsc::Sender<String>,
+    ) -> Result<StreamOutcome, UpstreamError> {
+        if query.get("seed").is_some_and(|v| !v.is_null()) {
+            return Err(UpstreamError::internal());
+        }
+
+        let messages = query
+            .get("messages")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let tools = query
+            .get("tools")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice);
+
+        let mut payload =
+            encode_responses_input(messages, tools).map_err(|_| UpstreamError::internal())?;
+        let obj = payload
+            .as_object_mut()
+            .ok_or_else(UpstreamError::internal)?;
+        obj.insert("model".to_string(), Value::String(cfg.name.clone()));
+        obj.insert(
+            "max_output_tokens".to_string(),
+            json!(query
+                .get("max_new_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(1024)),
+        );
+        obj.insert("stream".to_string(), Value::Bool(true));
+        obj.insert("store".to_string(), Value::Bool(false));
+        if let Some(tc) = query.get("tool_choice").filter(|v| !v.is_null()) {
+            obj.insert("tool_choice".to_string(), tc.clone());
+        }
+
+        let mut resp = Self::send(self.request(cfg, "responses", &payload)?).await?;
+
+        let mut parser = ResponsesStreamParser::new(&cfg.name, MAX_BYTES);
+        while let Some(chunk) = resp.chunk().await.map_err(|_| UpstreamError::internal())? {
+            let mut pending = Vec::new();
+            let decoded = parser.feed(&chunk, &mut |delta| pending.push(delta.to_string()));
+            for delta in pending {
+                let _ = sink.send(delta).await;
+            }
+            decoded.map_err(UpstreamError::from_stream_error)?;
+            if parser.is_done() {
+                break;
+            }
+        }
+        parser.finish().map_err(UpstreamError::from_stream_error)
+    }
+
+    async fn complete_chat(
+        &self,
+        cfg: &ResolvedModelConfig,
+        query: &Value,
+        sink: mpsc::Sender<String>,
+        thinking: Option<Value>,
+    ) -> Result<StreamOutcome, UpstreamError> {
+        let query_stream = query
+            .get("stream")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let mut payload = json!({
+            "model": cfg.name,
+            "messages": query.get("messages").cloned().unwrap_or_else(|| json!([])),
+            "temperature": query.get("temperature").and_then(Value::as_f64).unwrap_or(0.7),
+            "max_tokens": query.get("max_new_tokens").and_then(Value::as_u64).unwrap_or(1024),
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(thinking) = thinking {
+                obj.insert("thinking".to_owned(), thinking);
+            }
+            if let Some(tools) = query
+                .get("tools")
+                .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+            {
+                obj.insert("tools".to_string(), tools.clone());
+            }
+            if let Some(seed) = query.get("seed").filter(|v| !v.is_null()) {
+                obj.insert("seed".to_string(), seed.clone());
+            }
+            if let Some(tc) = query.get("tool_choice").filter(|v| !v.is_null()) {
+                obj.insert("tool_choice".to_string(), tc.clone());
+            }
+            if query_stream {
+                obj.insert("stream".to_string(), Value::Bool(true));
+                obj.insert("stream_options".to_string(), json!({"include_usage": true}));
+            }
+        }
+
+        let mut resp = Self::send(self.request(cfg, "chat/completions", &payload)?).await?;
+
+        let is_sse = query_stream
+            || resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+
+        if is_sse {
+            let mut parser = ChatStreamParser::new(&cfg.name, MAX_BYTES);
+            while let Some(chunk) = resp.chunk().await.map_err(|_| UpstreamError::internal())? {
+                let mut pending = Vec::new();
+                let decoded = parser.feed(&chunk, &mut |delta| pending.push(delta.to_string()));
+                for delta in pending {
+                    let _ = sink.send(delta).await;
+                }
+                decoded.map_err(UpstreamError::from_stream_error)?;
+                if parser.is_done() {
+                    break;
+                }
+            }
+            return parser.finish().map_err(UpstreamError::from_stream_error);
+        }
+
+        let mut body_bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|_| UpstreamError::internal())? {
+            if body_bytes.len().saturating_add(chunk.len()) > MAX_JSON_BODY_BYTES {
+                return Err(UpstreamError::internal());
+            }
+            body_bytes.extend_from_slice(&chunk);
+        }
+        let body: Value =
+            serde_json::from_slice(&body_bytes).map_err(|_| UpstreamError::internal())?;
+        parse_chat_json_body(&body, &cfg.name).map_err(UpstreamError::from_stream_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thinking_parameter_is_an_explicit_capability() {
+        let mut profile = ResolvedModelConfig {
+            name: "deepseek-flash".to_owned(),
+            backend: "deepseek".to_owned(),
+            hostname: "https://api.deepseek.com/v1".to_owned(),
+            api_key: None,
+            protocol: "chat_completions".to_owned(),
+        };
+        assert_eq!(thinking_parameter(&profile, &json!({})), Ok(None));
+        let off = json!({"thinking_mode": "disabled"});
+        assert_eq!(thinking_parameter(&profile, &off), Ok(Some(json!({"type": "disabled"}))));
+        assert_eq!(thinking_parameter(&profile, &json!({"thinking_mode": false})).unwrap_err().status_code, 400);
+        profile.backend = "ollama".to_owned();
+        assert!(thinking_parameter(&profile, &off).is_ok());
+        profile.name = "other-model".to_owned();
+        assert!(thinking_parameter(&profile, &off).is_err());
+        profile.backend = "deepseek".to_owned();
+        profile.protocol = "responses".to_owned();
+        assert!(thinking_parameter(&profile, &off).is_err());
+    }
+}

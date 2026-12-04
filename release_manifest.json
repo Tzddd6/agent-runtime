@@ -1,0 +1,133 @@
+{
+  "schema": "aios.offline_release.v1",
+  "version": "0.2.0-R6.4",
+  "generated_at_utc": "2026-12-02T18:08:33Z",
+  "overall": "complete",
+  "git": {
+    "git_commit": "77ecc2322a94eec0ce72362a0a95bec9d81db7a0",
+    "git_branch": "release/r6.4",
+    "git_dirty": false,
+    "git_binding_source": "git",
+    "git_error": null
+  },
+  "source_payload": {
+    "entries": 15677,
+    "sha256": "cbe08efac34982d778aff8f375a66e6a2909118f9bc22e7086f81054f42c28e9"
+  },
+  "toolchain": {
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "python": "3.11.6",
+    "platform": "Linux-6.6.0-159.4.20.174.oe2403sp4.x86_64-x86_64-with-glibc2.38",
+    "isolated_cargo_home": true
+  },
+  "cargo_lock_sha256": "388ee6d07d70e92acba419d4e17bdd40a911087f030ee002eddc2ed5d454231e",
+  "artifacts": [
+    {
+      "name": "aios-worker",
+      "kind": "bin",
+      "path": "target/release/aios-worker",
+      "sha256": "ab072faff01277c3575b9997018fc2392a3773c12a72152677e180780cd187db",
+      "bytes": 3511576,
+      "dependencies": {
+        "tool": "ldd",
+        "dependencies": [
+          "linux-vdso.so.1",
+          "libgcc_s.so.1",
+          "libm.so.6",
+          "libc.so.6",
+          "/lib64/ld-linux-x86-64.so.2"
+        ],
+        "missing": [],
+        "diagnostics": [],
+        "note": null,
+        "exit_code": 0
+      },
+      "abi_ok": true,
+      "unexpected": []
+    },
+    {
+      "name": "aios-model-service",
+      "kind": "bin",
+      "path": "target/release/aios-model-service",
+      "sha256": "e2df40f6c29d815345c34682bd8269bee7b318bbb312a802fd22deac7a05f3e0",
+      "bytes": 6943664,
+      "dependencies": {
+        "tool": "ldd",
+        "dependencies": [
+          "linux-vdso.so.1",
+          "libgcc_s.so.1",
+          "libm.so.6",
+          "libc.so.6",
+          "/lib64/ld-linux-x86-64.so.2"
+        ],
+        "missing": [],
+        "diagnostics": [],
+        "note": null,
+        "exit_code": 0
+      },
+      "abi_ok": true,
+      "unexpected": []
+    },
+    {
+      "name": "aiosd",
+      "kind": "bin",
+      "path": "target/release/aiosd",
+      "sha256": "64ca4d16aba69e0b895c42067ff01e0a2cb3b4630d670436c43370f7c1a01d07",
+      "bytes": 15275640,
+      "dependencies": {
+        "tool": "ldd",
+        "dependencies": [
+          "linux-vdso.so.1",
+          "libgcc_s.so.1",
+          "libm.so.6",
+          "libc.so.6",
+          "/lib64/ld-linux-x86-64.so.2"
+        ],
+        "missing": [],
+        "diagnostics": [],
+        "note": null,
+        "exit_code": 0
+      },
+      "abi_ok": true,
+      "unexpected": []
+    },
+    {
+      "name": "_aios_native",
+      "kind": "cdylib",
+      "path": "target/release/lib_aios_native.so",
+      "sha256": "c6940b9ec54895efe79a5a5b6fc60fa1346f11318bf8b575a3bcea6c6f2a8f58",
+      "bytes": 16233424,
+      "dependencies": {
+        "tool": "ldd",
+        "dependencies": [
+          "linux-vdso.so.1",
+          "libpython3.11.so.1.0",
+          "libgcc_s.so.1",
+          "libm.so.6",
+          "libc.so.6",
+          "/lib64/ld-linux-x86-64.so.2"
+        ],
+        "missing": [],
+        "diagnostics": [],
+        "note": null,
+        "exit_code": 0
+      },
+      "abi_ok": true,
+      "unexpected": []
+    }
+  ],
+  "missing_artifacts": [],
+  "wheels": [
+    {
+      "path": "wheels/aios_native-0.2.0-cp311-abi3-linux_x86_64.whl",
+      "sha256": "771b79950a5c60d29dda13ae0b109dce89f490ae2e38f17b7472cd36670d76f7",
+      "bytes": 6063391
+    }
+  ],
+  "tests": {
+    "cargo_build": "pass",
+    "cargo_test": "pass",
+    "cargo_passed": 288
+  }
+}

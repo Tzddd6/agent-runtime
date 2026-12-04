@@ -1,0 +1,982 @@
+//! Resident worker supervisor (native replacement for
+//! `aios/os_kernel/worker_supervisor.py`).
+//!
+//! One [`ResidentWorker`] owns exactly one resident `aios-worker` process and
+//! one [`ResidentClient`] connection. Every worker gets its own `tokio` task
+//! for heartbeats, so a slow worker can never head-of-line block the
+//! supervision of its siblings (the defect of the single Python monitor
+//! thread).
+//!
+//! Hard rules mirrored from the Python reference implementation:
+//!
+//! * a failed heartbeat or a dead process is restarted on demand and the
+//!   restart counter is incremented (`check_health` reports `restarted`);
+//! * more than [`SupervisorConfig::max_restarts`] restarts put the worker into
+//!   `failed` and every later call fails;
+//! * an in-flight `exec` that loses its connection returns an error to the
+//!   caller and **is never replayed**; the worker is only rebuilt for later
+//!   requests.
+//!
+//! Transports: on unix the supervisor starts `aios-worker --listen <socket>`
+//! and connects with AF_UNIX; on Windows it starts `aios-worker --stdio` and
+//! talks over the child's stdin/stdout pipes.
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::io;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+use aios_proto::ResidentResponse;
+use parking_lot::Mutex;
+use serde_json::Value;
+
+use crate::client::ResidentClient;
+
+/// Default heartbeat period; matches `WorkerSupervisor(heartbeat_interval=2.0)`.
+pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
+/// Default restart budget before a worker becomes `failed`.
+pub const DEFAULT_MAX_RESTARTS: u32 = 3;
+
+/// Timeout of one heartbeat / health-check ping.
+const PING_TIMEOUT: Duration = Duration::from_secs(3);
+/// Timeout of the readiness ping performed right after spawning a worker.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the unix transport waits for the worker to accept the socket.
+#[cfg(unix)]
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+/// Grace period for a gracefully shutting down worker before it is killed.
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(1500);
+/// Wait after `kill()` for the process to be reaped.
+const KILL_GRACE: Duration = Duration::from_secs(2);
+/// Poll interval while blocking waits watch a child.
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
+/// How long a heartbeat waits for the worker state lock before skipping a tick.
+const HEARTBEAT_LOCK_TIMEOUT: Duration = Duration::from_millis(50);
+/// Do not flash a console window for every resident worker on Windows.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Configuration of one [`WorkerSupervisor`].
+#[derive(Debug, Clone)]
+pub struct SupervisorConfig {
+    /// Directory that receives the per-worker AF_UNIX sockets.
+    pub work_dir: PathBuf,
+    /// Heartbeat period per worker.
+    pub heartbeat_interval: Duration,
+    /// Restart budget; beyond it the worker becomes `failed`.
+    pub max_restarts: u32,
+    /// Absolute path of the `aios-worker` binary.
+    pub worker_binary: PathBuf,
+    /// Value exported to the worker as `AIOS_BACKEND`.
+    pub backend: String,
+}
+
+impl SupervisorConfig {
+    /// Build a configuration with the Python-compatible defaults.
+    #[must_use]
+    pub fn new(work_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            work_dir: work_dir.into(),
+            heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
+            max_restarts: DEFAULT_MAX_RESTARTS,
+            worker_binary: PathBuf::from("aios-worker"),
+            backend: "rust".to_owned(),
+        }
+    }
+
+    /// Set the `aios-worker` binary path.
+    #[must_use]
+    pub fn with_worker_binary(mut self, worker_binary: impl Into<PathBuf>) -> Self {
+        self.worker_binary = worker_binary.into();
+        self
+    }
+
+    /// Set the `AIOS_BACKEND` value exported to workers.
+    #[must_use]
+    pub fn with_backend(mut self, backend: impl Into<String>) -> Self {
+        self.backend = backend.into();
+        self
+    }
+
+    /// Set the heartbeat period.
+    #[must_use]
+    pub fn with_heartbeat_interval(mut self, heartbeat_interval: Duration) -> Self {
+        self.heartbeat_interval = heartbeat_interval;
+        self
+    }
+
+    /// Set the restart budget.
+    #[must_use]
+    pub fn with_max_restarts(mut self, max_restarts: u32) -> Self {
+        self.max_restarts = max_restarts;
+        self
+    }
+}
+
+/// Errors raised by the resident worker supervisor.
+#[derive(Debug, thiserror::Error)]
+pub enum SupervisorError {
+    /// The configured worker binary does not exist.
+    #[error(
+        "worker binary not found: {0} (build it with `cargo build -p aios-worker --bin aios-worker`)"
+    )]
+    WorkerBinaryMissing(PathBuf),
+    /// The per-worker work directory could not be created.
+    #[error("failed to create worker work dir {path}: {source}")]
+    WorkDir {
+        /// Directory that failed.
+        path: PathBuf,
+        /// Underlying filesystem error.
+        #[source]
+        source: io::Error,
+    },
+    /// The worker process could not be spawned or did not become ready.
+    #[error("failed to spawn worker '{agent}': {source}")]
+    Spawn {
+        /// Owning agent.
+        agent: String,
+        /// Underlying process or protocol error.
+        #[source]
+        source: io::Error,
+    },
+    /// The unix listener socket of the worker did not become reachable.
+    #[error("worker '{agent}' did not connect within {timeout_ms} ms: {source}")]
+    Connect {
+        /// Owning agent.
+        agent: String,
+        /// Waited duration.
+        timeout_ms: u64,
+        /// Last connection error.
+        #[source]
+        source: io::Error,
+    },
+    /// The restart budget was exhausted.
+    #[error("Worker '{agent}' exceeded max_restarts ({max_restarts})")]
+    RestartLimit {
+        /// Owning agent.
+        agent: String,
+        /// Configured restart budget.
+        max_restarts: u32,
+    },
+    /// An in-flight execution lost its worker; it is never replayed.
+    #[error("Worker '{agent}' crashed during execution and was restarted")]
+    CrashedDuringExecution {
+        /// Owning agent.
+        agent: String,
+    },
+    /// The worker answered with `ok: false`; the message is the worker error.
+    #[error("{message}")]
+    Execution {
+        /// Remote error message.
+        message: String,
+    },
+    /// A successful answer carried no result document.
+    #[error("worker '{agent}' returned no result document")]
+    MissingResult {
+        /// Owning agent.
+        agent: String,
+    },
+    /// The supervisor was already shut down.
+    #[error("worker supervisor is shut down")]
+    ShutDown,
+    /// Plain I/O failure.
+    #[error("io error: {0}")]
+    Io(#[from] io::Error),
+}
+
+/// Lifecycle string published by [`ResidentWorker::info`], matching Python.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lifecycle {
+    Created,
+    Running,
+    Stopped,
+    Failed,
+}
+
+impl Lifecycle {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Lifecycle::Created => "created",
+            Lifecycle::Running => "running",
+            Lifecycle::Stopped => "stopped",
+            Lifecycle::Failed => "failed",
+        }
+    }
+}
+
+/// Mutable connection state of one resident worker.
+///
+/// The process handle lives in its own mutex so that `kill`/`wait`/`poll` can
+/// run while an in-flight `execute` owns this state lock (that is exactly what
+/// the Python crash-injection test does with `worker.proc.kill()`).
+struct WorkerState {
+    lifecycle: Lifecycle,
+    restarts: u32,
+    heartbeats: u64,
+    last_rss_bytes: Option<u64>,
+    client: Option<ResidentClient>,
+    socket_path: Option<PathBuf>,
+}
+
+/// One heartbeat task handle.
+struct HeartbeatTask {
+    stop: Arc<AtomicBool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Handle for one supervised resident worker process.
+pub struct ResidentWorker {
+    agent: String,
+    work_dir: PathBuf,
+    worker_binary: PathBuf,
+    backend: String,
+    transport: &'static str,
+    max_restarts: u32,
+    state: Mutex<WorkerState>,
+    /// The child process handle, independently locked so kill/wait/poll never
+    /// block behind an in-flight execution.
+    process: Mutex<Option<Child>>,
+    heartbeat: Mutex<Option<HeartbeatTask>>,
+}
+
+impl std::fmt::Debug for ResidentWorker {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ResidentWorker")
+            .field("agent", &self.agent)
+            .field("transport", &self.transport)
+            .field("max_restarts", &self.max_restarts)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ResidentWorker {
+    /// Build a (not yet started) worker handle.
+    fn new(agent: &str, config: &SupervisorConfig) -> Self {
+        Self {
+            agent: agent.to_owned(),
+            work_dir: config.work_dir.clone(),
+            worker_binary: config.worker_binary.clone(),
+            backend: config.backend.clone(),
+            transport: if cfg!(unix) { "unix" } else { "pipe" },
+            max_restarts: config.max_restarts,
+            state: Mutex::new(WorkerState {
+                lifecycle: Lifecycle::Created,
+                restarts: 0,
+                heartbeats: 0,
+                last_rss_bytes: None,
+                client: None,
+                socket_path: None,
+            }),
+            process: Mutex::new(None),
+            heartbeat: Mutex::new(None),
+        }
+    }
+
+    /// The agent this worker belongs to.
+    #[must_use]
+    pub fn agent_name(&self) -> &str {
+        &self.agent
+    }
+
+    /// `"unix"` on unix hosts, `"pipe"` everywhere else.
+    #[must_use]
+    pub fn transport(&self) -> &'static str {
+        self.transport
+    }
+
+    /// `created` / `running` / `stopped` / `failed`.
+    #[must_use]
+    pub fn state(&self) -> String {
+        self.state.lock().lifecycle.as_str().to_owned()
+    }
+
+    /// Pid of the process handle, if the worker currently owns one.
+    ///
+    /// Stays `Some` after a crash or `kill()` until [`ResidentWorker::stop`].
+    #[must_use]
+    pub fn pid(&self) -> Option<u32> {
+        self.process.lock().as_ref().map(Child::id)
+    }
+
+    /// Force-terminate the worker process (best effort, idempotent).
+    ///
+    /// The process handle is kept so [`ResidentWorker::wait`] and
+    /// [`ResidentWorker::poll`] can still observe the exit status; a later
+    /// health check/execute rebuilds the worker for subsequent requests.
+    /// Never blocks behind an in-flight `execute`.
+    pub fn kill(&self) {
+        if let Some(child) = self.process.lock().as_mut() {
+            let _ = child.kill();
+        }
+    }
+
+    /// Non-destructive exit-status poll (repeat calls return the same code).
+    #[must_use]
+    pub fn poll(&self) -> Option<i32> {
+        let mut process = self.process.lock();
+        process
+            .as_mut()
+            .and_then(|child| child.try_wait().unwrap_or_default())
+            .map(exit_code)
+    }
+
+    /// Wait for the process to exit.
+    ///
+    /// `None` waits forever; `Some(timeout)` returns `None` when the deadline
+    /// expires. The process lock is released between polls so heartbeats,
+    /// snapshots and in-flight executions keep working while a caller waits.
+    pub fn wait(&self, timeout: Option<Duration>) -> Option<i32> {
+        let deadline = timeout.map(|timeout| Instant::now() + timeout);
+        loop {
+            let exited = {
+                let mut process = self.process.lock();
+                let child = process.as_mut()?;
+                match child.try_wait() {
+                    Ok(Some(status)) => Some(exit_code(status)),
+                    Ok(None) | Err(_) => None,
+                }
+            };
+            if let Some(code) = exited {
+                return Some(code);
+            }
+            if let Some(deadline) = deadline {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+            }
+            std::thread::sleep(WAIT_POLL_INTERVAL);
+        }
+    }
+
+    /// Execute one operation on the resident worker.
+    ///
+    /// # Errors
+    /// * [`SupervisorError::CrashedDuringExecution`] when the connection dies
+    ///   in flight 鈥?the worker is restarted for later requests and this call
+    ///   is **not** replayed;
+    /// * [`SupervisorError::Execution`] when the worker reports an operation
+    ///   error (`ok: false`) without crashing;
+    /// * [`SupervisorError::RestartLimit`] when a restart is needed but the
+    ///   budget is exhausted.
+    pub fn execute(
+        &self,
+        operation: &str,
+        params: &Value,
+        timeout: Duration,
+    ) -> Result<Value, SupervisorError> {
+        let mut state = self.state.lock();
+        if state.client.is_none() || !self.process_alive() {
+            self.recover_locked(&mut state)?;
+        }
+        let response =
+            {
+                let client = state.client.as_mut().ok_or_else(|| {
+                    SupervisorError::CrashedDuringExecution {
+                        agent: self.agent.clone(),
+                    }
+                })?;
+                client.execute(operation, params, timeout)
+            };
+        match response {
+            Ok(response) => {
+                if response.ok {
+                    response
+                        .result
+                        .ok_or_else(|| SupervisorError::MissingResult {
+                            agent: self.agent.clone(),
+                        })
+                } else {
+                    Err(SupervisorError::Execution {
+                        message: response
+                            .error
+                            .unwrap_or_else(|| "Worker execution failed".to_owned()),
+                    })
+                }
+            }
+            Err(_) => {
+                // In-flight crash: rebuild the worker for the *next* request
+                // and surface an error for this one. Never replay.
+                self.recover_locked(&mut state)?;
+                Err(SupervisorError::CrashedDuringExecution {
+                    agent: self.agent.clone(),
+                })
+            }
+        }
+    }
+
+    /// Ping the worker; on a dead process or broken connection the worker is
+    /// restarted and a [`ResidentResponse::restarted`] answer is returned.
+    ///
+    /// # Errors
+    /// Propagates spawn/restart-limit failures.
+    pub fn ping(&self) -> Result<ResidentResponse, SupervisorError> {
+        let mut state = self.state.lock();
+        self.ping_locked(&mut state)
+    }
+
+    /// Python-compatible `info()` document used by `snapshot()`.
+    ///
+    /// `pid` is `null` unless the process is still running, exactly like
+    /// Python's `info()` (`self.proc.pid if self.proc and self.proc.poll() is
+    /// None else None`).
+    #[must_use]
+    pub fn info(&self) -> Value {
+        let state = self.state.lock();
+        let pid = {
+            let mut process = self.process.lock();
+            let running = process
+                .as_mut()
+                .and_then(|child| child.try_wait().ok().flatten());
+            match (running, process.as_ref()) {
+                (None, Some(child)) => Some(child.id()),
+                _ => None,
+            }
+        };
+        serde_json::json!({
+            "agent": self.agent,
+            "pid": pid,
+            "transport": self.transport,
+            "state": state.lifecycle.as_str(),
+            "heartbeats": state.heartbeats,
+            "restarts": state.restarts,
+            "last_rss_bytes": state.last_rss_bytes,
+        })
+    }
+
+    /// Stop heartbeats, gracefully shut the worker down and reap it.
+    ///
+    /// Idempotent; safe to call concurrently with heartbeats.
+    pub fn stop(&self) {
+        self.stop_heartbeat();
+        let mut state = self.state.lock();
+        self.close_locked(&mut state);
+    }
+
+    // -- internals ---------------------------------------------------------
+
+    /// Spawn the resident worker for the first time.
+    fn start(&self) -> Result<u32, SupervisorError> {
+        let mut state = self.state.lock();
+        self.spawn_locked(&mut state)
+    }
+
+    /// Environment of the resident worker: a minimal whitelist only.
+    ///
+    /// Secrets (API keys, tokens) are deliberately **not** inherited.
+    fn worker_environment(&self) -> Vec<(OsString, OsString)> {
+        let mut environment = Vec::with_capacity(2);
+        if let Some(path) = std::env::var_os("PATH") {
+            environment.push((OsString::from("PATH"), path));
+        }
+        environment.push((
+            OsString::from("AIOS_BACKEND"),
+            OsString::from(&self.backend),
+        ));
+        environment
+    }
+
+    /// Base `Command` for the resident worker binary.
+    fn worker_command(&self) -> Command {
+        let mut command = Command::new(&self.worker_binary);
+        command.env_clear().envs(self.worker_environment());
+        command
+    }
+
+    /// The spawn arguments differ per transport.
+    #[cfg(unix)]
+    fn spawn_process(&self) -> Result<(Child, ResidentClient, Option<PathBuf>), SupervisorError> {
+        let socket_path =
+            self.work_dir
+                .join(format!("worker_{}_{}.sock", self.agent, std::process::id()));
+        let _ = std::fs::remove_file(&socket_path);
+        let mut command = self.worker_command();
+        command
+            .arg("--listen")
+            .arg(&socket_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().map_err(|source| SupervisorError::Spawn {
+            agent: self.agent.clone(),
+            source,
+        })?;
+        let pid = child.id();
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        loop {
+            match ResidentClient::connect_unix(&socket_path) {
+                Ok(mut client) => {
+                    client.set_pid(pid);
+                    if let Err(error) = self.verify_startup(&mut client) {
+                        terminate_child(child);
+                        let _ = std::fs::remove_file(&socket_path);
+                        return Err(error);
+                    }
+                    return Ok((child, client, Some(socket_path)));
+                }
+                Err(error) => {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        let _ = std::fs::remove_file(&socket_path);
+                        return Err(SupervisorError::Spawn {
+                            agent: self.agent.clone(),
+                            source: io::Error::other(format!(
+                                "aios-worker exited before accepting a connection ({status})"
+                            )),
+                        });
+                    }
+                    if Instant::now() >= deadline {
+                        terminate_child(child);
+                        let _ = std::fs::remove_file(&socket_path);
+                        return Err(SupervisorError::Connect {
+                            agent: self.agent.clone(),
+                            timeout_ms: u64::try_from(CONNECT_TIMEOUT.as_millis())
+                                .unwrap_or(u64::MAX),
+                            source: error,
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
+    /// Windows/other hosts: bidirectional stdio pipes (`aios-worker --stdio`).
+    #[cfg(not(unix))]
+    fn spawn_process(&self) -> Result<(Child, ResidentClient, Option<PathBuf>), SupervisorError> {
+        let mut command = self.worker_command();
+        command
+            .arg("--stdio")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = command.spawn().map_err(|source| SupervisorError::Spawn {
+            agent: self.agent.clone(),
+            source,
+        })?;
+        let pid = child.id();
+        let Some(stdin) = child.stdin.take() else {
+            terminate_child(child);
+            return Err(SupervisorError::Spawn {
+                agent: self.agent.clone(),
+                source: io::Error::other("worker stdin was not piped"),
+            });
+        };
+        let Some(stdout) = child.stdout.take() else {
+            terminate_child(child);
+            return Err(SupervisorError::Spawn {
+                agent: self.agent.clone(),
+                source: io::Error::other("worker stdout was not piped"),
+            });
+        };
+        let mut client = ResidentClient::from_stdio(stdout, stdin, pid);
+        if let Err(error) = self.verify_startup(&mut client) {
+            terminate_child(child);
+            return Err(error);
+        }
+        Ok((child, client, None))
+    }
+
+    /// Prove the freshly spawned worker answers the resident protocol.
+    fn verify_startup(&self, client: &mut ResidentClient) -> Result<(), SupervisorError> {
+        match client.ping(STARTUP_TIMEOUT) {
+            Ok(response) if response.ok => Ok(()),
+            Ok(response) => Err(SupervisorError::Spawn {
+                agent: self.agent.clone(),
+                source: io::Error::other(response.error.unwrap_or_else(|| {
+                    "worker answered the startup ping with ok=false".to_owned()
+                })),
+            }),
+            Err(source) => Err(SupervisorError::Spawn {
+                agent: self.agent.clone(),
+                source,
+            }),
+        }
+    }
+
+    /// Spawn a fresh worker after closing the previous one.
+    fn spawn_locked(&self, state: &mut WorkerState) -> Result<u32, SupervisorError> {
+        self.close_locked(state);
+        std::fs::create_dir_all(&self.work_dir).map_err(|source| SupervisorError::WorkDir {
+            path: self.work_dir.clone(),
+            source,
+        })?;
+        let (child, client, socket_path) = self.spawn_process()?;
+        let pid = child.id();
+        *self.process.lock() = Some(child);
+        state.client = Some(client);
+        state.socket_path = socket_path;
+        state.lifecycle = Lifecycle::Running;
+        Ok(pid)
+    }
+
+    /// One normal ping, falling back to a restart exactly like Python.
+    fn ping_locked(&self, state: &mut WorkerState) -> Result<ResidentResponse, SupervisorError> {
+        if self.process_alive() {
+            if let Some(client) = state.client.as_mut() {
+                if let Ok(response) = client.ping(PING_TIMEOUT) {
+                    if response.ok {
+                        state.heartbeats = state.heartbeats.saturating_add(1);
+                        state.last_rss_bytes = response.rss_bytes;
+                        state.lifecycle = Lifecycle::Running;
+                        return Ok(response);
+                    }
+                }
+            }
+        }
+        self.recover_locked(state)
+    }
+
+    /// Bounded restart: +1 counter, then respawn; `failed` beyond the budget.
+    fn recover_locked(&self, state: &mut WorkerState) -> Result<ResidentResponse, SupervisorError> {
+        if state.restarts >= self.max_restarts {
+            state.lifecycle = Lifecycle::Failed;
+            return Err(SupervisorError::RestartLimit {
+                agent: self.agent.clone(),
+                max_restarts: self.max_restarts,
+            });
+        }
+        state.restarts = state.restarts.saturating_add(1);
+        let pid = self.spawn_locked(state)?;
+        Ok(ResidentResponse::restarted(pid, state.restarts))
+    }
+
+    /// Whether the child process is still running.
+    fn process_alive(&self) -> bool {
+        let mut process = self.process.lock();
+        match process.as_mut() {
+            Some(child) => matches!(child.try_wait(), Ok(None)),
+            None => false,
+        }
+    }
+
+    /// Gracefully close the worker: shutdown frame, reap, unlink socket.
+    fn close_locked(&self, state: &mut WorkerState) {
+        if self.process_alive() {
+            if let Some(client) = state.client.as_mut() {
+                let _ = client.shutdown();
+            }
+        }
+        drop(state.client.take());
+        if let Some(mut child) = self.process.lock().take() {
+            if wait_child(&mut child, SHUTDOWN_GRACE).is_none() {
+                let _ = child.kill();
+                let _ = wait_child(&mut child, KILL_GRACE);
+                let _ = child.wait();
+            }
+        }
+        if let Some(socket_path) = state.socket_path.take() {
+            let _ = std::fs::remove_file(socket_path);
+        }
+        state.lifecycle = Lifecycle::Stopped;
+    }
+
+    /// Start the independent heartbeat task for this worker.
+    fn start_heartbeat(self: &Arc<Self>, runtime: tokio::runtime::Handle, interval: Duration) {
+        self.stop_heartbeat();
+        let interval = if interval.is_zero() {
+            DEFAULT_HEARTBEAT_INTERVAL
+        } else {
+            interval
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_for_task = Arc::clone(&stop);
+        let worker = Arc::clone(self);
+        let task = runtime.spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // The first `tick()` resolves immediately; skip it so a worker is
+            // never pinged twice during its creation.
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if stop_for_task.load(Ordering::Acquire) {
+                    break;
+                }
+                let worker = Arc::clone(&worker);
+                let stop = Arc::clone(&stop_for_task);
+                // Blocking pings run on the blocking pool so they can never
+                // stall the async runtime workers.
+                let _ = tokio::task::spawn_blocking(move || {
+                    if !stop.load(Ordering::Acquire) {
+                        worker.heartbeat_tick(&stop);
+                    }
+                })
+                .await;
+            }
+        });
+        *self.heartbeat.lock() = Some(HeartbeatTask {
+            stop,
+            task: Some(task),
+        });
+    }
+
+    /// One heartbeat tick: never restart when a stop was requested.
+    fn heartbeat_tick(&self, stop: &AtomicBool) {
+        let Some(mut state) = self.state.try_lock_for(HEARTBEAT_LOCK_TIMEOUT) else {
+            // A long execution owns the connection; skip this tick instead of
+            // queueing behind it.
+            return;
+        };
+        if stop.load(Ordering::Acquire)
+            || matches!(state.lifecycle, Lifecycle::Stopped | Lifecycle::Failed)
+        {
+            return;
+        }
+        let _ = self.ping_locked(&mut state);
+    }
+
+    /// Stop and detach the heartbeat task (idempotent).
+    fn stop_heartbeat(&self) {
+        if let Some(mut heartbeat) = self.heartbeat.lock().take() {
+            heartbeat.stop.store(true, Ordering::Release);
+            if let Some(task) = heartbeat.task.take() {
+                task.abort();
+            }
+        }
+    }
+}
+
+impl Drop for ResidentWorker {
+    fn drop(&mut self) {
+        self.stop_heartbeat();
+        let mut state = self.state.lock();
+        self.close_locked(&mut state);
+    }
+}
+
+/// Manages one resident worker per agent with independent heartbeats.
+pub struct WorkerSupervisor {
+    config: SupervisorConfig,
+    runtime: tokio::runtime::Runtime,
+    workers: parking_lot::RwLock<HashMap<String, Arc<ResidentWorker>>>,
+}
+
+impl std::fmt::Debug for WorkerSupervisor {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WorkerSupervisor")
+            .field("work_dir", &self.config.work_dir)
+            .field("heartbeat_interval", &self.config.heartbeat_interval)
+            .field("max_restarts", &self.config.max_restarts)
+            .field("workers", &self.workers.read().keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+impl WorkerSupervisor {
+    /// Validate the configuration and build the supervision runtime.
+    ///
+    /// # Errors
+    /// Returns [`SupervisorError::WorkerBinaryMissing`] (with a build hint)
+    /// when the configured binary does not exist, or [`SupervisorError::Io`]
+    /// when the tokio runtime cannot be created.
+    pub fn new(config: SupervisorConfig) -> Result<Self, SupervisorError> {
+        if !config.worker_binary.is_file() {
+            return Err(SupervisorError::WorkerBinaryMissing(
+                config.worker_binary.clone(),
+            ));
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("aios-worker-supervisor")
+            .enable_time()
+            .build()?;
+        Ok(Self {
+            config,
+            runtime,
+            workers: parking_lot::RwLock::new(HashMap::new()),
+        })
+    }
+
+    /// Ensure one resident worker exists for `agent` and return its handle.
+    ///
+    /// # Errors
+    /// Propagates spawn/startup failures (clear
+    /// [`SupervisorError::WorkerBinaryMissing`] when the binary is gone).
+    pub fn ensure_worker(&self, agent: &str) -> Result<Arc<ResidentWorker>, SupervisorError> {
+        if let Some(worker) = self.workers.read().get(agent) {
+            return Ok(Arc::clone(worker));
+        }
+        let mut workers = self.workers.write();
+        if let Some(worker) = workers.get(agent) {
+            return Ok(Arc::clone(worker));
+        }
+        let worker = Arc::new(ResidentWorker::new(agent, &self.config));
+        worker.start()?;
+        worker.start_heartbeat(
+            self.runtime.handle().clone(),
+            self.config.heartbeat_interval,
+        );
+        workers.insert(agent.to_owned(), Arc::clone(&worker));
+        Ok(worker)
+    }
+
+    /// Execute one operation on the agent's resident worker.
+    ///
+    /// # Errors
+    /// Propagates [`ResidentWorker::execute`] failures.
+    pub fn execute(
+        &self,
+        agent: &str,
+        operation: &str,
+        params: &Value,
+        timeout: Duration,
+    ) -> Result<Value, SupervisorError> {
+        let worker = self.ensure_worker(agent)?;
+        worker.execute(operation, params, timeout)
+    }
+
+    /// Probe the agent's worker, restarting it when it died.
+    ///
+    /// Returns [`ResidentResponse::restarted`] (with the new pid and restart
+    /// counter) when a crash was recovered, otherwise the ping answer.
+    ///
+    /// # Errors
+    /// Propagates spawn/restart-limit failures.
+    pub fn check_health(&self, agent: &str) -> Result<ResidentResponse, SupervisorError> {
+        let worker = self.ensure_worker(agent)?;
+        worker.ping()
+    }
+
+    /// Python-compatible snapshot: `{agent: info()}` for every live worker.
+    #[must_use]
+    pub fn snapshot(&self) -> Value {
+        let workers: Vec<(String, Arc<ResidentWorker>)> = self
+            .workers
+            .read()
+            .iter()
+            .map(|(name, worker)| (name.clone(), Arc::clone(worker)))
+            .collect();
+        let mut snapshot = serde_json::Map::with_capacity(workers.len());
+        for (name, worker) in workers {
+            snapshot.insert(name, worker.info());
+        }
+        Value::Object(snapshot)
+    }
+
+    /// Stop every worker and its heartbeat. Idempotent; workers can be
+    /// created again afterwards (mirrors the Python implementation).
+    pub fn shutdown(&mut self) {
+        self.stop_all();
+    }
+
+    /// Drain and stop all workers.
+    fn stop_all(&mut self) {
+        let workers: Vec<Arc<ResidentWorker>> = {
+            let mut guard = self.workers.write();
+            guard.drain().map(|(_, worker)| worker).collect()
+        };
+        for worker in workers {
+            worker.stop();
+        }
+    }
+}
+
+impl Drop for WorkerSupervisor {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+
+/// Kill and reap a child without blocking protocols.
+fn terminate_child(mut child: Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Wait up to `timeout` for a child to exit, returning its Python-style code.
+fn wait_child(child: &mut Child, timeout: Duration) -> Option<i32> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(exit_code(status)),
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(WAIT_POLL_INTERVAL);
+    }
+}
+
+/// Map an exit status to the Python `Popen.returncode` convention
+/// (`-signal` when the process was killed by a signal on unix).
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(code) = status.code() {
+            return code;
+        }
+        if let Some(signal) = status.signal() {
+            return -signal;
+        }
+        -1
+    }
+    #[cfg(not(unix))]
+    {
+        status.code().unwrap_or(-1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> SupervisorConfig {
+        SupervisorConfig::new(std::env::temp_dir()).with_backend("rust")
+    }
+
+    #[test]
+    fn config_defaults_match_the_python_constructor() {
+        let config = SupervisorConfig::new("work");
+        assert_eq!(config.heartbeat_interval, Duration::from_secs(2));
+        assert_eq!(config.max_restarts, 3);
+    }
+
+    #[test]
+    fn worker_environment_is_a_minimal_non_secret_whitelist() {
+        std::env::set_var("AIOS_SUPERVISOR_TEST_API_KEY", "sk-super-secret");
+        std::env::set_var("AIOS_SUPERVISOR_TEST_SENTINEL", "should-not-be-inherited");
+        let worker = ResidentWorker::new("agent_env", &config());
+        let environment = worker.worker_environment();
+        assert!(environment
+            .iter()
+            .any(|(key, value)| key == "AIOS_BACKEND" && value == "rust"));
+        for (key, _) in &environment {
+            let name = key.to_string_lossy();
+            assert!(
+                !name.contains("API_KEY"),
+                "secret variable {name} leaked into the worker environment"
+            );
+            assert_ne!(
+                name, "AIOS_SUPERVISOR_TEST_SENTINEL",
+                "the worker environment must not inherit the parent process"
+            );
+        }
+        std::env::remove_var("AIOS_SUPERVISOR_TEST_API_KEY");
+        std::env::remove_var("AIOS_SUPERVISOR_TEST_SENTINEL");
+    }
+
+    #[test]
+    fn missing_worker_binary_is_reported_clearly() {
+        let config =
+            config().with_worker_binary(std::env::temp_dir().join("does-not-exist-aios-worker"));
+        match WorkerSupervisor::new(config) {
+            Ok(_) => panic!("a missing worker binary must not build a supervisor"),
+            Err(error) => assert!(error.to_string().contains("worker binary not found")),
+        }
+    }
+}

@@ -1,0 +1,28 @@
+[package]
+name = "aios-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "_aios_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+aios-web = { path = "../aios-web" }
+aios-model-service = { path = "../aios-model-service", default-features = false, features = ["client"] }
+serde.workspace = true
+aios-worker = { path = "../aios-worker" }
+aios-cgroup = { path = "../aios-cgroup" }
+aios-proto = { path = "../aios-proto" }
+aios-scheduler = { path = "../aios-scheduler" }
+aios-workflow = { path = "../aios-workflow" }
+parking_lot.workspace = true
+flume.workspace = true
+tokio.workspace = true
+aios-ipc = { path = "../aios-ipc" }
+aios-memory = { path = "../aios-memory" }
+aios-storage = { path = "../aios-storage" }
+pyo3.workspace = true
+serde_json.workspace = true

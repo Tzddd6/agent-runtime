@@ -1,0 +1,58 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/aios-proto",
+    "crates/aios-cgroup",
+    "crates/aios-storage",
+    "crates/aios-memory",
+    "crates/aios-ipc",
+    "crates/aios-scheduler",
+    "crates/aios-worker",
+    "crates/aios-model-service",
+    "crates/aios-workflow",
+    "crates/aios-harmony",
+    "crates/aios-web",
+    "crates/aios-py",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+windows-sys = "0.59"
+rustls-native-certs = "0.8"
+rustls-pki-types = "1"
+rustls = { version = "0.23", default-features = false }
+arc-swap = "1"
+nix = { version = "0.29", default-features = false }
+libc = "0.2"
+tracing = "0.1"
+serde = { version = "1.0", features = ["derive"] }
+parking_lot = "0.12"
+flume = "0.11"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+thiserror = "2"
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+bytes = "1"
+dashmap = "6"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
+proptest = { version = "1", default-features = false, features = ["std"] }
+pyo3 = { version = "0.29.2", default-features = false, features = ["abi3-py311", "macros"] }
+quick-xml = "0.38"
+regex = "1"
+rusqlite = { version = "0.37", features = ["bundled", "modern_sqlite"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "4.6.1", default-features = false, features = ["deflate-flate2"] }
+
+[profile.release]
+lto = "thin"
+opt-level = 3
+codegen-units = 1
+strip = "symbols"

@@ -1,0 +1,41 @@
+[package]
+name = "aios-cgroup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Unified agent/attempt cgroup v2 isolation, Windows Job Objects and resource telemetry."
+
+[dependencies]
+aios-proto = { path = "../aios-proto" }
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+arc-swap.workspace = true
+parking_lot.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+nix = { workspace = true, features = [
+    "fs",
+    "signal",
+    "process",
+    "sched",
+    "user",
+    "inotify",
+    "resource",
+    "time",
+] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true

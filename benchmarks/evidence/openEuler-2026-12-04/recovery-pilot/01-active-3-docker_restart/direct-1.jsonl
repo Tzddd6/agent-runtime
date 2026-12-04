@@ -1,5 +1,0 @@
-{"event": "dispatch", "ts_ns": 1052858448131, "segment": 0, "container": "d015c5ca6a5a2d3fa7864b6b60d4eae5c81f6965fdacf854cf21c68e593d96f0", "command_sha256": "994447111d291e468008bb28baea16bfb1eab2cf6ee5e164bb4d19da44cea24a"}
-{"event": "exec_complete", "ts_ns": 1054632733675, "segment": 0, "container": "d015c5ca6a5a2d3fa7864b6b60d4eae5c81f6965fdacf854cf21c68e593d96f0"}
-{"event": "dispatch", "ts_ns": 1054694184640, "segment": 1, "container": "d015c5ca6a5a2d3fa7864b6b60d4eae5c81f6965fdacf854cf21c68e593d96f0", "command_sha256": "5a1b282d13f5eba49036d877b11da0b0f7dfcb12926513eb9b47807deecf331c"}
-{"event": "exec_complete", "ts_ns": 1059616635007, "segment": 1, "container": "d015c5ca6a5a2d3fa7864b6b60d4eae5c81f6965fdacf854cf21c68e593d96f0"}
-{"event": "dispatch", "ts_ns": 1059678336244, "segment": 2, "container": "d015c5ca6a5a2d3fa7864b6b60d4eae5c81f6965fdacf854cf21c68e593d96f0", "command_sha256": "5d9445d97338de0553227567adbf9d8c040b5ef5d9d050048ffb1ab99a7bc279"}

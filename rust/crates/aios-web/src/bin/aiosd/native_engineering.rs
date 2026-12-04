@@ -1,0 +1,3317 @@
+//! Native DAG for controlled engineering repair projects.
+//!
+//! Rust owns workflow admission, WAL, receipts, Harmony policy binding, and ZIP
+//! publication. The isolated project worker retains the existing Python AST and
+//! unittest judge across single-file and multi-file curated projects.
+
+use aios_harmony::{ComposedHarnessPolicy, HarmonyHarnessManager, ParetoArchive};
+use aios_proto::{Operation, ResourceLimits};
+use aios_scheduler::drf::DRFAdmissionController;
+use aios_storage::{context_store::ContextStore, job_store::JobStore};
+use aios_web::{
+    engineering::{
+        build_delivery_zip_bytes_with_evidence, compute_tree_sha256, sanitize_context_for_model,
+        verify_delivery_zip_bytes, DeliveryInput, SourceTree,
+    },
+    Reply,
+};
+use aios_worker::{process_service::WorkerTiming, ProcessService};
+use aios_workflow::{
+    checkpoint::measure_syncs,
+    dag::{DagNodeSpec, TaskResourceSpec, TaskState},
+    engine::{
+        compute_plan_signature, NativeWorkflowEngine, SchedulingStrategy, TaskFuture,
+        WorkflowContextHook, WorkflowRunOptions, WorkflowTaskExecutor,
+    },
+};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Condvar, Mutex, OnceLock, RwLock,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use zip::ZipArchive;
+
+const ORDER_PROJECT: &str = "order_service";
+const DEFAULT_WORKER_SECONDS: f64 = 15.0;
+const ZIP_LIMIT: usize = 16 * 1024 * 1024;
+const MAX_CONCURRENT_JOBS: usize = 4;
+const FIXTURE_CACHE_CAPACITY: usize = 32;
+const MIN_DISPATCH_BUDGET: Duration = Duration::from_millis(20);
+const FILE_NAMES: [&str; 3] = ["pricing.py", "refunds.py", "shipping.py"];
+const ONLINE_OUTPUT_TOKENS: u64 = 4096;
+const MAX_MODEL_CALLS_BUDGET: u64 = 2;
+const MIN_OUTPUT_TOKENS_BUDGET: u64 = 256;
+const MAX_OUTPUT_TOKENS_BUDGET: u64 = 8192;
+
+const ONLINE_SYSTEM: &str = "修复受控 Python 订单服务。保持原函数签名和现有模块白名单，严禁修改测试。只输出 JSON 对象 {\"files\":{\"pricing.py\":\"完整源码\",\"shipping.py\":\"完整源码\",\"refunds.py\":\"完整源码\"}}，不要输出 Markdown 代码块或任何解释。";
+const ONLINE_SINGLE_SYSTEM: &str = "你是严谨的 Python 工程修复代理。注意受控 AST 规则：严禁使用任何 import/from-import、类型注解、默认参数、for/while/try/with/lambda/class 或以下划线开头的私有名称；仅允许顶层 def 函数定义，且函数名与参数名必须与原文件逐字一致；金额百分比折扣与按比例退款必须先乘后整数整除 // 防止精度损失；空白规范化须使用 .strip().split() 与 \" \".join(...)。只输出纯 JSON 对象 {\"source\":\"完整Python源码\"}，不要输出 Markdown 代码块或任何解释。";
+
+const REQUIREMENTS: &str = "计价先按整个商品行应用阶梯折扣并向下取整，再扣优惠券，小计不得低于 0。商品小计达到 5000 分免基础运费，未达到时首重 1000g 收 500 分、此后每满或不足 1000g 加 200 分，远程地址始终加 300 分。商品退款为 (subtotal * returned_qty) // total_qty。仅未发货且全退时退运费，已退金额超过商品小计加运费则报错，本次退款不得超过剩余可退余额。";
+
+pub const SUPPORTED_PROJECTS: [&str; 4] =
+    ["order_service", "pricing", "intervals", "text_normalization"];
+
+#[derive(Clone, Copy)]
+struct ProjectSpec {
+    id: &'static str,
+    title_offline: &'static str,
+    title_online: &'static str,
+    display_file: &'static str,
+    single_file: &'static str,
+    multi_file: bool,
+    requirements: &'static str,
+    offline_patch: &'static str,
+}
+
+fn canonical_project(raw: &str) -> Option<&'static str> {
+    match raw {
+        "order_service" | "order-service" => Some("order_service"),
+        "pricing" | "integer-pricing" => Some("pricing"),
+        "intervals" | "time-intervals" => Some("intervals"),
+        "text_normalization" | "text-normalization" => Some("text_normalization"),
+        _ => None,
+    }
+}
+
+fn project_spec(raw: &str) -> Option<ProjectSpec> {
+    match canonical_project(raw)? {
+        "order_service" => Some(ProjectSpec {
+            id: ORDER_PROJECT,
+            title_offline: "多文件订单服务 · 离线固定补丁",
+            title_online: "多文件订单服务 · 模型补丁",
+            display_file: "order_service/",
+            single_file: "",
+            multi_file: true,
+            requirements: REQUIREMENTS,
+            offline_patch: OFFLINE_PATCH,
+        }),
+        "pricing" => Some(ProjectSpec {
+            id: "pricing",
+            title_offline: "金额计算 · 离线固定补丁",
+            title_online: "金额计算 · 模型补丁",
+            display_file: "pricing.py",
+            single_file: "pricing.py",
+            multi_file: false,
+            requirements: "line_total_cents: apply percentage discount_pct (0..100) to whole line and floor once. shipping_cents: free shipping (0) for subtotal_cents >= 5000, else 599. refund_cents: prorate whole paid_cents * returned_qty // total_qty and floor once.",
+            offline_patch: PRICING_OFFLINE_PATCH,
+        }),
+        "intervals" => Some(ProjectSpec {
+            id: "intervals",
+            title_offline: "时间区间 · 离线固定补丁",
+            title_online: "时间区间 · 模型补丁",
+            display_file: "intervals.py",
+            single_file: "intervals.py",
+            multi_file: false,
+            requirements: "overlap_seconds: return non-negative overlap duration (0 when disjoint). bucket_floor: align timestamp down to multiple of window. is_expired: true when now >= issued_at + ttl.",
+            offline_patch: INTERVALS_OFFLINE_PATCH,
+        }),
+        "text_normalization" => Some(ProjectSpec {
+            id: "text_normalization",
+            title_offline: "文本规范化 · 离线固定补丁",
+            title_online: "文本规范化 · 模型补丁",
+            display_file: "text_normalization.py",
+            single_file: "text_normalization.py",
+            multi_file: false,
+            requirements: "normalize_spaces: collapse consecutive whitespace to single spaces and strip ends. word_count: return count of whitespace-delimited words (0 for blank string). has_prefix_ci: case-insensitive prefix match after stripping leading/trailing whitespace from both text and prefix.",
+            offline_patch: TEXT_OFFLINE_PATCH,
+        }),
+        _ => None,
+    }
+}
+
+pub type ProposePatch = Arc<dyn Fn(&str, Value) -> Result<Value, &'static str> + Send + Sync>;
+
+struct ModelConcurrencyGate {
+    limit: usize,
+    active: Mutex<usize>,
+    ready: Condvar,
+}
+
+impl ModelConcurrencyGate {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1),
+            active: Mutex::new(0),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> ModelConcurrencyGuard<'_> {
+        let mut active = self.active.lock().unwrap();
+        while *active >= self.limit {
+            active = self.ready.wait(active).unwrap();
+        }
+        *active += 1;
+        ModelConcurrencyGuard(self)
+    }
+}
+
+struct ModelConcurrencyGuard<'a>(&'a ModelConcurrencyGate);
+
+impl Drop for ModelConcurrencyGuard<'_> {
+    fn drop(&mut self) {
+        let mut active = self.0.active.lock().unwrap();
+        *active = active.saturating_sub(1);
+        self.0.ready.notify_one();
+    }
+}
+
+fn model_gate() -> Option<&'static ModelConcurrencyGate> {
+    static GATE: OnceLock<Option<ModelConcurrencyGate>> = OnceLock::new();
+    GATE.get_or_init(|| {
+        std::env::var("AIOS_MODEL_CONCURRENCY_LIMIT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .map(|n| ModelConcurrencyGate::new(n.clamp(1, 32)))
+    })
+    .as_ref()
+}
+
+fn configured_slot_capacity() -> usize {
+    std::env::var("AIOS_MAX_CONCURRENT_JOBS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|n| n.clamp(1, 16))
+        .unwrap_or(MAX_CONCURRENT_JOBS)
+}
+
+struct PendingJob {
+    id: String,
+    request: Value,
+    tenant: String,
+    deadline: f64,
+}
+
+pub struct NativeEngineering {
+    inner: Arc<Inner>,
+    runtime: Arc<tokio::runtime::Runtime>,
+    active: RwLock<Vec<Option<(String, tokio::task::JoinHandle<()>)>>>,
+    slot_capacity: usize,
+    proposer: Option<ProposePatch>,
+    pending: Mutex<VecDeque<PendingJob>>,
+    dispatcher: Mutex<Option<JoinHandle<()>>>,
+    model_ready: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+struct Inner {
+    engine: NativeWorkflowEngine,
+    available: Arc<AtomicBool>,
+    worker: ProcessService,
+    jobs: JobStore,
+    jobs_root: PathBuf,
+    harmony: Option<Arc<HarmonyHarnessManager>>,
+    context: Arc<Mutex<ContextStore>>,
+    model_lane: Arc<tokio::sync::Semaphore>,
+    fixtures: Mutex<BTreeMap<(String, &'static str), FixtureSlot>>,
+}
+
+type FixtureSlot = Arc<tokio::sync::Mutex<Option<Value>>>;
+
+#[derive(Default)]
+struct StageTiming {
+    model_wait_us: AtomicU64,
+    model_call_us: AtomicU64,
+}
+
+struct ScopedContext {
+    store: Arc<Mutex<ContextStore>>,
+    scope: String,
+}
+
+impl ScopedContext {
+    fn identity(&self, agent: &str) -> String {
+        format!("{}/{}", self.scope, agent)
+    }
+}
+
+impl WorkflowContextHook for ScopedContext {
+    fn put(&self, owner: &str, value: &Value, readers: &[String]) -> Result<String, String> {
+        let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+        let names = readers.iter().map(|id| self.identity(id)).collect::<Vec<_>>();
+        self.store
+            .lock()
+            .map_err(|_| "context lock poisoned".to_owned())?
+            .put(&self.identity(owner), bytes, &names, &[], None)
+            .map_err(|_| "engineering context write failed".to_owned())
+    }
+
+    fn build_budget_view(&self, id: &str, reader: &str, _prompt_budget: usize) -> Result<Value, String> {
+        let bytes = self
+            .store
+            .lock()
+            .map_err(|_| "context lock poisoned".to_owned())?
+            .get(id, &self.identity(reader))
+            .map_err(|_| "engineering context reference unavailable or unauthorized".to_owned())?;
+        if bytes.len() > 1024 * 1024 {
+            return Err("engineering context exceeds 1 MiB".into());
+        }
+        let value: Value = serde_json::from_slice(bytes.as_ref()).map_err(|e| e.to_string())?;
+        Ok(json!({"content": value}))
+    }
+
+    fn grant_access(&self, id: &str, owner: &str, target: &str) -> Result<(), String> {
+        self.store
+            .lock()
+            .map_err(|_| "context lock poisoned".to_owned())?
+            .grant(
+                &[id.to_owned()],
+                &self.identity(owner),
+                &self.identity(target),
+                false,
+                None,
+            )
+            .map_err(|_| "engineering context grant denied".to_owned())
+    }
+}
+
+async fn model_lease(
+    lane: Arc<tokio::sync::Semaphore>,
+    cfg: &JobExecutionConfig,
+) -> Result<tokio::sync::OwnedSemaphorePermit, &'static str> {
+    tokio::time::timeout(cfg.remaining()?, lane.acquire_owned())
+        .await
+        .map_err(|_| "工程任务已超过截止时间")?
+        .map_err(|_| "模型资源租约不可用")
+}
+
+struct EngineeringExecutor {
+    worker: ProcessService,
+    proposer: Option<ProposePatch>,
+    lane: Arc<tokio::sync::Semaphore>,
+    config: Arc<JobExecutionConfig>,
+    slot: usize,
+    fixture: Option<FixtureSlot>,
+    timing: Arc<StageTiming>,
+}
+
+impl WorkflowTaskExecutor for EngineeringExecutor {
+    fn delegates_admission(&self, task: &DagNodeSpec) -> Result<bool, String> {
+        Ok(task.id == "patch" && self.proposer.is_some())
+    }
+
+    fn execute(&self, task: DagNodeSpec, upstream: BTreeMap<String, Value>, _: u32) -> TaskFuture {
+        let worker = self.worker.clone();
+        let proposer = self.proposer.clone();
+        let lane = Arc::clone(&self.lane);
+        let cfg = Arc::clone(&self.config);
+        let slot = self.slot;
+        let fixture = self.fixture.clone();
+        let timing = Arc::clone(&self.timing);
+        Box::pin(async move {
+            if task.id == "baseline" {
+                if let Some(fixture) = fixture {
+                    let remaining = cfg.remaining().map_err(str::to_owned)?;
+                    let mut saved = tokio::time::timeout(remaining, fixture.lock())
+                        .await
+                        .map_err(|_| "工程任务已超过截止时间".to_owned())?;
+                    cfg.remaining().map_err(str::to_owned)?;
+                    if let Some(snapshot) = saved.as_ref() {
+                        let mut snapshot = snapshot.clone();
+                        snapshot["fixture_reused"] = json!(true);
+                        return Ok(snapshot);
+                    }
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        execute(&worker, &task, &upstream, proposer.as_ref(), slot, &cfg)
+                    })
+                    .await
+                    .map_err(|_| "工程基线节点异常结束".to_owned())??;
+                    *saved = Some(json!({
+                        "success": outcome["success"],
+                        "source": outcome["source"],
+                        "source_sha256": outcome["source_sha256"],
+                        "public": outcome["public"],
+                    }));
+                    return Ok(outcome);
+                }
+            }
+            let model_started = Instant::now();
+            let _model_lease = if task.id == "patch" && proposer.is_some() {
+                let permit = model_lease(lane, &cfg).await.map_err(str::to_owned)?;
+                timing.model_wait_us.store(
+                    model_started.elapsed().as_micros() as u64,
+                    Ordering::Relaxed,
+                );
+                Some(permit)
+            } else {
+                None
+            };
+            cfg.remaining().map_err(str::to_owned)?;
+            if matches!(task.id.as_str(), "diagnose" | "audit" | "review") {
+                return execute(&worker, &task, &upstream, proposer.as_ref(), slot, &cfg);
+            }
+            tokio::task::spawn_blocking(move || {
+                let patch_started = Instant::now();
+                let result = execute(&worker, &task, &upstream, proposer.as_ref(), slot, &cfg);
+                if task.id == "patch" && proposer.is_some() {
+                    timing.model_call_us.store(
+                        patch_started.elapsed().as_micros() as u64,
+                        Ordering::Relaxed,
+                    );
+                }
+                result
+            })
+            .await
+            .map_err(|_| "工程节点异常结束".to_owned())?
+        })
+    }
+}
+
+#[derive(Clone)]
+struct JobExecutionConfig {
+    spec: ProjectSpec,
+    max_output_tokens: u64,
+    max_calls: u64,
+    max_patch_rounds: u64,
+    allow_repair_round_2: bool,
+    thinking_mode: &'static str,
+    worker_timeout_s: f64,
+    context_byte_budget: u64,
+    tester_cpu_milli: u64,
+    tester_memory_bytes: u64,
+    tester_pids_max: u64,
+    harmony_policy: Option<ComposedHarnessPolicy>,
+    policy_task_type: String,
+    harmony_auto_evolve: bool,
+    harmony_auto_promote_canary: bool,
+    tenant_id: String,
+    http_admission_ms: f64,
+    blocking_queue_ms: f64,
+    deadline: Option<Instant>,
+    deadline_duration: Option<Duration>,
+    submitted_at: Option<Instant>,
+}
+
+impl JobExecutionConfig {
+    fn remaining(&self) -> Result<Duration, &'static str> {
+        match self.deadline {
+            Some(t) => t
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or("工程任务已超过截止时间"),
+            None => Ok(Duration::from_secs(90)),
+        }
+    }
+}
+
+fn valid_admission_id(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+
+fn parse_thinking_mode(value: Option<&Value>) -> Result<&'static str, &'static str> {
+    match value {
+        None => Ok("provider_default"),
+        Some(value) => match value.as_str() {
+            Some("provider_default") => Ok("provider_default"),
+            Some("enabled") => Ok("enabled"),
+            Some("disabled") => Ok("disabled"),
+            _ => Err("thinking_mode 必须是 provider_default、enabled 或 disabled"),
+        },
+    }
+}
+
+fn bind_thinking_mode(
+    requested: Option<&Value>,
+    saved: Option<&Value>,
+    resume: bool,
+    online: bool,
+) -> Result<&'static str, &'static str> {
+    let selected = parse_thinking_mode(requested)?;
+    let mode = if resume {
+        let original = parse_thinking_mode(saved)?;
+        if requested.is_some() && original != selected {
+            return Err("恢复工程任务时必须沿用原思考模式");
+        }
+        original
+    } else {
+        selected
+    };
+    if !online && mode != "provider_default" {
+        return Err("思考模式仅适用于真实模型工程任务");
+    }
+    Ok(mode)
+}
+
+fn query_with_thinking_mode(mut query: Value, mode: &str) -> Value {
+    if mode != "provider_default" {
+        query["thinking_mode"] = json!(mode);
+    }
+    query
+}
+
+fn now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+
+fn fail(status: u16, detail: &str) -> Reply {
+    Reply::json(status, json!({"error": detail}))
+}
+
+impl NativeEngineering {
+    pub fn open(root: &Path, worker: ProcessService, jobs: JobStore) -> Result<Self, String> {
+        let jobs_root = root.join("jobs");
+        let available = Arc::new(AtomicBool::new(true));
+        let slot_capacity = configured_slot_capacity();
+        let drf_slots = (slot_capacity as u64).max(8);
+        let engine = NativeWorkflowEngine::new(
+            DRFAdmissionController::new(
+                drf_slots * 500,
+                drf_slots * 160 * 1024 * 1024,
+                drf_slots * 16,
+                1.0,
+                1,
+                8192,
+            ),
+            Arc::clone(&available),
+            Some(root.join("engineering-checkpoints")),
+        )?;
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(slot_capacity.clamp(2, 4))
+                .enable_all()
+                .thread_name("aios-engineering")
+                .build()
+                .map_err(|e| format!("无法初始化工程调度运行时: {e}"))?,
+        );
+        let model_slots = std::env::var("AIOS_ENGINEERING_MODEL_SLOTS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|n| (1..=16).contains(n))
+            .unwrap_or_else(|| slot_capacity.max(2));
+        let context = ContextStore::open(
+            &root.join("engineering-context"),
+            32 * 1024,
+            24 * 1024 * 1024,
+            true,
+        )
+        .map_err(|_| "cannot open engineering context store".to_owned())?;
+        Ok(Self {
+            inner: Arc::new(Inner {
+                engine,
+                available,
+                worker,
+                jobs,
+                jobs_root,
+                harmony: None,
+                context: Arc::new(Mutex::new(context)),
+                model_lane: Arc::new(tokio::sync::Semaphore::new(model_slots)),
+                fixtures: Mutex::new(BTreeMap::new()),
+            }),
+            runtime,
+            active: RwLock::new((0..slot_capacity).map(|_| None).collect()),
+            slot_capacity,
+            proposer: None,
+            pending: Mutex::new(VecDeque::new()),
+            dispatcher: Mutex::new(None),
+            model_ready: None,
+        })
+    }
+
+    pub fn with_model(
+        mut self,
+        proposer: ProposePatch,
+        ready: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        self.model_ready = Some(ready);
+        self.proposer = Some(proposer);
+        self
+    }
+
+    pub fn with_harmony(mut self, harmony: Arc<HarmonyHarnessManager>) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.harmony = Some(harmony);
+        }
+        self
+    }
+
+    pub fn start_dispatcher(self: &Arc<Self>) -> io::Result<()> {
+        {
+            let mut pending = self.pending.lock().unwrap();
+            for entry in std::fs::read_dir(&self.inner.jobs_root)? {
+                let path = entry?.path();
+                if path.extension().is_none_or(|ext| ext != "json") {
+                    continue;
+                }
+                let Some(id) = path.file_stem().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                let Ok(job) = self.inner.jobs.read_console_job(id) else {
+                    continue;
+                };
+                if let Some(deadline) = job["deadline_unix"]
+                    .as_f64()
+                    .filter(|_| job["status"] == "queued")
+                {
+                    pending.push_back(PendingJob {
+                        id: id.into(),
+                        request: job["admission_request"].clone(),
+                        tenant: job["tenant_id"].as_str().unwrap_or("default").into(),
+                        deadline,
+                    });
+                }
+            }
+            if pending.len() > 32 {
+                return Err(io::Error::other("Persisted admission queue exceeds capacity"));
+            }
+        }
+        let weak = Arc::downgrade(self);
+        let thread = thread::Builder::new()
+            .name("aios-engineering-queue".into())
+            .spawn(move || {
+                let mut prior = String::new();
+                while let Some(service) = weak.upgrade() {
+                    if !service.inner.available.load(Ordering::Acquire) {
+                        break;
+                    }
+                    while service.dispatch_one(&mut prior) {}
+                    drop(service);
+                    thread::sleep(Duration::from_millis(5));
+                }
+            })?;
+        *self.dispatcher.lock().unwrap() = Some(thread);
+        Ok(())
+    }
+
+    fn dispatch_one(&self, prior: &mut String) -> bool {
+        let has_slot = self
+            .active
+            .read()
+            .unwrap()
+            .iter()
+            .any(|slot| slot.as_ref().is_none_or(|(_, handle)| handle.is_finished()));
+        let mut selected: Option<(usize, String, Value, String, bool)> = None;
+        {
+            let pending = self.pending.lock().unwrap();
+            let now_ts = now();
+            let min_budget = MIN_DISPATCH_BUDGET.as_secs_f64();
+            let has_online = has_slot
+                && pending
+                    .iter()
+                    .any(|job| job.request["deterministic_stub"] == false);
+            let model_ready =
+                has_online && self.model_ready.as_ref().is_some_and(|ready| ready());
+            if let Some(idx) = pending
+                .iter()
+                .enumerate()
+                .filter(|(_, j)| {
+                    j.deadline - now_ts <= min_budget
+                        || (has_slot
+                            && (j.request["deterministic_stub"] != false || model_ready))
+                })
+                .min_by(|(_, a), (_, b)| {
+                    (a.deadline - now_ts > min_budget, a.tenant == *prior)
+                        .cmp(&(b.deadline - now_ts > min_budget, b.tenant == *prior))
+                        .then_with(|| a.deadline.total_cmp(&b.deadline))
+                })
+                .map(|(idx, _)| idx)
+            {
+                let job = &pending[idx];
+                selected = Some((
+                    idx,
+                    job.id.clone(),
+                    job.request.clone(),
+                    job.tenant.clone(),
+                    job.deadline - now_ts <= min_budget,
+                ));
+            }
+        }
+        let Some((index, job_id, request, tenant, expired)) = selected else {
+            return false;
+        };
+        if !expired {
+            match self.submit_inner(&request, Some(&job_id)).status_code() {
+                409 | 503 => return false,
+                200 => {
+                    prior.clone_from(&tenant);
+                    let mut pending = self.pending.lock().unwrap();
+                    if pending.get(index).is_some_and(|p| p.id == job_id) {
+                        pending.remove(index);
+                    } else if let Some(pos) = pending.iter().position(|p| p.id == job_id) {
+                        pending.remove(pos);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        let Ok(mut saved) = self.inner.jobs.read_console_job(&job_id) else {
+            return false;
+        };
+        if saved["status"] == "queued" {
+            saved["status"] = json!(if expired { "expired" } else { "failed" });
+            saved["error"] = json!(if expired {
+                "工程任务准入时剩余时间不足"
+            } else {
+                "持久化任务无法启动"
+            });
+            if expired {
+                saved["deadline_met"] = json!(false);
+            }
+            saved["finished"] = json!(now());
+            if self.inner.jobs.save(&saved).is_err() {
+                return false;
+            }
+        }
+        let mut pending = self.pending.lock().unwrap();
+        if pending.get(index).is_some_and(|p| p.id == job_id) {
+            pending.remove(index);
+        } else if let Some(pos) = pending.iter().position(|p| p.id == job_id) {
+            pending.remove(pos);
+        }
+        true
+    }
+
+    fn enqueue(&self, body: &Value, tenant: &str) -> Reply {
+        let created = now();
+        let Some(request_id) = body["request_id"].as_str().filter(|s| valid_admission_id(s))
+        else {
+            return fail(400, "排队任务需要合法 request_id");
+        };
+        let Some(deadline_ms) = body["deadline_ms"]
+            .as_u64()
+            .filter(|x| (50..=600_000).contains(x))
+        else {
+            return fail(400, "截止时间必须为 50 至 600000 毫秒");
+        };
+        let mut request = serde_json::Map::new();
+        for key in [
+            "preset",
+            "project",
+            "workers",
+            "deterministic_stub",
+            "thinking_mode",
+            "allow_repair_round_2",
+            "harmony_preference",
+            "harmony_allow_canary",
+            "harmony_auto_evolve",
+            "harmony_auto_promote_canary",
+            "harmony_policy_task_type",
+        ] {
+            if let Some(value) = body.get(key) {
+                if !(value.is_boolean()
+                    || value.is_number()
+                    || value.as_str().is_some_and(|s| s.len() <= 64))
+                {
+                    return fail(400, "排队任务字段格式无效");
+                }
+                request.insert(key.into(), value.clone());
+            }
+        }
+        if body.get("model_budget").is_some() {
+            request.insert(
+                "model_budget".into(),
+                json!({
+                    "calls": body["model_budget"]["calls"].as_u64(),
+                    "output_tokens": body["model_budget"]["output_tokens"].as_u64()
+                }),
+            );
+        }
+        request.insert("tenant_id".into(), json!(tenant));
+        request.insert("deadline_ms".into(), json!(deadline_ms));
+        let request = Value::Object(request);
+        let id = digest(&serde_json::to_vec(&(tenant, request_id)).expect("string tuple"))[..32]
+            .to_owned();
+        let mut pending = self.pending.lock().unwrap();
+        if let Ok(saved) = self.inner.jobs.read_console_job(&id) {
+            if saved["admission_request"] == request {
+                return Reply::json(200, json!({"id": id, "status": saved["status"], "replayed": true}));
+            }
+            return fail(409, "同一租户请求 ID 与已保存参数冲突");
+        }
+        let deadline = created + deadline_ms as f64 / 1000.0;
+        if deadline - now() <= MIN_DISPATCH_BUDGET.as_secs_f64() {
+            return fail(408, "工程任务准入时剩余时间不足");
+        }
+        if pending.len() >= 32 || pending.iter().filter(|j| j.tenant == tenant).count() >= 8 {
+            return fail(429, "工程持久队列已满");
+        }
+        if !self.inner.available.load(Ordering::Acquire) {
+            return fail(503, "工程服务正在关闭");
+        }
+        let record = json!({
+            "id": id,
+            "preset": "engineering",
+            "project": body["project"].as_str().unwrap_or(ORDER_PROJECT),
+            "status": "queued",
+            "created": created,
+            "deadline_unix": deadline,
+            "tenant_id": tenant,
+            "admission_request": request,
+            "native_offline_engineering": body["deterministic_stub"] == true,
+            "native_online_engineering": body["deterministic_stub"] == false,
+            "round_two_ledger": 1,
+            "model_calls": 0,
+        });
+        if self.inner.jobs.save(&record).is_err() {
+            return fail(500, "无法持久化工程准入");
+        }
+        pending.push_back(PendingJob {
+            id: id.clone(),
+            request,
+            tenant: tenant.into(),
+            deadline,
+        });
+        Reply::json(202, json!({"id": id, "status": "queued", "deadline_unix": deadline}))
+    }
+
+    pub fn submit(&self, body: &Value) -> Reply {
+        self.submit_inner(body, None)
+    }
+
+    fn submit_inner(&self, body: &Value, queued_id: Option<&str>) -> Reply {
+        if body["preset"] != "engineering" {
+            return fail(400, "无效的工程任务类型");
+        }
+        let raw_project = body["project"].as_str().unwrap_or(ORDER_PROJECT);
+        let Some(spec) = project_spec(raw_project) else {
+            return fail(400, "此入口仅支持受控工程: order_service, pricing, intervals, text_normalization");
+        };
+
+        let proposer = match body["deterministic_stub"].as_bool() {
+            Some(true) => None,
+            Some(false) if self.proposer.is_some() => self.proposer.clone(),
+            _ => return fail(400, "请选择已启用的修复方式"),
+        };
+        let online = proposer.is_some();
+
+        let harmony_pref = body
+            .get("harmony_preference")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let allow_canary = body["harmony_allow_canary"].as_bool().unwrap_or(false);
+        let auto_evolve = body["harmony_auto_evolve"].as_bool().unwrap_or(false);
+        let auto_promote_canary = body["harmony_auto_promote_canary"]
+            .as_bool()
+            .unwrap_or(true);
+        let tenant_id = body
+            .get("tenant_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_owned();
+        if !valid_admission_id(&tenant_id) {
+            return fail(400, "租户标签格式无效");
+        }
+
+        let http_admission_ms = body
+            .get("_server_timings")
+            .and_then(|v| v["http_admission_ms"].as_f64())
+            .unwrap_or(0.0);
+        let blocking_queue_ms = body
+            .get("_server_timings")
+            .and_then(|v| v["blocking_queue_ms"].as_f64())
+            .unwrap_or(0.0);
+        let policy_task_type = body
+            .get("harmony_policy_task_type")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(spec.id)
+            .to_owned();
+        let harmony_policy = match (harmony_pref, &self.inner.harmony) {
+            (Some(pref), Some(mgr)) => match mgr.select_for_execution(&policy_task_type, pref, allow_canary) {
+                Ok(policy) => Some(policy),
+                Err(_) => return fail(500, "无法读取 Harmony 策略档案"),
+            },
+            _ => None,
+        };
+
+        let (max_calls, max_output_tokens) = if let Some(ref policy) = harmony_policy {
+            let calls = body["model_budget"]["calls"]
+                .as_u64()
+                .unwrap_or(policy.general.max_patch_rounds)
+                .clamp(1, MAX_MODEL_CALLS_BUDGET);
+            (calls, policy.general.max_output_tokens)
+        } else if online {
+            let budget = &body["model_budget"];
+            let Some(calls) = budget["calls"].as_u64() else {
+                return fail(400, "真实模型修复需要显式设置 model_budget.calls (1-2) 和 output_tokens (256-8192)");
+            };
+            let Some(toks) = budget["output_tokens"].as_u64() else {
+                return fail(400, "真实模型修复需要显式设置 model_budget.calls (1-2) 和 output_tokens (256-8192)");
+            };
+            if !(1..=MAX_MODEL_CALLS_BUDGET).contains(&calls)
+                || !(MIN_OUTPUT_TOKENS_BUDGET..=MAX_OUTPUT_TOKENS_BUDGET).contains(&toks)
+            {
+                return fail(400, "模型预算超出受控边界 (calls: 1-2, output_tokens: 256-8192)");
+            }
+            (calls, toks)
+        } else {
+            (1, ONLINE_OUTPUT_TOKENS)
+        };
+
+        let max_patch_rounds = harmony_policy
+            .as_ref()
+            .map(|p| p.general.max_patch_rounds)
+            .unwrap_or(max_calls)
+            .min(MAX_MODEL_CALLS_BUDGET);
+        let allow_repair_round_2 = online
+            && body
+                .get("allow_repair_round_2")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            && max_calls >= 2
+            && max_patch_rounds >= 2;
+        let worker_timeout_s = harmony_policy
+            .as_ref()
+            .map(|p| p.env.worker_timeout_s)
+            .unwrap_or(DEFAULT_WORKER_SECONDS);
+        let context_byte_budget = harmony_policy
+            .as_ref()
+            .map(|p| p.general.context_byte_budget)
+            .unwrap_or(16000);
+        let tester_cpu_milli = harmony_policy
+            .as_ref()
+            .map(|p| p.env.cpu_milli)
+            .unwrap_or(400);
+        let tester_memory_bytes = harmony_policy
+            .as_ref()
+            .map(|p| p.env.memory_bytes)
+            .unwrap_or(128 * 1024 * 1024);
+        let tester_pids_max = harmony_policy
+            .as_ref()
+            .map(|p| p.env.pids_max)
+            .unwrap_or(8);
+
+        let workers = match body.get("workers") {
+            None => 2,
+            Some(value) => match value.as_u64() {
+                Some(n @ 1..=4) => n as usize,
+                _ => return fail(400, "并发数必须为 1 至 4"),
+            },
+        };
+        if queued_id.is_none() && body["queue"] == true {
+            if body.get("resume_job_id").is_some() {
+                return fail(400, "恢复请求不能重复排队");
+            }
+            if let Err(error) = parse_thinking_mode(body.get("thinking_mode")) {
+                return fail(400, error);
+            }
+            return self.enqueue(body, &tenant_id);
+        }
+        let mut active = self.active.write().unwrap();
+        if !self.inner.available.load(Ordering::Acquire) {
+            return fail(503, "工程服务正在关闭");
+        }
+        for slot in active.iter_mut() {
+            if slot.as_ref().is_some_and(|(_, handle)| handle.is_finished()) {
+                slot.take();
+            }
+        }
+        let resume_id = body["resume_job_id"].as_str();
+        if active.iter().flatten().any(|(id, _)| Some(id.as_str()) == resume_id) {
+            return fail(409, "此工程任务正在执行中");
+        }
+        let Some(slot_index) = active.iter().position(Option::is_none) else {
+            return fail(409, &format!("已达到 {} 个在途工程任务上限", self.slot_capacity));
+        };
+
+        let (id, mut job, resume) = if let Some(id) = queued_id {
+            let Ok(job) = self.inner.jobs.read_console_job(id) else {
+                return fail(404, "工程任务不存在");
+            };
+            if job["status"] != "queued" || job["tenant_id"] != tenant_id {
+                return fail(400, "持久准入状态无效");
+            }
+            (id.to_owned(), job, false)
+        } else if let Some(value) = body.get("resume_job_id") {
+            let Some(id) = value.as_str().filter(|id| {
+                id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            }) else {
+                return fail(400, "工程任务 ID 无效");
+            };
+            let Ok(job) = self.inner.jobs.read_console_job(id) else {
+                return fail(404, "工程任务不存在");
+            };
+            let expected = if online {
+                "native_online_engineering"
+            } else {
+                "native_offline_engineering"
+            };
+            if job[expected] != true || job["status"] != "interrupted" {
+                return fail(409, "只能恢复本服务的已中断工程任务");
+            }
+            (id.to_owned(), job, true)
+        } else {
+            let id = uuid::Uuid::new_v4().simple().to_string();
+            let job = json!({
+                "id": id,
+                "preset": "engineering",
+                "project": spec.id,
+                "created": now(),
+                "native_offline_engineering": !online,
+                "native_online_engineering": online,
+                "model_calls": 0,
+                "policy": "native_drf",
+                "states": {},
+                "attempts": {},
+                "context_refs": {},
+                "round_two_ledger": 1,
+                "events": [],
+                "results": {},
+                "graph": []
+            });
+            (id, job, false)
+        };
+        let thinking_mode = match bind_thinking_mode(
+            body.get("thinking_mode"),
+            job.get("thinking_mode"),
+            resume,
+            online,
+        ) {
+            Ok(mode) => mode,
+            Err(error) => return fail(400, error),
+        };
+        if thinking_mode != "provider_default"
+            && (auto_evolve || harmony_policy.as_ref().is_some_and(|p| p.is_canary))
+        {
+            return fail(400, "显式思考模式不能与 Harmony 自动演化或候选验证同时使用");
+        }
+        let now_ts = now();
+        let (deadline, deadline_duration, submitted_at) = match job["deadline_unix"].as_f64() {
+            Some(target) => {
+                let remaining = target - now_ts;
+                if !(0.0..=600.0).contains(&remaining) || remaining == 0.0 {
+                    return fail(408, "工程任务已超过截止时间");
+                }
+                let created = job["created"].as_f64().unwrap_or(now_ts);
+                let total_secs = (target - created).clamp(remaining, 600.0);
+                let queue_secs = (now_ts - created).max(0.0);
+                let sub_at = Instant::now()
+                    .checked_sub(Duration::from_secs_f64(queue_secs))
+                    .unwrap_or_else(Instant::now);
+                (
+                    Some(Instant::now() + Duration::from_secs_f64(remaining)),
+                    Some(Duration::from_secs_f64(total_secs)),
+                    Some(sub_at),
+                )
+            }
+            None => match body["deadline_ms"].as_u64() {
+                Some(ms) if (50..=600_000).contains(&ms) => {
+                    let dur = Duration::from_millis(ms);
+                    let inst = Instant::now();
+                    (Some(inst + dur), Some(dur), Some(inst))
+                }
+                Some(_) => return fail(400, "截止时间必须为 50 至 600000 毫秒"),
+                None => (None, None, Some(Instant::now())),
+            },
+        };
+        if queued_id.is_some() {
+            job["admission_queue_ms"] =
+                json!(job["created"].as_f64().map(|created| ((now_ts - created) * 1000.0).max(0.0)));
+        }
+        job["status"] = json!("running");
+        job["workers"] = json!(workers);
+        if online {
+            job["model_budget"] = json!({"calls": max_calls, "output_tokens": max_output_tokens});
+            job["thinking_mode"] = json!(thinking_mode);
+        }
+        job.as_object_mut().unwrap().remove("finished");
+        job.as_object_mut().unwrap().remove("error");
+        let wal_save_started = Instant::now();
+        if self.inner.jobs.save(&job).is_err() {
+            return fail(500, "未能保存工程任务记录");
+        }
+        let initial_wal_ms = wal_save_started.elapsed().as_secs_f64() * 1000.0;
+
+        let exec_cfg = JobExecutionConfig {
+            spec,
+            max_output_tokens,
+            max_calls,
+            max_patch_rounds,
+            allow_repair_round_2,
+            thinking_mode,
+            worker_timeout_s,
+            context_byte_budget,
+            tester_cpu_milli,
+            tester_memory_bytes,
+            tester_pids_max,
+            harmony_policy,
+            policy_task_type,
+            harmony_auto_evolve: auto_evolve,
+            harmony_auto_promote_canary: auto_promote_canary,
+            tenant_id,
+            http_admission_ms,
+            blocking_queue_ms,
+            deadline,
+            deadline_duration,
+            submitted_at,
+        };
+
+        let inner = Arc::clone(&self.inner);
+        let handle = self.runtime.spawn(async move {
+            let result = inner
+                .run(&mut job, workers, resume, proposer, slot_index, exec_cfg)
+                .await;
+            if let Err(error) = result {
+                job["status"] = json!(if error == "工程任务已超过截止时间" {
+                    job["deadline_met"] = json!(false);
+                    "expired"
+                } else if resume || !inner.available.load(Ordering::Acquire) || error.starts_with("注入中断点：") {
+                    "interrupted"
+                } else {
+                    "failed"
+                });
+                job["error"] = json!(error);
+            }
+            job["finished"] = json!(now());
+            let final_save_started = Instant::now();
+            let _ = &mut job["stage_timings_ms"];
+            let final_wal_ms = final_save_started.elapsed().as_secs_f64() * 1000.0;
+            if let Some(timings) = job.get_mut("stage_timings_ms").and_then(Value::as_object_mut) {
+                let prev = timings.get("wal_write_ms").and_then(Value::as_f64).unwrap_or(0.0);
+                timings.insert("wal_write_ms".to_owned(), json!(((prev + initial_wal_ms + final_wal_ms) * 1000.0).round() / 1000.0));
+            }
+            if inner.jobs.save(&job).is_err() {
+                eprintln!("aiosd: failed to persist engineering result");
+            }
+        });
+        active[slot_index] = Some((id.clone(), handle));
+        Reply::json(200, json!({"id": id}))
+    }
+
+    pub fn status(&self, id: &str) -> Option<Value> {
+        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+            return None;
+        }
+        let active = self.active.read().unwrap();
+        let mut job = self.inner.jobs.read_console_job(id).ok()?;
+        if job["native_offline_engineering"] != true && job["native_online_engineering"] != true {
+            return None;
+        }
+        let is_running = active
+            .iter()
+            .flatten()
+            .any(|(active_id, handle)| active_id == id && !handle.is_finished());
+        if is_running && job["status"] == "interrupted" && job["finished"].is_null() {
+            job["status"] = json!("running");
+            if let Some(graph) = self.inner.engine.graph(id) {
+                job["graph"] = json!(graph.nodes);
+                job["states"] = Value::Object(
+                    graph
+                        .nodes
+                        .iter()
+                        .map(|node| (node.id.clone(), json!(node.state)))
+                        .collect(),
+                );
+            }
+        }
+        Some(job)
+    }
+
+    pub fn stop(&self) {
+        self.inner.available.store(false, Ordering::Release);
+        if let Some(dispatcher) = self.dispatcher.lock().unwrap().take() {
+            let _ = dispatcher.join();
+        }
+        let handles: Vec<_> = self
+            .active
+            .write()
+            .unwrap()
+            .iter_mut()
+            .filter_map(|slot| slot.take().map(|(_, handle)| handle))
+            .collect();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            while handles.iter().any(|handle| !handle.is_finished()) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        } else {
+            for handle in handles {
+                let _ = self.runtime.block_on(handle);
+            }
+        }
+    }
+}
+
+fn plan(online: bool, cfg: &JobExecutionConfig) -> Vec<DagNodeSpec> {
+    let prefix = cfg.spec.id;
+    [
+        ("baseline", format!("{prefix}_baseline_agent"), &[][..], true),
+        ("diagnose", format!("{prefix}_analyst_agent"), &["baseline"][..], false),
+        ("audit", format!("{prefix}_auditor_agent"), &["baseline"][..], false),
+        ("patch", format!("{prefix}_patcher_agent"), &["diagnose"][..], false),
+        ("verify", format!("{prefix}_tester_agent"), &["patch"][..], true),
+        ("review", format!("{prefix}_reviewer_agent"), &["baseline", "audit", "verify"][..], false),
+    ]
+    .into_iter()
+    .map(|(id, agent, deps, worker)| {
+        let mut task = DagNodeSpec::new(id);
+        task.agent = Some(agent);
+        task.depends_on = deps.iter().map(|dependency| (*dependency).to_owned()).collect();
+        task.resources = if worker {
+            TaskResourceSpec {
+                cpu_milli: cfg.tester_cpu_milli,
+                memory_bytes: cfg.tester_memory_bytes,
+                pids: cfg.tester_pids_max,
+            }
+        } else {
+            TaskResourceSpec {
+                cpu_milli: 50,
+                memory_bytes: 16 * 1024 * 1024,
+                pids: 1,
+            }
+        };
+        if id == "patch" {
+            task.query_data = Some(if online {
+                json!({
+                    "project": cfg.spec.id,
+                    "budget_reservation_calls": cfg.max_calls,
+                    "budget_reservation_output_tokens": cfg.max_output_tokens,
+                })
+            } else {
+                json!({
+                    "project": cfg.spec.id,
+                    "fixture_sha256": digest(cfg.spec.offline_patch.as_bytes()),
+                })
+            });
+        }
+        task
+    })
+    .collect()
+}
+
+fn combine_usage(first: Option<&Value>, second: Option<&Value>) -> Value {
+    match (first.filter(|v| v.is_object()), second.filter(|v| v.is_object())) {
+        (None, None) => Value::Null,
+        (Some(a), None) => a.clone(),
+        (None, Some(b)) => b.clone(),
+        (Some(a), Some(b)) => {
+            let sum_opt = |k: &str| match (a[k].as_u64(), b[k].as_u64()) {
+                (Some(x), Some(y)) => x.checked_add(y),
+                (Some(x), None) => Some(x),
+                (None, Some(y)) => Some(y),
+                (None, None) => None,
+            };
+            json!({
+                "input_tokens": sum_opt("input_tokens"),
+                "output_tokens": sum_opt("output_tokens"),
+                "total_tokens": sum_opt("total_tokens"),
+            })
+        }
+    }
+}
+
+fn has_complete_usage(usage: &Value) -> bool {
+    ["input_tokens", "output_tokens", "total_tokens"]
+        .iter()
+        .all(|&field| usage[field].as_u64().is_some())
+}
+
+// Each attempt has its own cgroup. Report a complete sum or no observation.
+fn counter_total(receipts: &[Value], file: &str, key: &str) -> Option<u64> {
+    if receipts.is_empty() {
+        return None;
+    }
+    receipts.iter().try_fold(0u64, |sum, receipt| {
+        let raw = receipt["usage"][file].as_str()?;
+        let count = raw.lines().find_map(|line| {
+            let (name, value) = line.split_once(' ')?;
+            (name == key).then(|| value.trim().parse::<u64>().ok()).flatten()
+        })?;
+        sum.checked_add(count)
+    })
+}
+
+fn peak_worker_memory(receipts: &[Value]) -> Option<u64> {
+    receipts.iter().map(|r| r["usage"]["memory.peak"].as_str()?.trim().parse::<u64>().ok())
+        .collect::<Option<Vec<_>>>()?.into_iter().max()
+}
+
+/// Persist an external effect boundary separately from the completed first DAG.
+struct RoundTwoLedger(PathBuf);
+
+impl RoundTwoLedger {
+    fn read(&self) -> io::Result<Option<Value>> {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = match options.open(&self.0) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("Invalid round two ledger"));
+        }
+        let mut bytes = Vec::new();
+        file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > 1024 * 1024 {
+            return Err(io::Error::other("Oversize round two ledger"));
+        }
+        Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+
+    fn write_full(
+        &self,
+        phase: &str,
+        proposal: &Value,
+        verification: Option<&Value>,
+        artifact: Option<&Value>,
+    ) -> io::Result<()> {
+        let parent = self.0.parent().ok_or_else(|| io::Error::other("Missing ledger directory"))?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer(tmp.as_file_mut(), &json!({
+            "phase": phase, "proposal": proposal, "verification": verification, "artifact": artifact,
+        }))?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&self.0)?;
+        #[cfg(unix)]
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    }
+
+    fn write(&self, phase: &str, proposal: &Value, verification: Option<&Value>) -> io::Result<()> {
+        self.write_full(phase, proposal, verification, None)
+    }
+}
+
+fn should_trigger_fault(job_id: &str, point: &str) -> bool {
+    let Ok(target) = std::env::var("AIOS_TEST_FAULT_POINT") else {
+        return false;
+    };
+    if target != point {
+        return false;
+    }
+    if let Ok(dir) = std::env::var("AIOS_TEST_FAULT_ONCE_DIR") {
+        let marker_dir = PathBuf::from(dir);
+        let _ = fs::create_dir_all(&marker_dir);
+        let marker = marker_dir.join(format!("{job_id}_{point}.tripped"));
+        if marker.exists() {
+            return false;
+        }
+        let _ = fs::write(&marker, b"tripped\n");
+    }
+    true
+}
+
+fn round_ms(ms: f64) -> f64 {
+    (ms * 1000.0).round() / 1000.0
+}
+
+fn classify_proposal_failure(proposal: &Value) -> &'static str {
+    if proposal["error"].is_null() {
+        return "none";
+    }
+    match proposal["model_failure_kind"].as_str().unwrap_or("") {
+        "output_truncated" => "model_truncated",
+        "invalid_patch" => "patch_format_error",
+        _ => "model_uncertain",
+    }
+}
+
+fn is_retryable_failure_class(failure_class: &str) -> bool {
+    matches!(failure_class, "patch_format_error" | "test_failure")
+}
+
+fn estimate_tokens_from_bytes(bytes: u64) -> u64 {
+    if bytes == 0 {
+        0
+    } else {
+        bytes.div_ceil(4).max(1)
+    }
+}
+
+fn build_token_accounting(
+    p1: &Value,
+    p2: Option<&Value>,
+    r1_tests_passed: bool,
+    accepted: bool,
+) -> Value {
+    let mut actual_in = 0_u64;
+    let mut actual_out = 0_u64;
+    let mut actual_total = 0_u64;
+    let mut calls_with_usage = 0_u64;
+    let mut missing_usage_calls = 0_u64;
+    let mut est_in = 0_u64;
+    let mut est_out = 0_u64;
+    let mut est_total = 0_u64;
+    let mut failed_calls = 0_u64;
+    let mut failed_in = 0_u64;
+    let mut failed_out = 0_u64;
+    let mut failed_total = 0_u64;
+
+    let attempts: Vec<(&Value, bool)> = match p2 {
+        Some(second) => vec![(p1, r1_tests_passed && p1["error"].is_null()), (second, accepted && second["error"].is_null())],
+        None => vec![(p1, accepted && p1["error"].is_null())],
+    };
+
+    for (prop, succeeded) in attempts {
+        let calls = prop["model_calls"].as_u64().unwrap_or(0);
+        if calls == 0 {
+            continue;
+        }
+        let u = &prop["model_usage"];
+        let u_in = u["input_tokens"].as_u64();
+        let u_out = u["output_tokens"].as_u64();
+        let (c_in, c_out, c_tot) = if let (Some(i), Some(o)) = (u_in, u_out) {
+            let t = u["total_tokens"].as_u64().unwrap_or(i + o);
+            actual_in += i;
+            actual_out += o;
+            actual_total += t;
+            calls_with_usage += 1;
+            (i, o, t)
+        } else {
+            missing_usage_calls += 1;
+            let p_bytes = prop["prompt_utf8_bytes"].as_u64().unwrap_or(0);
+            let r_bytes = prop["response_utf8_bytes"].as_u64().unwrap_or(0);
+            let ei = u_in.unwrap_or_else(|| estimate_tokens_from_bytes(p_bytes));
+            let eo = u_out.unwrap_or_else(|| estimate_tokens_from_bytes(r_bytes));
+            let et = u["total_tokens"].as_u64().unwrap_or(ei + eo);
+            est_in += ei;
+            est_out += eo;
+            est_total += et;
+            (ei, eo, et)
+        };
+        if !succeeded {
+            failed_calls += calls;
+            failed_in += c_in;
+            failed_out += c_out;
+            failed_total += c_tot;
+        }
+    }
+
+    let combined_in = actual_in + est_in;
+    let combined_out = actual_out + est_out;
+    let combined_tot = actual_total + est_total;
+    let cost_rmb = ((combined_in as f64) * 2.0 / 1_000_000.0 + (combined_out as f64) * 8.0 / 1_000_000.0 * 10000.0)
+        / 1.0; // keep full calculation clean below
+    let _ = cost_rmb;
+    let est_cost_rmb = (((combined_in as f64) * 2.0 / 1_000_000.0
+        + (combined_out as f64) * 8.0 / 1_000_000.0)
+        * 1_000_000.0)
+        .round()
+        / 1_000_000.0;
+
+    json!({
+        "provider_actual": {
+            "input_tokens": actual_in,
+            "output_tokens": actual_out,
+            "total_tokens": actual_total,
+            "calls_with_usage": calls_with_usage,
+        },
+        "missing_usage_calls": missing_usage_calls,
+        "estimated_for_missing": {
+            "input_tokens": est_in,
+            "output_tokens": est_out,
+            "total_tokens": est_total,
+            "method": "utf8_bytes_div_4",
+        },
+        "combined_total": {
+            "input_tokens": combined_in,
+            "output_tokens": combined_out,
+            "total_tokens": combined_tot,
+        },
+        "failed_attempt_calls": failed_calls,
+        "failed_attempt_tokens": {
+            "input_tokens": failed_in,
+            "output_tokens": failed_out,
+            "total_tokens": failed_total,
+        },
+        "pricing_rmb_per_1m": {
+            "input": 2.0,
+            "output": 8.0,
+        },
+        "estimated_cost_rmb": est_cost_rmb,
+    })
+}
+
+fn average_output_tokens(usage: &Value, calls: u64, reported: u64) -> Option<f64> {
+    if calls == 0 || calls != reported {
+        return None;
+    }
+    Some(usage["output_tokens"].as_u64()? as f64 / calls as f64)
+}
+
+impl Inner {
+    async fn run(
+        &self,
+        job: &mut Value,
+        workers: usize,
+        resume: bool,
+        proposer: Option<ProposePatch>,
+        slot: usize,
+        cfg: JobExecutionConfig,
+    ) -> Result<(), &'static str> {
+        let id = job["id"].as_str().unwrap_or_default().to_owned();
+        let online = proposer.is_some();
+        let tasks = plan(online, &cfg);
+        let signature = compute_plan_signature(&tasks).map_err(|_| "无法校验工程计划")?;
+        if resume {
+            self.reconcile(&id, &signature, online)?;
+        }
+
+        if let (Some(mgr), Some(policy)) = (&self.harmony, &cfg.harmony_policy) {
+            if policy.is_canary {
+                let effective = ParetoArchive::expected_effective_policy(&policy.general, &policy.env);
+                let _ = mgr.begin_canary_run(
+                    &id,
+                    &cfg.policy_task_type,
+                    &policy.candidate_id,
+                    &policy.policy_signature(),
+                    &effective,
+                    &cfg.tenant_id,
+                );
+            }
+        }
+
+        let run_started = Instant::now();
+        let timing = Arc::new(StageTiming::default());
+        // Only the embedded, unchanged starter single-file project is reusable per tenant.
+        // Every proposed patch still enters its own isolated verifier and produces fresh receipts.
+        let fixture = if online
+            && !resume
+            && job["admission_request"].is_object()
+            && !cfg.spec.multi_file
+            && cfg.harmony_policy.is_none()
+        {
+            let key = (cfg.tenant_id.clone(), cfg.spec.id);
+            let mut fixtures = self.fixtures.lock().unwrap();
+            if fixtures.len() < FIXTURE_CACHE_CAPACITY || fixtures.contains_key(&key) {
+                Some(Arc::clone(fixtures.entry(key).or_default()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let cfg_arc = Arc::new(cfg.clone());
+        let executor = Arc::new(EngineeringExecutor {
+            worker: self.worker.clone(),
+            proposer: proposer.clone(),
+            lane: Arc::clone(&self.model_lane),
+            config: Arc::clone(&cfg_arc),
+            slot,
+            fixture,
+            timing: Arc::clone(&timing),
+        });
+        let engine = self.engine.clone().with_context_hook(Arc::new(ScopedContext {
+            store: Arc::clone(&self.context),
+            scope: id.clone(),
+        }));
+
+        let (report, checkpoint_syncs) = measure_syncs(engine.run_workflow(
+            &id,
+            tasks,
+            WorkflowRunOptions {
+                resume,
+                plan_signature: Some(signature),
+                max_workers: workers,
+                byte_budget_per_dep: cfg.context_byte_budget as usize,
+                admission_timeout: Duration::from_secs(5),
+                strategy: SchedulingStrategy::CriticalPath,
+                deadline: cfg.deadline_duration,
+                submitted_at: cfg.submitted_at,
+                replayable_tasks: &["diagnose", "audit", "review"],
+            },
+            executor,
+        ))
+        .await;
+        let report = report.map_err(|err| {
+            if err.contains("工程任务已超过截止时间") || cfg.remaining().is_err() {
+                "工程任务已超过截止时间"
+            } else {
+                "工程工作流未完成；请核对检查点"
+            }
+        })?;
+
+        job["states"] = json!(report.states);
+        job["attempts"] = json!(report.attempts);
+        job["context_refs"] = json!(report.context_refs);
+        job["strategy"] = json!(report.strategy);
+        job["deadline_met"] = json!(report.deadline_met);
+        job["submission_delay_ms"] = json!(report.submission_delay_ms);
+        job["workflow_latency_ms"] = json!(report.latency_ms);
+        job["events"] = json!(report.events);
+        job["graph"] = json!(report.graph.nodes);
+
+        let baseline = report.results.get("baseline").cloned().unwrap_or_default();
+        let mut checked = report.results.get("verify").cloned().unwrap_or_default();
+        let mut round2_used = false;
+        let mut round2_proposal: Option<Value> = None;
+        let mut extra_wal_us: u64 = 0;
+        let mut reused_nodes: Vec<&'static str> = Vec::new();
+        let mut zip_publish_count: u64 = 0;
+
+        let p1_init = report.results.get("patch").cloned().unwrap_or_default();
+        let r1_failure_class = if !p1_init["error"].is_null() {
+            classify_proposal_failure(&p1_init)
+        } else if checked["failure_class"].as_str() == Some("patch_format_error") {
+            "patch_format_error"
+        } else if checked["success"] != true {
+            "test_failure"
+        } else {
+            "none"
+        };
+        let r1_verify_ran = report.states.get("verify").is_some_and(|s| s == "succeeded");
+        let r1_tests_passed = r1_verify_ran && checked["success"] == true;
+        let r1_confirmed_completed = !online
+            || (p1_init["model_status_code"].as_u64() == Some(200)
+                && p1_init["model_finish_reason"].as_str() == Some("stop"));
+
+        let ledger = RoundTwoLedger(self.jobs_root.join(format!("{id}_round_two.wal")));
+        let prior = ledger.read().map_err(|_| "第二轮日志无法读取，已暂停恢复")?;
+
+        if online
+            && cfg.allow_repair_round_2
+            && cfg.max_calls >= 2
+            && cfg.max_patch_rounds >= 2
+            && r1_confirmed_completed
+            && !r1_tests_passed
+            && is_retryable_failure_class(r1_failure_class)
+        {
+            if let Some(ref p_fn) = proposer {
+                if resume && job["round_two_ledger"] != 1 {
+                    return Err("旧任务没有第二轮回执，已暂停恢复");
+                }
+                let p2 = match prior.as_ref().and_then(|r| r["phase"].as_str()) {
+                    Some("proposed" | "verified" | "published") => {
+                        reused_nodes.push("patch_round_2");
+                        prior.as_ref().unwrap()["proposal"].clone()
+                    }
+                    Some(_) => return Err("第二轮模型或 Worker 状态未知，已暂停恢复"),
+                    None if prior.is_some() => return Err("第二轮日志格式无效"),
+                    None => {
+                        let _r2_lease = model_lease(Arc::clone(&self.model_lane), &cfg).await?;
+                        cfg.remaining()?;
+                        let w0 = Instant::now();
+                        ledger.write("proposal_pending", &Value::Null, None)
+                            .map_err(|_| "无法持久化第二轮模型意图")?;
+                        extra_wal_us += w0.elapsed().as_micros() as u64;
+                        let query2 = build_round2_query(&cfg, &baseline, &p1_init, &checked, r1_failure_class);
+                        let p2 = tokio::task::spawn_blocking({
+                            let p_fn = p_fn.clone();
+                            let agent = format!("{}_patcher_agent", cfg.spec.id);
+                            move || propose_online(&p_fn, &agent, &query2, cfg.spec.multi_file)
+                        })
+                        .await
+                        .map_err(|_| "第二轮修复异常结束")?;
+                        let w1 = Instant::now();
+                        ledger.write("proposed", &p2, None)
+                            .map_err(|_| "无法持久化第二轮模型回执")?;
+                        extra_wal_us += w1.elapsed().as_micros() as u64;
+                        if should_trigger_fault(&id, "after_patch_round_2") {
+                            return Err("注入中断点：第二轮补丁生成后模拟进程中断");
+                        }
+                        p2
+                    }
+                };
+                round2_used = true;
+                round2_proposal = Some(p2.clone());
+                if p2["error"].is_null() {
+                    let verify_task = {
+                        let mut t = DagNodeSpec::new("verify_round_2");
+                        t.agent = Some(format!("{}_tester_agent", cfg.spec.id));
+                        t.resources = TaskResourceSpec {
+                            cpu_milli: cfg.tester_cpu_milli,
+                            memory_bytes: cfg.tester_memory_bytes,
+                            pids: cfg.tester_pids_max,
+                        };
+                        t
+                    };
+                    let verify_params = if cfg.spec.multi_file {
+                        json!({"project": cfg.spec.id, "files": p2["files"]})
+                    } else {
+                        json!({"project": cfg.spec.id, "source": p2["source"]})
+                    };
+                    let w2_res = if prior.as_ref().is_some_and(|r| matches!(r["phase"].as_str(), Some("verified" | "published"))) {
+                        reused_nodes.push("verify_round_2");
+                        Ok(prior.as_ref().unwrap()["verification"].clone())
+                    } else {
+                        let w0 = Instant::now();
+                        ledger.write("verify_pending", &p2, None)
+                            .map_err(|_| "无法持久化第二轮 Worker 意图")?;
+                        extra_wal_us += w0.elapsed().as_micros() as u64;
+                        let executed = tokio::task::spawn_blocking({
+                            let worker = self.worker.clone();
+                            let timeout_s = cfg.worker_timeout_s;
+                            move || {
+                                run_check(
+                                    &worker,
+                                    &verify_task,
+                                    slot,
+                                    Operation::ProjectPatchCheck,
+                                    verify_params,
+                                    timeout_s,
+                                )
+                            }
+                        })
+                        .await
+                        .map_err(|_| "第二轮独立测试异常结束")?;
+                        if let Ok(ref output) = executed {
+                            let w1 = Instant::now();
+                            ledger.write("verified", &p2, Some(output))
+                                .map_err(|_| "无法持久化第二轮 Worker 回执")?;
+                            extra_wal_us += w1.elapsed().as_micros() as u64;
+                            if should_trigger_fault(&id, "after_verify_round_2") {
+                                return Err("注入中断点：第二轮独立测试后模拟进程中断");
+                            }
+                        }
+                        executed
+                    };
+                    if let Ok(v2) = w2_res {
+                        checked = v2;
+                        let audit = report.results.get("audit").cloned().unwrap_or_default();
+                        let review_ok = verify_checked(&baseline, &audit, &checked, cfg.spec).is_ok();
+                        job["states"]["verify_round_2"] = json!("succeeded");
+                        job["states"]["patch_round_2"] = json!("succeeded");
+                        job["states"]["review"] = json!(if review_ok { "succeeded" } else { "failed" });
+                    }
+                }
+            }
+        }
+
+        let mut trunc_count: u64 = 0;
+        let mut last_patch_error: Option<String> = None;
+        let mut model_inflight_ms = 0.0_f64;
+
+        if online {
+            let p1 = p1_init.clone();
+            let mut total_calls = p1["model_calls"].as_u64().unwrap_or(0);
+            let mut total_usage = p1["model_usage"].clone();
+            let mut usage_reports = u64::from(has_complete_usage(&total_usage));
+            model_inflight_ms += p1["model_inflight_ms"].as_f64().unwrap_or(0.0);
+            if p1["truncation_502"] == true {
+                trunc_count += 1;
+            }
+            let mut last_status_code = p1.get("model_status_code").cloned();
+            let mut last_finish_reason = p1.get("model_finish_reason").cloned();
+            let mut last_returned_model = p1.get("model_returned_model").cloned();
+            let mut last_failure_kind = p1.get("model_failure_kind").cloned();
+            if let Some(err) = p1["error"].as_str() {
+                last_patch_error = Some(err.to_owned());
+            }
+            if let Some(ref p2) = round2_proposal {
+                total_calls += p2["model_calls"].as_u64().unwrap_or(0);
+                usage_reports += u64::from(has_complete_usage(&p2["model_usage"]));
+                total_usage = combine_usage(Some(&total_usage), Some(&p2["model_usage"]));
+                model_inflight_ms += p2["model_inflight_ms"].as_f64().unwrap_or(0.0);
+                if p2["truncation_502"] == true {
+                    trunc_count += 1;
+                }
+                last_status_code = p2.get("model_status_code").cloned();
+                last_finish_reason = p2.get("model_finish_reason").cloned();
+                last_returned_model = p2.get("model_returned_model").cloned();
+                last_failure_kind = p2.get("model_failure_kind").cloned();
+                last_patch_error = p2["error"].as_str().map(str::to_owned);
+            }
+            let r2_failure_class = round2_proposal.as_ref().map(|p2| {
+                if !p2["error"].is_null() {
+                    classify_proposal_failure(p2)
+                } else if checked["failure_class"].as_str() == Some("patch_format_error") {
+                    "patch_format_error"
+                } else if checked["success"] != true {
+                    "test_failure"
+                } else {
+                    "none"
+                }
+            });
+            let final_failure_class = r2_failure_class.unwrap_or(r1_failure_class);
+            job["model_calls"] = json!(total_calls);
+            job["model_usage_reported_calls"] = json!(usage_reports);
+            job["model_usage_complete"] =
+                json!(total_calls > 0 && total_calls == usage_reports && has_complete_usage(&total_usage));
+            job["model_usage"] = total_usage;
+            job["model_prompt_sha256"] = p1["model_prompt_sha256"].clone();
+            job["model_status_code"] = last_status_code.unwrap_or(Value::Null);
+            job["model_finish_reason"] = last_finish_reason.unwrap_or(Value::Null);
+            job["model_returned_model"] = last_returned_model.unwrap_or(Value::Null);
+            job["model_failure_kind"] = last_failure_kind.unwrap_or(Value::Null);
+            job["failure_class"] = json!(final_failure_class);
+            job["r1_failure_class"] = json!(r1_failure_class);
+            if let Some(fc2) = r2_failure_class {
+                job["r2_failure_class"] = json!(fc2);
+            }
+            job["truncation_502_count"] = json!(trunc_count);
+            job["round2_used"] = json!(round2_used);
+        }
+
+        let review_succeeded = if round2_used {
+            job["states"]["review"] == "succeeded"
+        } else {
+            report.states.get("review").is_some_and(|state| state == "succeeded")
+        };
+
+        let mut phases: Vec<Value> = [
+            ("原始失败", "baseline", &baseline["public"]),
+            ("缺陷诊断", "diagnose", &Value::Null),
+            ("标准测试哈希审计", "audit", &Value::Null),
+            (if online { "模型生成补丁" } else { "应用固定补丁" }, "patch", &Value::Null),
+            ("独立公开测试", "verify", &checked["public"]),
+            ("保留测试与源码哈希复核", "review", &checked["heldout"]),
+        ]
+        .into_iter()
+        .map(|(label, name, results)| {
+            json!({
+                "label": label,
+                "id": name,
+                "status": job["states"].get(name).unwrap_or(&Value::Null),
+                "results": results,
+                "agent": report.graph.nodes.iter().find(|node| node.id == name).map(|node| &node.agent),
+                "error": report.results.get(name).and_then(|result| result["error"].as_str()),
+            })
+        })
+        .collect();
+        if round2_used {
+            phases.push(json!({
+                "label": "第二轮反馈修复与独立复测",
+                "id": "verify_round_2",
+                "status": job["states"].get("verify_round_2").cloned().unwrap_or(json!("failed")),
+                "results": &checked["public"],
+                "agent": format!("{}_tester_agent", cfg.spec.id),
+                "error": last_patch_error,
+            }));
+        }
+
+        let raw_receipts: Vec<Value> = [&baseline, &checked]
+            .into_iter()
+            .filter_map(|run| {
+                let receipt = &run["worker_receipt"];
+                receipt.is_object().then(|| receipt.clone())
+            })
+            .collect();
+
+        let telemetry_rows: Vec<Value> = raw_receipts
+            .iter()
+            .filter_map(|receipt| {
+                Some(json!({
+                    "agent_id": receipt["agent"].as_str()?,
+                    "state": "reclaimed",
+                    "last_pid": receipt["pid"],
+                    "cgroup_path": receipt["cgroup_path"],
+                    "enforcement": receipt["enforcement"],
+                    "cpu_milli_limit": cfg.tester_cpu_milli,
+                    "memory_bytes_limit": cfg.tester_memory_bytes,
+                    "model_calls_used": 0,
+                }))
+            })
+            .collect();
+
+        let tests_intact = if cfg.spec.multi_file {
+            checked["tests_intact"].clone()
+        } else {
+            json!(true)
+        };
+        job["engineering"] = json!({
+            "title": if online { cfg.spec.title_online } else { cfg.spec.title_offline },
+            "file": cfg.spec.display_file,
+            "multi_file": cfg.spec.multi_file,
+            "accepted": false,
+            "phases": phases,
+            "original_source": baseline["source"],
+            "patched_source": checked["source"],
+            "unified_diff": checked["unified_diff"],
+        });
+        job["agent_telemetry"] = json!(telemetry_rows);
+        job["performance"] = json!({
+            "workflow_sync": checkpoint_syncs,
+            "baseline_reused": baseline["fixture_reused"] == true,
+            "model_slot_wait_ms": online.then(|| timing.model_wait_us.load(Ordering::Relaxed) as f64 / 1000.0),
+            "model_call_ms": online.then(|| timing.model_call_us.load(Ordering::Relaxed) as f64 / 1000.0),
+            "baseline_worker": baseline["worker_timing"],
+            "baseline_evaluator": baseline["evaluator_timing"],
+            "baseline_worker_cpu": baseline["worker_receipt"]["usage"]["cpu.stat"],
+            "verify_worker": checked["worker_timing"],
+            "verify_evaluator": checked["evaluator_timing"],
+            "verify_worker_cpu": checked["worker_receipt"]["usage"]["cpu.stat"],
+        });
+        job["results"] = json!({
+            "baseline": baseline["public"],
+            "public": checked["public"],
+            "heldout": checked["heldout"],
+            "tests_intact": tests_intact,
+        });
+
+        let accepted = review_succeeded && checked["success"] == true;
+        if let Some(deadline_inst) = cfg.deadline {
+            let met = accepted && Instant::now() <= deadline_inst;
+            job["deadline_met"] = json!(met);
+        }
+        let mut zip_publish_ms = 0.0_f64;
+        if accepted {
+            if should_trigger_fault(&id, "before_publish_zip") {
+                return Err("注入中断点：交付打包前模拟进程中断");
+            }
+            let execution_evidence = build_execution_evidence(
+                &id,
+                cfg.spec,
+                &checked,
+                &raw_receipts,
+                &p1_init,
+                round2_proposal.as_ref(),
+                resume,
+                job["strategy"].clone(),
+                job["deadline_met"].clone(),
+                job["context_refs"].clone(),
+            )?;
+            let reused_artifact = prior
+                .as_ref()
+                .filter(|r| r["phase"] == "published")
+                .and_then(|r| r.get("artifact"))
+                .filter(|a| a.is_object())
+                .cloned();
+            let mut artifact = if let Some(saved_art) = reused_artifact {
+                let dest = self.jobs_root.join(format!("{id}_delivery.zip"));
+                if dest.is_file() {
+                    reused_nodes.push("publish_delivery");
+                    zip_publish_count = 0;
+                    saved_art
+                } else {
+                    zip_publish_count = 1;
+                    self.deliver(&id, &checked, cfg.spec, Some(&execution_evidence))?
+                }
+            } else {
+                zip_publish_count = 1;
+                let a = self.deliver(&id, &checked, cfg.spec, Some(&execution_evidence))?;
+                if round2_used || prior.is_some() {
+                    let w_pub = Instant::now();
+                    let p2_val = round2_proposal.as_ref().unwrap_or(&Value::Null);
+                    let _ = ledger.write_full("published", p2_val, Some(&checked), Some(&a));
+                    extra_wal_us += w_pub.elapsed().as_micros() as u64;
+                }
+                a
+            };
+            let _ = self.engine.checkpoint_store().purge_workflow(&id);
+            let build_us = artifact["timing"]["build_us"].as_u64().unwrap_or(0);
+            let publish_us = artifact["timing"]["publish_us"].as_u64().unwrap_or(0);
+            zip_publish_ms = (build_us + publish_us) as f64 / 1000.0;
+            job["performance"]["artifact"] = artifact["timing"].take();
+            artifact["zip_download_url"] = json!(format!("/api/jobs/{id}/download"));
+            artifact["readback_verified"] = json!(true);
+            job["engineering"]["source_sha256"] = checked["source_sha256"].clone();
+            job["engineering"]["artifact"] = artifact;
+            job["engineering"]["accepted"] = json!(true);
+            job["status"] = json!("succeeded");
+        } else {
+            job["status"] = json!(
+                if report
+                    .states
+                    .values()
+                    .any(|state| matches!(state.as_str(), "waiting" | "interrupted"))
+                {
+                    "interrupted"
+                } else {
+                    "failed"
+                }
+            );
+            let reason = last_patch_error
+                .unwrap_or_else(|| "工程结果未通过原始失败、独立测试和源码校验".to_owned());
+            job["error"] = json!(reason);
+        }
+
+        if online {
+            job["token_accounting"] = build_token_accounting(
+                &p1_init,
+                round2_proposal.as_ref(),
+                r1_tests_passed,
+                accepted,
+            );
+        }
+        job["wal_recovery"] = json!({
+            "resumed": resume,
+            "reused_nodes": reused_nodes,
+            "zip_publish_count": zip_publish_count,
+        });
+
+        let sum_worker_us = |field: &str| -> u64 {
+            [&baseline, &checked]
+                .into_iter()
+                .map(|r| r["worker_timing"][field].as_u64().unwrap_or(0))
+                .sum()
+        };
+        let worker_exec_ms = (sum_worker_us("launch_us") + sum_worker_us("execution_us")) as f64 / 1000.0;
+        let worker_reclaim_ms = sum_worker_us("cleanup_us") as f64 / 1000.0;
+        let wal_write_ms = (checkpoint_syncs.elapsed_us + extra_wal_us) as f64 / 1000.0;
+        let total_job_ms = run_started.elapsed().as_secs_f64() * 1000.0;
+        job["stage_timings_ms"] = json!({
+            "http_admission_ms": round_ms(cfg.http_admission_ms),
+            "blocking_queue_ms": round_ms(cfg.blocking_queue_ms),
+            "model_inflight_ms": round_ms(model_inflight_ms),
+            "worker_exec_ms": round_ms(worker_exec_ms),
+            "worker_reclaim_ms": round_ms(worker_reclaim_ms),
+            "wal_write_ms": round_ms(wal_write_ms),
+            "zip_publish_ms": round_ms(zip_publish_ms),
+            "total_job_ms": round_ms(total_job_ms),
+        });
+
+        let elapsed_s = round_ms(total_job_ms) / 1000.0;
+        if let (Some(mgr), Some(policy)) = (&self.harmony, &cfg.harmony_policy) {
+            let security_ok = !raw_receipts
+                .iter()
+                .any(|r| r["reclaimed"] != true || r["security_violation"] == true);
+            let calls_n = job["model_calls"].as_u64().unwrap_or(0);
+            let reported = job["model_usage_reported_calls"].as_u64().unwrap_or(0);
+            let total_out = job["model_usage"]["output_tokens"].as_u64();
+            let avg_wait_ms = round_ms(cfg.http_admission_ms + cfg.blocking_queue_ms);
+            let hh_tel = json!({
+                "elapsed_s": elapsed_s,
+                "truncation_502_count": trunc_count,
+                "avg_queue_wait_ms": avg_wait_ms,
+                "oom_kill_count": counter_total(&raw_receipts, "memory.events", "oom_kill"),
+                "nr_throttled": counter_total(&raw_receipts, "cpu.stat", "nr_throttled"),
+                "worker_cpu_us": counter_total(&raw_receipts, "cpu.stat", "usage_usec"),
+                "peak_memory_bytes": peak_worker_memory(&raw_receipts),
+                "worker_resource_source": "cgroup_attempt_receipts",
+                "provider_status_code": job["model_status_code"],
+                "avg_output_tokens": average_output_tokens(&job["model_usage"], calls_n, reported),
+                "total_output_tokens": total_out,
+                "model_calls": calls_n,
+                "model_usage_reported_calls": reported,
+            });
+            job["harmony_policy"] = policy.to_value();
+            job["harmony_policy_receipt"] = json!({
+                "run_id": id,
+                "tenant_id": cfg.tenant_id,
+                "policy_task_type": cfg.policy_task_type,
+                "is_canary": policy.is_canary,
+                "policy_signature": policy.policy_signature(),
+                "requested": policy.to_value(),
+                "effective": ParetoArchive::expected_effective_policy(&policy.general, &policy.env),
+                "requested_only": {
+                    "cloud_concurrency": {
+                        "requested": policy.general.cloud_concurrency,
+                        "status": "requested_only",
+                        "reason": "single_turn_engineering_dag_runs_sequential_model_calls",
+                    }
+                },
+                "security_ok": security_ok,
+                "telemetry": hh_tel,
+            });
+            if cfg.harmony_auto_evolve || policy.is_canary {
+                if let Ok(evo) = mgr.evolve_from_runtime_feedback(
+                    &cfg.policy_task_type,
+                    policy,
+                    &hh_tel,
+                    accepted,
+                    security_ok,
+                    Some(&id),
+                    &cfg.tenant_id,
+                    cfg.harmony_auto_promote_canary,
+                ) {
+                    job["harmony_evolution"] = evo;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn reconcile(&self, id: &str, signature: &str, online: bool) -> Result<(), &'static str> {
+        let checkpoint = self.engine.checkpoint_store();
+        let snapshot = checkpoint
+            .load_checkpoint(id)
+            .map_err(|_| "无法读取工程检查点")?;
+        let Some(snapshot) = snapshot else {
+            return Ok(());
+        };
+        if snapshot.plan_signature.as_deref() != Some(signature) {
+            return Err("工程计划发生变化，无法恢复旧任务");
+        }
+        if online
+            && snapshot
+                .states
+                .get("patch")
+                .is_some_and(|state| matches!(state.as_str(), "running" | "failed"))
+        {
+            return Err("上次模型请求可能已计费，无法确认补丁结果，禁止自动重放");
+        }
+        let pending: Vec<_> = snapshot
+            .states
+            .iter()
+            .filter_map(|(id, state)| (state == "running").then_some(id))
+            .collect();
+        if pending
+            .iter()
+            .any(|id| !matches!(id.as_str(), "diagnose" | "audit" | "patch" | "review"))
+        {
+            return Err("无法确认旧测试进程已退出，已暂停自动恢复");
+        }
+        for id_in_plan in pending {
+            let event = json!({"task": id_in_plan, "state": "waiting", "reason": "pure_phase_reconciled"});
+            checkpoint
+                .append_terminal(id, Some(signature), id_in_plan, TaskState::Waiting, None, None, &event)
+                .map_err(|_| "无法保存工程对账记录")?;
+        }
+        Ok(())
+    }
+
+    fn deliver(
+        &self,
+        id: &str,
+        checked: &Value,
+        spec: ProjectSpec,
+        evidence: Option<&Value>,
+    ) -> Result<Value, &'static str> {
+        let files = if spec.multi_file {
+            source_tree(&checked["files"]).map_err(|_| "已验证的源码集合无效")?
+        } else {
+            let src = checked["source"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("缺少已验证单文件源码")?;
+            SourceTree::from([(spec.single_file.to_owned(), src.to_owned())])
+        };
+        let source_sha256 = checked["source_sha256"]
+            .as_str()
+            .ok_or("缺少已验证源码哈希")?;
+        let tests_intact = if spec.multi_file {
+            checked["tests_intact"].as_bool().unwrap_or(false)
+        } else {
+            true
+        };
+        let build_started = Instant::now();
+        let (bytes, mut metadata) = build_delivery_zip_bytes_with_evidence(
+            &DeliveryInput {
+                workflow_id: id,
+                project: spec.id,
+                source_sha256,
+                files: &files,
+                public_test: Some(public_test_for(spec)),
+                unified_diff: checked["unified_diff"].as_str().unwrap_or_default(),
+                public: &checked["public"],
+                heldout: &checked["heldout"],
+                tests_intact,
+            },
+            spec.multi_file,
+            evidence,
+        )
+        .map_err(|_| "未能生成交付包")?;
+        let build_us = build_started.elapsed().as_micros() as u64;
+        let destination = self.jobs_root.join(format!("{id}_delivery.zip"));
+        let hash = metadata["zip_sha256"].as_str().ok_or("交付包缺少哈希")?;
+        let publish_started = Instant::now();
+        publish_zip(&destination, &bytes, hash, source_sha256, spec.multi_file)
+            .map_err(|_| "未能确认交付包落盘完整")?;
+        verify_unpacked_zip_tests(&destination).map_err(|_| "交付压缩包解包独立测试未通过")?;
+        metadata["zip_unpacked_test_passed"] = json!(true);
+        metadata["timing"] = json!({
+            "build_us": build_us,
+            "publish_us": publish_started.elapsed().as_micros() as u64,
+        });
+        Ok(metadata)
+    }
+}
+
+fn public_test_for(spec: ProjectSpec) -> &'static str {
+    match spec.id {
+        "pricing" => PRICING_PUBLIC_TEST,
+        "intervals" => INTERVALS_PUBLIC_TEST,
+        "text_normalization" => TEXT_PUBLIC_TEST,
+        _ => PUBLIC_TEST,
+    }
+}
+
+fn verify_unpacked_zip_tests(zip_path: &Path) -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| format!("无法创建解包目录: {e}"))?;
+    {
+        let file = File::open(zip_path).map_err(|e| format!("无法打开交付包: {e}"))?;
+        let mut archive = ZipArchive::new(file).map_err(|e| format!("无效的交付压缩包: {e}"))?;
+        for idx in 0..archive.len() {
+            let mut entry = archive.by_index(idx).map_err(|e| e.to_string())?;
+            let Some(rel) = entry.enclosed_name() else {
+                return Err("交付包包含不安全路径".to_owned());
+            };
+            let out_path = dir.path().join(rel);
+            if entry.is_dir() {
+                fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
+            } else {
+                if let Some(parent) = out_path.parent() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                let mut out = File::create(&out_path).map_err(|e| e.to_string())?;
+                io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    let src_dir = dir.path().join("src");
+    let tests_dir = dir.path().join("tests");
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(py) = std::env::var_os("AIOS_ENGINEERING_PYTHON") {
+        candidates.push(PathBuf::from(py));
+    }
+    candidates.push(PathBuf::from(if cfg!(windows) { "python" } else { "python3" }));
+    if !cfg!(windows) {
+        candidates.push(PathBuf::from("python"));
+    }
+
+    let mut last_err = String::from("未能启动 Python 测试进程");
+    let test_file = tests_dir.join("test_public.py");
+    let use_direct_file = test_file.is_file();
+    for py in candidates {
+        let mut cmd = Command::new(&py);
+        if use_direct_file {
+            cmd.arg("-S")
+                .arg("-B")
+                .arg("-X")
+                .arg("utf8")
+                .arg(&test_file)
+                .arg("-v");
+        } else {
+            cmd.arg("-S")
+                .arg("-B")
+                .arg("-X")
+                .arg("utf8")
+                .arg("-m")
+                .arg("unittest")
+                .arg("discover")
+                .arg("-s")
+                .arg(&tests_dir)
+                .arg("-v");
+        }
+        cmd.current_dir(dir.path())
+            .env("PYTHONPATH", &src_dir)
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env("LANG", "C.UTF-8")
+            .stdin(Stdio::null());
+        match cmd.output() {
+            Ok(out) => {
+                if out.status.success() {
+                    return Ok(());
+                }
+                let combined = String::from_utf8_lossy(&out.stderr);
+                return Err(format!("解包测试失败: {combined}"));
+            }
+            Err(e) => {
+                last_err = e.to_string();
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn execute(
+    worker: &ProcessService,
+    task: &DagNodeSpec,
+    upstream: &BTreeMap<String, Value>,
+    proposer: Option<&ProposePatch>,
+    slot: usize,
+    cfg: &JobExecutionConfig,
+) -> Result<Value, String> {
+    let failed = || "工程节点缺少经过检查的上游结果".to_owned();
+    match task.id.as_str() {
+        "baseline" => {
+            let result = run_check(
+                worker,
+                task,
+                slot,
+                Operation::ProjectTest,
+                json!({"project": cfg.spec.id}),
+                cfg.worker_timeout_s,
+            )?;
+            let pub_failed = positive(&result["public"]["failed"]).is_some()
+                || positive(&result["public"]["errors"]).is_some();
+            if result["success"] != false || !pub_failed {
+                return Err("未在基线测试中观察到原始断言失败".to_owned());
+            }
+            if cfg.spec.multi_file
+                && (result["tests_intact"] != true || result["public"]["timed_out"] != false)
+            {
+                return Err("基线测试完整性或超时检查失败".to_owned());
+            }
+            Ok(result)
+        }
+        "diagnose" => {
+            let baseline = upstream.get("baseline").ok_or_else(failed)?;
+            if proposer.is_some() {
+                return online_query_with_budget(baseline, cfg.spec, cfg.max_output_tokens)
+                    .map(|query| query_with_thinking_mode(query, cfg.thinking_mode));
+            }
+            Ok(json!({"project": cfg.spec.id, "multi_file": cfg.spec.multi_file}))
+        }
+        "audit" => {
+            let baseline = upstream.get("baseline").ok_or_else(failed)?;
+            if cfg.spec.multi_file {
+                if baseline["test_hashes"]["tests/test_public.py"] != digest(PUBLIC_TEST.as_bytes())
+                    || baseline["tests_intact"] != true
+                {
+                    return Err("标准公开测试与本次执行的测试哈希不一致".to_owned());
+                }
+                return Ok(json!({"test_hashes": baseline["test_hashes"]}));
+            }
+            Ok(json!({"source_sha256": baseline["source_sha256"]}))
+        }
+        "patch" => {
+            let diagnosis = upstream.get("diagnose").ok_or_else(failed)?;
+            if let Some(proposer) = proposer {
+                return Ok(propose_online(
+                    proposer,
+                    task.agent_name(),
+                    diagnosis,
+                    cfg.spec.multi_file,
+                ));
+            }
+            serde_json::from_str(cfg.spec.offline_patch)
+                .map_err(|_| "固定补丁不可读取".to_owned())
+        }
+        "verify" => {
+            let patch = upstream.get("patch").ok_or_else(failed)?;
+            let params = if proposer.is_some() {
+                if let Some(error) = patch["error"].as_str() {
+                    return Err(error.to_owned());
+                }
+                if cfg.spec.multi_file {
+                    source_tree(&patch["files"])?;
+                    json!({"project": cfg.spec.id, "files": patch["files"]})
+                } else {
+                    let src = patch["source"]
+                        .as_str()
+                        .filter(|s| !s.is_empty() && s.len() <= 32 * 1024)
+                        .ok_or_else(|| "补丁缺少有效的单文件源码".to_owned())?;
+                    json!({"project": cfg.spec.id, "source": src})
+                }
+            } else if cfg.spec.multi_file {
+                source_tree(patch)?;
+                json!({"project": cfg.spec.id, "files": patch})
+            } else {
+                let src = patch["source"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "离线固定补丁格式无效".to_owned())?;
+                json!({"project": cfg.spec.id, "source": src})
+            };
+            run_check(
+                worker,
+                task,
+                slot,
+                Operation::ProjectPatchCheck,
+                params,
+                cfg.worker_timeout_s,
+            )
+        }
+        "review" => {
+            let baseline = upstream.get("baseline").ok_or_else(failed)?;
+            let audit = upstream.get("audit").ok_or_else(failed)?;
+            let checked = upstream.get("verify").ok_or_else(failed)?;
+            verify_checked(baseline, audit, checked, cfg.spec)?;
+            Ok(json!({"verified_source_sha256": checked["source_sha256"]}))
+        }
+        _ => Err("无法识别工程节点".to_owned()),
+    }
+}
+
+fn run_check(
+    worker: &ProcessService,
+    task: &DagNodeSpec,
+    slot: usize,
+    operation: Operation,
+    input: Value,
+    worker_timeout_s: f64,
+) -> Result<Value, String> {
+    let receipt = Mutex::new(None);
+    let mut timing = WorkerTiming::default();
+    let limits = ResourceLimits {
+        cpu_milli: task.resources.cpu_milli as u32,
+        memory_bytes: task.resources.memory_bytes,
+        pids: task.resources.pids as u32,
+    };
+    let worker_agent = format!("{}_slot_{slot}", task.agent_name());
+    let mut result = worker
+        .run_measured(
+            &worker_agent,
+            operation,
+            &input,
+            Some(limits),
+            worker_timeout_s.clamp(1.0, 60.0),
+            Some(&|record| {
+                *receipt.lock().unwrap() = Some(json!(record));
+            }),
+            &mut timing,
+        )
+        .map_err(|_| "独立测试进程未完成，或未确认资源已回收".to_owned())?;
+    let receipt = receipt
+        .into_inner()
+        .unwrap()
+        .filter(|record| record["reclaimed"] == true)
+        .ok_or_else(|| "未收到 Worker 回收确认".to_owned())?;
+    if !result.is_object() || !result["project"].is_string() {
+        return Err("独立测试结果格式无效".to_owned());
+    }
+    if result["multi_file"] == true && result["workspace_written"] != true {
+        return Err("独立测试结果缺少工作区落盘确认".to_owned());
+    }
+    result["worker_receipt"] = receipt;
+    if let Some(eval) = timing.evaluator.take() {
+        result["evaluator_timing"] = eval;
+    }
+    result["worker_timing"] = json!(timing);
+    Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_execution_evidence(
+    workflow_id: &str,
+    spec: ProjectSpec,
+    checked: &Value,
+    raw_receipts: &[Value],
+    p1: &Value,
+    p2: Option<&Value>,
+    resumed: bool,
+    strategy: Value,
+    deadline_met: Value,
+    context_refs: Value,
+) -> Result<Value, &'static str> {
+    let verified_sha = checked["source_sha256"]
+        .as_str()
+        .ok_or("缺少已验证源码哈希")?;
+    let active_patch = p2.unwrap_or(p1);
+    let candidate_sha256 = if spec.multi_file {
+        source_tree(&active_patch["files"])
+            .or_else(|_| source_tree(active_patch))
+            .ok()
+            .map(|tree| compute_tree_sha256(&tree))
+            .unwrap_or_else(|| verified_sha.to_owned())
+    } else {
+        active_patch["source"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| digest(s.as_bytes()))
+            .unwrap_or_else(|| verified_sha.to_owned())
+    };
+    let summarize_patch = |patch: &Value| {
+        json!({
+            "model_calls": patch["model_calls"],
+            "model_status_code": patch["model_status_code"],
+            "model_finish_reason": patch["model_finish_reason"],
+            "model_prompt_sha256": patch["model_prompt_sha256"],
+        })
+    };
+    Ok(json!({
+        "schema_version": 1,
+        "workflow_id": workflow_id,
+        "project": spec.id,
+        "verified_source_sha256": verified_sha,
+        "candidate_sha256": candidate_sha256,
+        "resumed": resumed,
+        "strategy": strategy,
+        "deadline_met": deadline_met,
+        "context_refs": context_refs,
+        "verification_workers": raw_receipts,
+        "model": {
+            "patch": summarize_patch(p1),
+            "patch_round_2": p2.map(summarize_patch),
+        },
+    }))
+}
+
+#[allow(dead_code)]
+fn online_query(baseline: &Value) -> Result<Value, String> {
+    online_query_with_budget(
+        baseline,
+        project_spec(ORDER_PROJECT).expect("order_service spec"),
+        ONLINE_OUTPUT_TOKENS,
+    )
+}
+
+fn online_query_with_budget(
+    baseline: &Value,
+    spec: ProjectSpec,
+    max_output_tokens: u64,
+) -> Result<Value, String> {
+    if spec.multi_file {
+        let files = source_tree(&baseline["files"])?;
+        if baseline["test_hashes"]["tests/test_public.py"] != digest(PUBLIC_TEST.as_bytes()) {
+            return Err("公开测试夹具未通过哈希校验".to_owned());
+        }
+        let payload = json!({
+            "project": spec.id,
+            "requirements": spec.requirements,
+            "files": files,
+            "public_tests": PUBLIC_TEST,
+            "baseline_public": {
+                "failed": baseline["public"]["failed"].as_u64().unwrap_or(0),
+                "passed": baseline["public"]["passed"].as_u64().unwrap_or(0),
+                "errors": baseline["public"]["errors"].as_u64().unwrap_or(0),
+            }
+        });
+        Ok(json!({
+            "action_type": "chat",
+            "model": null,
+            "temperature": 0,
+            "max_new_tokens": max_output_tokens,
+            "messages": [
+                {"role": "system", "content": ONLINE_SYSTEM},
+                {"role": "user", "content": payload.to_string()},
+            ],
+        }))
+    } else {
+        let source = baseline["source"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "基线缺少源码".to_owned())?;
+        let payload = json!({
+            "project": spec.id,
+            "file": spec.single_file,
+            "requirements": spec.requirements,
+            "source": source,
+            "baseline_public": sanitize_context_for_model(&baseline["public"]),
+        });
+        Ok(json!({
+            "action_type": "chat",
+            "model": null,
+            "temperature": 0,
+            "max_new_tokens": max_output_tokens,
+            "messages": [
+                {"role": "system", "content": ONLINE_SINGLE_SYSTEM},
+                {"role": "user", "content": payload.to_string()},
+            ],
+        }))
+    }
+}
+
+fn build_round2_query(
+    cfg: &JobExecutionConfig,
+    baseline: &Value,
+    prev_proposal: &Value,
+    prev_checked: &Value,
+    failure_class: &str,
+) -> Value {
+    let feedback = sanitize_context_for_model(&json!({
+        "failure_class": failure_class,
+        "format_error": prev_proposal["error"].as_str().or_else(|| prev_checked["format_error"].as_str()),
+        "public": prev_checked["public"],
+        "failing_count": prev_checked["failing_count"],
+        "heldout_passed": prev_checked["heldout"]["success"],
+    }));
+    let payload = if cfg.spec.multi_file {
+        json!({
+            "project": cfg.spec.id,
+            "requirements": cfg.spec.requirements,
+            "previous_files": prev_proposal["files"],
+            "public_tests": PUBLIC_TEST,
+            "verification_feedback": feedback,
+            "baseline_public": baseline["public"],
+        })
+    } else {
+        json!({
+            "project": cfg.spec.id,
+            "file": cfg.spec.single_file,
+            "requirements": cfg.spec.requirements,
+            "previous_source": prev_proposal["source"],
+            "verification_feedback": feedback,
+            "baseline_source": baseline["source"],
+        })
+    };
+    let guidance = if failure_class == "patch_format_error" {
+        "上一轮输出违反受控 JSON 或 AST 白名单格式要求（严禁 import/注解/默认参数/循环/try/with/lambda/下划线名称，且必须保留原函数名与参数名）。请严格输出合法 JSON 并修正："
+    } else {
+        "上一轮补丁未通过独立验证测试，请根据失败反馈逐一修复边界条件并生成完整源码："
+    };
+    query_with_thinking_mode(json!({
+        "action_type": "chat",
+        "model": null,
+        "temperature": 0,
+        "max_new_tokens": cfg.max_output_tokens,
+        "messages": [
+            {"role": "system", "content": if cfg.spec.multi_file { ONLINE_SYSTEM } else { ONLINE_SINGLE_SYSTEM }},
+            {"role": "user", "content": format!("{guidance}{payload}")},
+        ],
+    }), cfg.thinking_mode)
+}
+
+fn propose_online(
+    proposer: &ProposePatch,
+    agent: &str,
+    query: &Value,
+    multi_file: bool,
+) -> Value {
+    let prompt_bytes = query["messages"].to_string().len() as u64;
+    let mut recorded = json!({
+        "model_calls": 1,
+        "model_usage": Value::Null,
+        "prompt_utf8_bytes": prompt_bytes,
+        "response_utf8_bytes": 0,
+        "model_inflight_ms": 0.0,
+        "files": Value::Null,
+        "source": Value::Null,
+        "model_status_code": Value::Null,
+        "model_finish_reason": Value::Null,
+        "model_returned_model": Value::Null,
+        "model_failure_kind": "unconfirmed",
+        "truncation_502": false,
+        "model_prompt_sha256": digest(query["messages"].to_string().as_bytes()),
+        "error": "模型请求未确认，未自动重试",
+    });
+    let _gate_guard = model_gate().map(ModelConcurrencyGate::acquire);
+    let inflight_started = Instant::now();
+    let reply = match proposer(agent, query.clone()) {
+        Ok(reply) => reply,
+        Err(err) => {
+            recorded["model_inflight_ms"] =
+                json!(round_ms(inflight_started.elapsed().as_secs_f64() * 1000.0));
+            let (kind, msg, calls) = match err {
+                "会话模型预算耗尽" => ("budget_rejected", "模型预算拒绝，未发起请求", 0),
+                _ => ("unconfirmed", "模型请求未确认，未自动重试", 1),
+            };
+            recorded["model_failure_kind"] = json!(kind);
+            recorded["error"] = json!(msg);
+            recorded["model_calls"] = json!(calls);
+            return recorded;
+        }
+    };
+    recorded["model_inflight_ms"] = json!(round_ms(inflight_started.elapsed().as_secs_f64() * 1000.0));
+    let text_bytes = reply["response_message"].as_str().unwrap_or("").len() as u64;
+    recorded["response_utf8_bytes"] = json!(text_bytes);
+    let usage = &reply["usage"];
+    let input = usage["prompt_tokens"]
+        .as_u64()
+        .or_else(|| usage["input_tokens"].as_u64());
+    let output = usage["completion_tokens"]
+        .as_u64()
+        .or_else(|| usage["output_tokens"].as_u64());
+    let total = usage["total_tokens"]
+        .as_u64()
+        .or_else(|| input?.checked_add(output?));
+    if input.is_some() || output.is_some() || total.is_some() {
+        recorded["model_usage"] = json!({
+            "input_tokens": input,
+            "output_tokens": output,
+            "total_tokens": total,
+        });
+    }
+    let status_code = reply["status_code"].as_u64().unwrap_or(500);
+    let finish_reason = reply["finish_reason"].as_str().unwrap_or("");
+    recorded["model_status_code"] = json!(status_code);
+    if !finish_reason.is_empty() {
+        recorded["model_finish_reason"] = json!(finish_reason);
+    }
+    if let Some(m) = reply["model"].as_str().filter(|s| !s.is_empty()) {
+        recorded["model_returned_model"] = json!(m);
+    }
+    let failure = if finish_reason == "length" {
+        recorded["truncation_502"] = json!(true);
+        Some(("output_truncated", "模型输出达到长度上限，未自动重试"))
+    } else if status_code == 504 || finish_reason == "timeout" {
+        Some(("timeout", "模型响应超时，未自动重试"))
+    } else if status_code == 502 {
+        Some(("upstream_incomplete", "模型服务未返回完整结果，未自动重试"))
+    } else if status_code != 200 {
+        Some(("provider_error", "模型服务报错，未自动重试"))
+    } else if reply["finished"] != true {
+        Some(("upstream_incomplete", "模型服务未返回完整结果，未自动重试"))
+    } else {
+        None
+    };
+    if let Some((kind, message)) = failure {
+        recorded["model_failure_kind"] = json!(kind);
+        recorded["error"] = json!(message);
+        return recorded;
+    }
+
+    let text = reply["response_message"].as_str().unwrap_or("");
+    if multi_file {
+        if let Some(files) = parse_model_files(text) {
+            recorded["files"] = json!(files);
+            recorded["error"] = Value::Null;
+        } else {
+            recorded["error"] = json!("模型返回的补丁不是三个指定源码文件的完整 JSON");
+        }
+    } else if let Some(src) = parse_model_source(text) {
+        recorded["source"] = json!(src);
+        recorded["error"] = Value::Null;
+    } else {
+        recorded["error"] = json!("模型返回的补丁不是包含 source 字段的完整 JSON");
+    }
+    recorded["model_failure_kind"] = if recorded["error"].is_null() {
+        Value::Null
+    } else {
+        json!("invalid_patch")
+    };
+    recorded
+}
+
+fn strip_markdown_fences(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches('\u{feff}');
+    if let Some(after_open) = trimmed.strip_prefix("```") {
+        let mut lines = after_open.lines();
+        let _lang = lines.next();
+        let mut collected: Vec<&str> = lines.collect();
+        if collected.last().is_some_and(|l| l.trim() == "```") {
+            collected.pop();
+        }
+        return collected.join("\n").trim().to_owned();
+    }
+    trimmed.to_owned()
+}
+
+fn extract_json_value(text: &str) -> Option<Value> {
+    if text.len() > 128 * 1024 {
+        return None;
+    }
+    let cleaned = strip_markdown_fences(text);
+    if let Ok(v) = serde_json::from_str::<Value>(&cleaned) {
+        return Some(v);
+    }
+    if let (Some(start), Some(end)) = (cleaned.find('{'), cleaned.rfind('}')) {
+        if end > start {
+            if let Ok(v) = serde_json::from_str::<Value>(&cleaned[start..=end]) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn parse_model_files(text: &str) -> Option<SourceTree> {
+    let value = extract_json_value(text)?;
+    let obj = value.as_object()?;
+    if obj.len() == 1 && obj.contains_key("files") {
+        let files_val = match &obj["files"] {
+            Value::String(s) => serde_json::from_str::<Value>(s).ok()?,
+            other => other.clone(),
+        };
+        return source_tree(&files_val).ok();
+    }
+    if obj.len() == FILE_NAMES.len() && FILE_NAMES.iter().all(|k| obj.contains_key(*k)) {
+        return source_tree(&value).ok();
+    }
+    None
+}
+
+fn parse_model_source(text: &str) -> Option<String> {
+    let value = extract_json_value(text)?;
+    let obj = value.as_object()?;
+    let src = obj.get("source")?.as_str()?;
+    if src.trim().is_empty() || src.len() > 32 * 1024 {
+        return None;
+    }
+    Some(src.to_owned())
+}
+
+fn verify_checked(
+    baseline: &Value,
+    audit: &Value,
+    checked: &Value,
+    spec: ProjectSpec,
+) -> Result<(), String> {
+    if spec.multi_file {
+        let files = source_tree(&checked["files"])?;
+        let baseline_files = source_tree(&baseline["files"])?;
+        let source_hash = compute_tree_sha256(&files);
+        if checked["success"] != true
+            || checked["tests_intact"] != true
+            || checked["test_hashes"] != audit["test_hashes"]
+            || source_hash != checked["source_sha256"]
+            || FILE_NAMES
+                .iter()
+                .any(|path| files[*path] == baseline_files[*path])
+            || !["public", "heldout"].into_iter().all(|key| {
+                let run = &checked[key];
+                run["success"] == true && run["timed_out"] == false && positive(&run["passed"]).is_some()
+            })
+        {
+            return Err("独立公开测试、保留测试或源码完整性验证失败".to_owned());
+        }
+        Ok(())
+    } else {
+        let src = checked["source"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "缺少已验证单文件源码".to_owned())?;
+        let base_src = baseline["source"].as_str().unwrap_or("");
+        if src == base_src {
+            return Err("候选补丁未修改原始缺陷源码".to_owned());
+        }
+        let actual_hash = digest(src.as_bytes());
+        if checked["success"] != true
+            || actual_hash != checked["source_sha256"]
+            || !["public", "heldout"].into_iter().all(|key| {
+                let run = &checked[key];
+                run["success"] == true && positive(&run["passed"]).is_some()
+            })
+        {
+            return Err("独立公开测试、保留测试或源码哈希校验失败".to_owned());
+        }
+        Ok(())
+    }
+}
+
+fn positive(value: &Value) -> Option<u64> {
+    value.as_u64().filter(|&n| n > 0)
+}
+
+fn source_tree(value: &Value) -> Result<SourceTree, String> {
+    let files: SourceTree =
+        serde_json::from_value(value.clone()).map_err(|_| "补丁文件格式无效".to_owned())?;
+    if files.len() != FILE_NAMES.len()
+        || !FILE_NAMES.iter().all(|path| {
+            files
+                .get(*path)
+                .is_some_and(|source| !source.is_empty() && source.len() <= 32 * 1024)
+        })
+    {
+        return Err("补丁只能包含三个指定源码文件".to_owned());
+    }
+    Ok(files)
+}
+
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn publish_zip(
+    path: &Path,
+    bytes: &[u8],
+    expected_zip: &str,
+    source_sha256: &str,
+    multi_file: bool,
+) -> io::Result<()> {
+    verify_delivery_zip_bytes(bytes, source_sha256, multi_file).map_err(io::Error::other)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Missing job directory"))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    if let Err(error) = tmp.persist_noclobber(path) {
+        if error.error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(error.error);
+        }
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x00200000);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(io::Error::other("Delivery must not be a reparse point"));
+        }
+    }
+    if !metadata.is_file() {
+        return Err(io::Error::other("Expected a regular delivery file"));
+    }
+    let mut saved = Vec::new();
+    file.take(ZIP_LIMIT as u64 + 1).read_to_end(&mut saved)?;
+    if saved.len() > ZIP_LIMIT || digest(&saved) != expected_zip {
+        return Err(io::Error::other("Stored delivery hash mismatch"));
+    }
+    // A matching digest confirms the on-disk bytes are the archive verified above.
+    #[cfg(unix)]
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn round_two_ledger_replays_only_committed_effects() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = RoundTwoLedger(dir.path().join("job_round_two.wal"));
+        assert!(ledger.read().unwrap().is_none());
+        ledger.write("proposal_pending", &Value::Null, None).unwrap();
+        assert_eq!(ledger.read().unwrap().unwrap()["phase"], "proposal_pending");
+        let proposal = json!({"files": {"pricing.py": "checked"}, "model_calls": 1});
+        ledger.write("proposed", &proposal, None).unwrap();
+        assert_eq!(ledger.read().unwrap().unwrap()["proposal"], proposal);
+        ledger.write("verify_pending", &proposal, None).unwrap();
+        assert_eq!(ledger.read().unwrap().unwrap()["phase"], "verify_pending");
+        let verification = json!({"success": true});
+        ledger.write("verified", &proposal, Some(&verification)).unwrap();
+        let saved = ledger.read().unwrap().unwrap();
+        assert_eq!(saved["phase"], "verified");
+        assert_eq!(saved["verification"], verification);
+    }
+
+    #[test]
+    fn zip_publication_reuses_only_the_verified_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("delivery.zip");
+        let files = SourceTree::from([("pricing.py".to_owned(), "def price(): return 1\n".to_owned())]);
+        let source_sha = digest(files["pricing.py"].as_bytes());
+        let (bytes, _) = aios_web::engineering::build_delivery_zip_bytes(&DeliveryInput {
+            workflow_id: "test",
+            project: "pricing",
+            source_sha256: &source_sha,
+            files: &files,
+            public_test: None,
+            unified_diff: "",
+            public: &json!({"success": true}),
+            heldout: &json!({"success": true}),
+            tests_intact: true,
+        }).unwrap();
+        let zip_sha = digest(&bytes);
+        publish_zip(&path, &bytes, &zip_sha, &source_sha, false).unwrap();
+        publish_zip(&path, &bytes, &zip_sha, &source_sha, false).unwrap();
+
+        std::fs::write(&path, b"other file").unwrap();
+        assert!(publish_zip(&path, &bytes, &zip_sha, &source_sha, false).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"other file");
+    }
+
+    #[test]
+    fn provider_input_contains_only_checked_public_material_and_fixed_budget() {
+        let baseline = json!({
+            "files": {"pricing.py": "def a(): pass", "refunds.py": "def b(): pass", "shipping.py": "def c(): pass"},
+            "test_hashes": {"tests/test_public.py": digest(PUBLIC_TEST.as_bytes())},
+            "public": {"failed": 2, "passed": 1, "log": "PRIVATE PATH MUST NOT LEAK"},
+            "heldout": {"log": "HIDDEN TEST MUST NOT LEAK"},
+            "reference_fix": "OFFLINE ANSWER MUST NOT LEAK",
+        });
+        let query = online_query(&baseline).unwrap();
+        assert_eq!(query["max_new_tokens"], ONLINE_OUTPUT_TOKENS);
+        assert_eq!(query["temperature"], 0);
+        let text = query["messages"][1]["content"].as_str().unwrap();
+        let payload: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(payload["public_tests"], PUBLIC_TEST);
+        assert_eq!(payload["baseline_public"]["failed"], 2);
+        assert!(!text.contains("MUST NOT LEAK"));
+        assert!(!text.contains("tests/test_hidden.py"));
+    }
+
+    #[test]
+    fn provider_completion_is_used_once_and_exactly_three_source_files_are_accepted() {
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&invocations);
+        let proposer: ProposePatch = Arc::new(move |agent, _| {
+            assert_eq!(agent, "order_patcher_agent");
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({
+                "status_code": 200,
+                "finished": true,
+                "finish_reason": "stop",
+                "model": "deepseek-chat",
+                "response_message": format!(r#"```json
+{{"files":{OFFLINE_PATCH}}}
+```"#),
+                "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30},
+            }))
+        });
+        let record = propose_online(&proposer, "order_patcher_agent", &json!({"messages": []}), true);
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+        assert!(record["error"].is_null());
+        assert_eq!(record["model_usage"]["output_tokens"], 20);
+        assert_eq!(record["model_finish_reason"], "stop");
+        assert_eq!(record["model_returned_model"], "deepseek-chat");
+        assert!(source_tree(&record["files"]).is_ok());
+
+        // Also accept direct top-level 3-file JSON without outer {"files": ...} wrapper
+        assert!(parse_model_files(OFFLINE_PATCH).is_some());
+        // Reject path traversal
+        assert!(parse_model_files(r#"{"files":{"../bad.py":"invalid"}}"#).is_none());
+        // Single-file extraction
+        assert_eq!(
+            parse_model_source("```json\n{\"source\":\"def f(): return 1\"}\n```").as_deref(),
+            Some("def f(): return 1")
+        );
+
+        let truncated: ProposePatch = Arc::new(|_, _| {
+            Ok(json!({
+                "status_code": 502,
+                "finished": true,
+                "finish_reason": "length",
+                "model": "deepseek-chat",
+                "response_message": "partial",
+                "usage": {"total_tokens": 123},
+            }))
+        });
+        let rejected = propose_online(&truncated, "order_patcher_agent", &json!({"messages": []}), true);
+        assert_eq!(rejected["model_usage"]["total_tokens"], 123);
+        assert_eq!(rejected["model_status_code"], 502);
+        assert_eq!(rejected["model_finish_reason"], "length");
+        assert_eq!(rejected["truncation_502"], true);
+        assert_eq!(rejected["model_failure_kind"], "output_truncated");
+        assert!(rejected["files"].is_null());
+        assert_eq!(rejected["model_calls"], 1);
+    }
+
+    #[test]
+    fn only_explicit_length_exhaustion_feeds_the_harmony_truncation_counter() {
+        for (status, finished, reason, expected, counted) in [
+            (502, true, "error", "upstream_incomplete", false),
+            (502, true, "", "upstream_incomplete", false),
+            (504, true, "timeout", "timeout", false),
+            (429, false, "error", "provider_error", false),
+            (200, false, "", "upstream_incomplete", false),
+            (200, true, "stop", "invalid_patch", false),
+            (200, true, "length", "output_truncated", true),
+        ] {
+            let broker: ProposePatch = Arc::new(move |_, _| {
+                Ok(json!({"status_code": status, "finished": finished,
+                    "finish_reason": reason, "response_message": "not a patch"}))
+            });
+            let result = propose_online(&broker, "order_patcher_agent", &json!({"messages": []}), false);
+            assert_eq!(result["model_failure_kind"], expected);
+            assert_eq!(result["truncation_502"], counted);
+            assert_eq!(result["model_calls"], 1);
+            assert!(result["source"].is_null());
+        }
+    }
+
+    #[test]
+    fn partial_usage_never_reduces_the_harmony_output_budget() {
+        let known = json!({"input_tokens": 10, "output_tokens": 12, "total_tokens": 22});
+        let unknown = json!({"input_tokens": 15, "output_tokens": null, "total_tokens": null});
+        assert!(has_complete_usage(&known));
+        assert!(!has_complete_usage(&unknown));
+        let partial = combine_usage(Some(&known), Some(&unknown));
+        assert_eq!(partial["output_tokens"], 12);
+        assert_eq!(average_output_tokens(&partial, 2, 1), None);
+        let complete = combine_usage(Some(&known), Some(&known));
+        assert_eq!(average_output_tokens(&complete, 2, 2), Some(12.0));
+    }
+
+    #[test]
+    fn engineering_thinking_mode_is_validated_and_inherited_on_resume() {
+        let off = json!("disabled");
+        let on = json!("enabled");
+        assert_eq!(bind_thinking_mode(Some(&off), None, false, true), Ok("disabled"));
+        assert_eq!(bind_thinking_mode(None, Some(&off), true, true), Ok("disabled"));
+        assert_eq!(bind_thinking_mode(None, None, true, true), Ok("provider_default"));
+        assert!(bind_thinking_mode(Some(&on), Some(&off), true, true).is_err());
+        assert!(bind_thinking_mode(Some(&off), None, false, false).is_err());
+        assert!(bind_thinking_mode(Some(&json!(false)), None, false, true).is_err());
+        assert!(query_with_thinking_mode(json!({}), "provider_default").get("thinking_mode").is_none());
+        assert_eq!(query_with_thinking_mode(json!({"max_new_tokens": 2048}), "disabled"),
+                   json!({"max_new_tokens": 2048, "thinking_mode": "disabled"}));
+    }
+
+    #[test]
+    fn token_accounting_splits_actual_missing_and_failed_attempts() {
+        let p1 = json!({
+            "model_calls": 1,
+            "model_usage": {"input_tokens": 120, "output_tokens": 30, "total_tokens": 150},
+            "prompt_utf8_bytes": 400,
+            "response_utf8_bytes": 80,
+            "error": Value::Null,
+        });
+        let p2 = json!({
+            "model_calls": 1,
+            "model_usage": Value::Null,
+            "prompt_utf8_bytes": 400,
+            "response_utf8_bytes": 80,
+            "error": Value::Null,
+        });
+        let acct = build_token_accounting(&p1, Some(&p2), false, true);
+        assert_eq!(acct["provider_actual"]["input_tokens"], 120);
+        assert_eq!(acct["provider_actual"]["output_tokens"], 30);
+        assert_eq!(acct["provider_actual"]["calls_with_usage"], 1);
+        assert_eq!(acct["missing_usage_calls"], 1);
+        assert_eq!(acct["estimated_for_missing"]["input_tokens"], 100);
+        assert_eq!(acct["estimated_for_missing"]["output_tokens"], 20);
+        assert_eq!(acct["combined_total"]["input_tokens"], 220);
+        assert_eq!(acct["combined_total"]["output_tokens"], 50);
+        assert_eq!(acct["failed_attempt_calls"], 1);
+        assert_eq!(acct["failed_attempt_tokens"]["total_tokens"], 150);
+    }
+
+    #[test]
+    fn round_two_ledger_records_published_artifact_and_classifies_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = RoundTwoLedger(dir.path().join("job_round_two.wal"));
+        let art = json!({"zip_sha256": "abc123", "zip_unpacked_test_passed": true});
+        ledger.write_full("published", &json!({"model_calls": 1}), Some(&json!({"success": true})), Some(&art)).unwrap();
+        let saved = ledger.read().unwrap().unwrap();
+        assert_eq!(saved["phase"], "published");
+        assert_eq!(saved["artifact"], art);
+
+        assert_eq!(classify_proposal_failure(&json!({"error": "x", "model_failure_kind": "output_truncated"})), "model_truncated");
+        assert!(!is_retryable_failure_class("model_truncated"));
+        assert!(!is_retryable_failure_class("model_uncertain"));
+        assert!(is_retryable_failure_class("patch_format_error"));
+        assert!(is_retryable_failure_class("test_failure"));
+    }
+
+    #[test]
+    fn admission_id_and_execution_evidence_match_contract() {
+        assert!(valid_admission_id("req_01-abc"));
+        assert!(!valid_admission_id(""));
+        assert!(!valid_admission_id("bad/slash"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = JobStore::open(&dir.path().join("jobs"), aios_storage::job_store::JobLayout::Console).unwrap();
+        let worker = ProcessService::new(aios_worker::ProcessServiceConfig::new(
+            dir.path().join("workers"),
+            aios_worker::ExecutorConfig {
+                cgroup_root: None,
+                python: PathBuf::new(),
+                project_root: dir.path().to_owned(),
+                worker_binary: PathBuf::from("/bin/true"),
+                backend: "rust".into(),
+                env_path: "/usr/bin:/bin".into(),
+            },
+        ))
+        .unwrap();
+        let eng = NativeEngineering::open(dir.path(), worker, store).unwrap();
+
+        let body = json!({
+            "preset": "engineering",
+            "project": "pricing",
+            "deterministic_stub": true,
+            "queue": true,
+            "request_id": "req_unit_1",
+            "deadline_ms": 60000,
+            "tenant_id": "tenant_a",
+        });
+        let first = eng.submit(&body);
+        assert_eq!(first.status_code(), 202);
+        let first_json: Value = serde_json::from_slice(first.body_bytes()).unwrap();
+        assert_eq!(first_json["status"], "queued");
+
+        let replay = eng.submit(&body);
+        assert_eq!(replay.status_code(), 200);
+        let replay_json: Value = serde_json::from_slice(replay.body_bytes()).unwrap();
+        assert_eq!(replay_json["replayed"], true);
+        assert_eq!(replay_json["id"], first_json["id"]);
+
+        let mut changed = body.clone();
+        changed["project"] = json!("intervals");
+        assert_eq!(eng.submit(&changed).status_code(), 409);
+
+        let mut expired = body.clone();
+        expired["request_id"] = json!("req_unit_expired");
+        expired["deadline_ms"] = json!(50);
+        let exp_reply = eng.submit(&expired);
+        assert_eq!(exp_reply.status_code(), 202);
+        let exp_id = serde_json::from_slice::<Value>(exp_reply.body_bytes()).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        std::thread::sleep(Duration::from_millis(80));
+        let mut prior = String::new();
+        assert!(eng.dispatch_one(&mut prior));
+        let saved = eng.status(&exp_id).unwrap();
+        assert_eq!(saved["status"], "expired");
+        assert_eq!(saved["deadline_met"], false);
+    }
+
+    #[test]
+    fn min_dispatch_budget_expires_queued_job_early() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            JobStore::open(&dir.path().join("jobs"), aios_storage::job_store::JobLayout::Console)
+                .unwrap();
+        let worker = ProcessService::new(aios_worker::ProcessServiceConfig::new(
+            dir.path().join("workers"),
+            aios_worker::ExecutorConfig {
+                cgroup_root: None,
+                python: PathBuf::new(),
+                project_root: dir.path().to_owned(),
+                worker_binary: PathBuf::from("/bin/true"),
+                backend: "rust".into(),
+                env_path: "/usr/bin:/bin".into(),
+            },
+        ))
+        .unwrap();
+        let eng = NativeEngineering::open(dir.path(), worker, store).unwrap();
+
+        let body = json!({
+            "preset": "engineering",
+            "project": "pricing",
+            "deterministic_stub": true,
+            "queue": true,
+            "request_id": "req_min_budget",
+            "deadline_ms": 50,
+            "tenant_id": "tenant_b",
+        });
+        let reply = eng.submit(&body);
+        assert_eq!(reply.status_code(), 202);
+        let jid = serde_json::from_slice::<Value>(reply.body_bytes()).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        // Remaining budget drops below MIN_DISPATCH_BUDGET (20ms) before 50ms wall elapses.
+        std::thread::sleep(Duration::from_millis(36));
+        let mut prior = String::new();
+        assert!(eng.dispatch_one(&mut prior));
+        let saved = eng.status(&jid).unwrap();
+        assert_eq!(saved["status"], "expired");
+        assert_eq!(saved["error"], "工程任务准入时剩余时间不足");
+    }
+
+    #[test]
+    fn baseline_fixture_reuses_snapshot_and_tracks_stage_timing() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = ProcessService::new(aios_worker::ProcessServiceConfig::new(
+            dir.path().join("workers"),
+            aios_worker::ExecutorConfig {
+                cgroup_root: None,
+                python: PathBuf::new(),
+                project_root: dir.path().to_owned(),
+                worker_binary: PathBuf::from("/bin/true"),
+                backend: "rust".into(),
+                env_path: "/usr/bin:/bin".into(),
+            },
+        ))
+        .unwrap();
+        let timing = Arc::new(StageTiming::default());
+        let slot: FixtureSlot = Arc::new(tokio::sync::Mutex::new(Some(json!({
+            "success": false,
+            "source": "def f(): return 0",
+            "source_sha256": "abc",
+            "public": {"failed": 1, "passed": 0},
+        }))));
+        let cfg = Arc::new(JobExecutionConfig {
+            spec: project_spec("pricing").unwrap(),
+            max_output_tokens: 2048,
+            max_calls: 1,
+            max_patch_rounds: 1,
+            allow_repair_round_2: false,
+            thinking_mode: "provider_default",
+            worker_timeout_s: 5.0,
+            context_byte_budget: 8192,
+            tester_cpu_milli: 250,
+            tester_memory_bytes: 64 * 1024 * 1024,
+            tester_pids_max: 4,
+            harmony_policy: None,
+            policy_task_type: "engineering".into(),
+            harmony_auto_evolve: false,
+            harmony_auto_promote_canary: false,
+            tenant_id: "tenant_cache".into(),
+            http_admission_ms: 1.0,
+            blocking_queue_ms: 1.0,
+            deadline: Some(Instant::now() + Duration::from_secs(10)),
+            deadline_duration: Some(Duration::from_secs(10)),
+            submitted_at: Some(Instant::now()),
+        });
+        let exec = EngineeringExecutor {
+            worker,
+            proposer: Some(Arc::new(|_, _| Ok(json!({"files": {}})))),
+            lane: Arc::new(tokio::sync::Semaphore::new(1)),
+            config: cfg,
+            slot: 0,
+            fixture: Some(slot),
+            timing: Arc::clone(&timing),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let out = rt
+            .block_on(exec.execute(DagNodeSpec::new("baseline"), BTreeMap::new(), 1))
+            .unwrap();
+        assert_eq!(out["fixture_reused"], true);
+        assert_eq!(out["source_sha256"], "abc");
+        assert!(out["worker_receipt"].is_null());
+
+        timing.model_wait_us.store(12_500, Ordering::Relaxed);
+        timing.model_call_us.store(81_250, Ordering::Relaxed);
+        assert_eq!(timing.model_wait_us.load(Ordering::Relaxed) as f64 / 1000.0, 12.5);
+        assert_eq!(timing.model_call_us.load(Ordering::Relaxed) as f64 / 1000.0, 81.25);
+    }
+
+    #[test]
+    fn proposal_distinguishes_local_budget_refusal_from_uncertain_timeout() {
+        let budget: ProposePatch = Arc::new(|_, _| Err("会话模型预算耗尽"));
+        let input = json!({"messages": [{"role": "user", "content": "fix"}]});
+        let rejected = propose_online(&budget, "test_agent", &input, false);
+        assert_eq!(rejected["model_failure_kind"], "budget_rejected");
+        assert_eq!(rejected["model_calls"], 0);
+        assert_eq!(rejected["error"], "模型预算拒绝，未发起请求");
+
+        let timeout: ProposePatch = Arc::new(|_, _| Err("模型响应超时"));
+        let uncertain = propose_online(&timeout, "test_agent", &input, false);
+        assert_eq!(uncertain["model_failure_kind"], "unconfirmed");
+        assert_eq!(uncertain["model_calls"], 1);
+    }
+}
+
+const PRICING_PUBLIC_TEST: &str = r###"import unittest
+from pricing import line_total_cents, shipping_cents, refund_cents
+
+class TestPricingPublic(unittest.TestCase):
+    def test_public_pricing_cases(self):
+        self.assertEqual(line_total_cents(199, 3, 10), 537)
+        self.assertEqual(shipping_cents(5000), 0)
+        self.assertEqual(refund_cents(100, 1, 3), 33)
+
+if __name__ == '__main__':
+    unittest.main()
+"###;
+
+const INTERVALS_PUBLIC_TEST: &str = r###"import unittest
+from intervals import overlap_seconds, bucket_floor, is_expired
+
+class TestIntervalsPublic(unittest.TestCase):
+    def test_public_intervals_cases(self):
+        self.assertEqual(overlap_seconds(0, 5, 10, 15), 0)
+        self.assertEqual(bucket_floor(125, 60), 120)
+        self.assertEqual(is_expired(100, 30, 130), True)
+
+if __name__ == '__main__':
+    unittest.main()
+"###;
+
+const TEXT_PUBLIC_TEST: &str = r###"import unittest
+from text_normalization import normalize_spaces, word_count, has_prefix_ci
+
+class TestTextNormalizationPublic(unittest.TestCase):
+    def test_public_text_cases(self):
+        self.assertEqual(normalize_spaces("  hello   world  "), "hello world")
+        self.assertEqual(word_count("   "), 0)
+        self.assertEqual(has_prefix_ci("  AIOS Kernel", "aios"), True)
+
+if __name__ == '__main__':
+    unittest.main()
+"###;
+
+const OFFLINE_PATCH: &str = r###"{"pricing.py":"def line_subtotal_cents(unit_cents, quantity, tier_discount_pct, coupon_cents):\n    if unit_cents < 0 or quantity <= 0 or tier_discount_pct < 0 or tier_discount_pct > 100 or coupon_cents < 0:\n        raise ValueError(\"invalid pricing input\")\n    gross = unit_cents * quantity\n    after_tier = (gross * (100 - tier_discount_pct)) // 100\n    return max(0, after_tier - coupon_cents)\n","refunds.py":"from pricing import line_subtotal_cents\nfrom shipping import calculate_shipping_cents\n\ndef compute_refund_cents(unit_cents, total_qty, returned_qty, tier_discount_pct, coupon_cents, weight_grams, is_remote, shipped, already_refunded_cents):\n    if returned_qty <= 0 or returned_qty > total_qty or already_refunded_cents < 0:\n        raise ValueError(\"invalid refund input\")\n    subtotal = line_subtotal_cents(unit_cents, total_qty, tier_discount_pct, coupon_cents)\n    shipping = calculate_shipping_cents(subtotal, weight_grams, is_remote)\n    total_paid = subtotal + shipping\n    if already_refunded_cents > total_paid:\n        raise ValueError(\"invalid refund input\")\n    item_refund = (subtotal * returned_qty) // total_qty\n    shipping_refund = shipping if (not shipped and returned_qty == total_qty) else 0\n    raw_refund = item_refund + shipping_refund\n    remaining = max(0, total_paid - already_refunded_cents)\n    return min(raw_refund, remaining)\n","shipping.py":"from pricing import line_subtotal_cents\n\ndef calculate_shipping_cents(subtotal_cents, weight_grams, is_remote):\n    if subtotal_cents < 0 or weight_grams <= 0:\n        raise ValueError(\"invalid shipping input\")\n    remote_fee = 300 if is_remote else 0\n    if subtotal_cents >= 5000:\n        return remote_fee\n    extra_kg = max(0, (weight_grams - 1000 + 999) // 1000)\n    base = 500 + extra_kg * 200\n    return base + remote_fee\n"}"###;
+
+const PRICING_OFFLINE_PATCH: &str = r###"{"source":"def line_total_cents(unit_cents, quantity, discount_pct):\n    if unit_cents < 0 or quantity < 0 or discount_pct < 0 or discount_pct > 100:\n        raise ValueError(\"invalid\")\n    return (unit_cents * quantity * (100 - discount_pct)) // 100\n\ndef shipping_cents(subtotal_cents):\n    if subtotal_cents < 0:\n        raise ValueError(\"invalid\")\n    if subtotal_cents >= 5000:\n        return 0\n    return 599\n\ndef refund_cents(paid_cents, returned_qty, total_qty):\n    if paid_cents < 0 or total_qty <= 0 or returned_qty < 0 or returned_qty > total_qty:\n        raise ValueError(\"invalid\")\n    return (paid_cents * returned_qty) // total_qty\n"}"###;
+
+const INTERVALS_OFFLINE_PATCH: &str = r###"{"source":"def overlap_seconds(start_a, end_a, start_b, end_b):\n    if end_a < start_a or end_b < start_b:\n        raise ValueError(\"invalid\")\n    return max(0, min(end_a, end_b) - max(start_a, start_b))\n\ndef bucket_floor(timestamp, window):\n    if timestamp < 0 or window <= 0:\n        raise ValueError(\"invalid\")\n    return (timestamp // window) * window\n\ndef is_expired(issued_at, ttl, now):\n    if ttl < 0:\n        raise ValueError(\"invalid\")\n    return now >= issued_at + ttl\n"}"###;
+
+const TEXT_OFFLINE_PATCH: &str = r###"{"source":"def normalize_spaces(text):\n    return \" \".join(text.strip().split())\n\ndef word_count(text):\n    return len(text.strip().split())\n\ndef has_prefix_ci(text, prefix):\n    return text.strip().lower().startswith(prefix.strip().lower())\n"}"###;
+
+const PUBLIC_TEST: &str = r###"import unittest
+from pricing import line_subtotal_cents
+from shipping import calculate_shipping_cents
+from refunds import compute_refund_cents
+
+class TestOrderServicePublic(unittest.TestCase):
+    def test_tier_discount_before_coupon_and_free_shipping_threshold(self):
+        # 3000 * 2 = 6000 -> 10% tier discount = 5400 -> minus 400 coupon = 5000
+        sub = line_subtotal_cents(3000, 2, 10, 400)
+        self.assertEqual(sub, 5000)
+        # Exactly 5000 qualifies for free base shipping, non-remote = 0
+        self.assertEqual(calculate_shipping_cents(sub, 1500, False), 0)
+
+    def test_remote_surcharge_and_unshipped_full_refund(self):
+        sub = line_subtotal_cents(3000, 2, 10, 400)
+        # Remote surcharge (300) still applies even when subtotal >= 5000
+        ship = calculate_shipping_cents(sub, 1500, True)
+        self.assertEqual(ship, 300)
+        # Full return before shipment refunds both subtotal (5000) and shipping (300)
+        ref = compute_refund_cents(3000, 2, 2, 10, 400, 1500, True, False, 0)
+        self.assertEqual(ref, 5300)
+
+    def test_partial_refund_proration_and_idempotent_cap(self):
+        # 100 * 3 = 300, no discount/coupon -> 1 returned = 100
+        self.assertEqual(compute_refund_cents(100, 3, 1, 0, 0, 500, False, True, 0), 100)
+        # 100 * 1 = 100 -> 10% off = 90 -> 3 items = 270; 100*3 with 33% off = 201; 2 returned = (201*2)//3 = 134
+        self.assertEqual(compute_refund_cents(100, 3, 2, 33, 0, 500, False, True, 0), 134)
+
+if __name__ == '__main__':
+    unittest.main()
+"###;
