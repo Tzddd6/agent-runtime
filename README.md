@@ -10,8 +10,9 @@
 
 ```bash
 sha256sum -c FILES.sha256
-cargo build --manifest-path rust/Cargo.toml --release --locked --offline
-./rust/target/release/aiosd --help
+cd rust
+cargo build --release --locked --offline
+./target/release/aiosd --help
 ```
 
 安装、升级回退和 NUC 委派 `cgroup v2` 的复现步骤见完整交付包的 `02_acceptance/OPEN_EULER_RUNBOOK.md`。
