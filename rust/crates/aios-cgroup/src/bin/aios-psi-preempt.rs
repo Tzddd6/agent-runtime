@@ -41,7 +41,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     io::stdout().flush()?;
     io::copy(&mut io::stdin().lock(), &mut io::sink())?;
     let stats = watcher.stop();
-    println!("{}", serde_json::to_string(&stats)?);
+    let mut report = serde_json::to_value(&stats)?;
+    report["psi_freeze_ack_timeouts"] = pair.freeze_ack_timeouts().into();
+    println!("{report}");
     if let Some(error) = stats.last_error {
         return Err(error.into());
     }

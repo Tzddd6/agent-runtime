@@ -22,7 +22,8 @@ use std::time::{Duration, Instant};
 use aios_proto::{FreezeState, FreezeTransition, ResourceLimits, ResourceUsage};
 
 use crate::error::{CgroupError, CgroupResult};
-use crate::linux::{inotify, psi_trigger};
+use crate::linux::inotify;
+use crate::linux::psi_trigger::{self, FreezeOutcome, FreezePulse};
 use crate::manager::{
     agent_dir_name, apply_limits, child_cgroups, sanitize_component, verify_member, write_control,
     SpawnSpec, SpawnedProcess,
@@ -60,7 +61,7 @@ struct AgentCgroupSlot {
 #[derive(Debug, Default)]
 struct FreezeOwners {
     manual: bool,
-    psi: bool,
+    psi: FreezePulse,
 }
 
 impl LinuxManager {
@@ -212,7 +213,7 @@ impl LinuxManager {
         owners.manual = frozen;
         // A manual resume explicitly clears any transient PSI freeze.
         if !frozen {
-            owners.psi = false;
+            owners.psi = FreezePulse::default();
         }
         Ok(FreezeTransition {
             agent: agent.to_owned(),
@@ -231,11 +232,12 @@ impl LinuxManager {
         self.ensure_open()?;
         let slot = self.ensure_agent_slot(&mut agents, agent_dir_name(agent))?;
         let mut owners = slot.freeze.lock();
-        if weight != aios_proto::CpuWeightPolicy::default().background_weight && owners.psi {
-            if !owners.manual {
-                psi_trigger::set_pulse_frozen(&slot.path, false)?;
+        if weight != aios_proto::CpuWeightPolicy::default().background_weight {
+            if owners.manual {
+                owners.psi = FreezePulse::default();
+            } else {
+                owners.psi.release(&slot.path)?;
             }
-            owners.psi = false;
         }
         psi_trigger::write_weight(&slot.path, weight)?;
         slot.cpu_weight = Some(weight);
@@ -251,8 +253,7 @@ impl LinuxManager {
                 continue;
             }
             let mut owners = slot.freeze.lock();
-            if !owners.manual && !owners.psi && psi_trigger::set_pulse_frozen(&slot.path, true)? {
-                owners.psi = true;
+            if !owners.manual && owners.psi.start(&slot.path)? == FreezeOutcome::Confirmed {
                 frozen += 1;
             }
         }
@@ -265,19 +266,19 @@ impl LinuxManager {
         let mut failure = None;
         for slot in agents.values() {
             let mut owners = slot.freeze.lock();
-            if !owners.psi {
+            if !owners.psi.is_owned() {
                 continue;
             }
-            if !owners.manual {
-                match psi_trigger::set_pulse_frozen(&slot.path, false) {
-                    Ok(changed) => restored += u64::from(changed),
+            if owners.manual {
+                owners.psi = FreezePulse::default();
+            } else {
+                match owners.psi.release(&slot.path) {
+                    Ok(confirmed) => restored += u64::from(confirmed),
                     Err(error) => {
                         failure.get_or_insert(error);
-                        continue;
                     }
                 }
             }
-            owners.psi = false;
         }
         failure.map_or(Ok(restored), Err)
     }

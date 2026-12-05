@@ -307,46 +307,119 @@ pub(crate) fn write_weight(path: &Path, weight: u32) -> CgroupResult<()> {
     Ok(())
 }
 
-pub(crate) fn set_pulse_frozen(path: &Path, frozen: bool) -> CgroupResult<bool> {
-    if frozen {
+const FREEZER_ACK_TIMEOUT: Duration = Duration::from_millis(20);
+
+#[derive(Debug, Default)]
+pub(crate) struct FreezePulse {
+    owned: bool,
+    confirmed: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FreezeOutcome {
+    Skipped,
+    Confirmed,
+    AckTimedOut,
+}
+
+impl FreezePulse {
+    pub(crate) fn is_owned(&self) -> bool {
+        self.owned
+    }
+
+    pub(crate) fn start(&mut self, path: &Path) -> CgroupResult<FreezeOutcome> {
+        if self.owned {
+            return Ok(FreezeOutcome::Skipped);
+        }
         let events = path.join("cgroup.events");
-        let populated = inotify::read_event_flag(&events, "populated")
-            .map_err(|error| CgroupError::io(&events, error))?;
-        if populated == Some(false) {
-            return Ok(false);
-        }
-        if populated.is_none() {
-            return Err(CgroupError::Unsupported(format!(
-                "{} has no populated event",
-                events.display()
-            )));
-        }
-    }
-    let control = path.join("cgroup.freeze");
-    let before = super::cgroup_v2::read_freeze_request(&control)?;
-    if before == frozen {
-        return Ok(false);
-    }
-    write_control(&control, if frozen { "1" } else { "0" })?;
-    if let Err(error) = inotify::wait_event_flag(path, "frozen", frozen, Duration::from_millis(20))
-    {
-        // Never retry a freeze that the kernel could not confirm. A thaw request
-        // must stay in effect even if its acknowledgement arrives late.
-        if frozen {
-            if let Err(rollback) = write_control(&control, "0") {
-                tracing::warn!(path = %path.display(), %rollback, "failed to undo PSI freeze");
+        match inotify::read_event_flag(&events, "populated")
+            .map_err(|error| CgroupError::io(&events, error))?
+        {
+            Some(true) => {}
+            Some(false) => return Ok(FreezeOutcome::Skipped),
+            None => {
+                return Err(CgroupError::Unsupported(format!(
+                    "{} has no populated event",
+                    events.display()
+                )));
             }
         }
-        return Err(error);
+        let control = path.join("cgroup.freeze");
+        if super::cgroup_v2::read_freeze_request(&control)? {
+            // An existing freezer request has a different owner.
+            return Ok(FreezeOutcome::Skipped);
+        }
+        match inotify::read_event_flag(&events, "frozen")
+            .map_err(|error| CgroupError::io(&events, error))?
+        {
+            Some(false) => {}
+            Some(true) => return Ok(FreezeOutcome::Skipped),
+            None => {
+                return Err(CgroupError::Unsupported(format!(
+                    "{} has no frozen event",
+                    events.display()
+                )));
+            }
+        }
+
+        let deadline = Instant::now() + FREEZER_ACK_TIMEOUT;
+        write_control(&control, "1")?;
+        self.owned = true;
+        let confirmation = inotify::wait_event_flag(
+            path,
+            "frozen",
+            true,
+            deadline.saturating_duration_since(Instant::now()),
+        );
+        let failure = match confirmation {
+            Ok(()) if Instant::now() <= deadline => {
+                self.confirmed = true;
+                return Ok(FreezeOutcome::Confirmed);
+            }
+            Ok(()) => None,
+            Err(CgroupError::Io { source, .. }) if source.kind() == io::ErrorKind::TimedOut => None,
+            Err(error) => Some(error),
+        };
+
+        // Cancel immediately on a missed acknowledgement. The caller can retry
+        // cleanup if either the cancel write or its readback fails.
+        self.release(path)?;
+        failure.map_or(Ok(FreezeOutcome::AckTimedOut), Err)
     }
-    Ok(true)
+
+    /// Return true only for a previously confirmed pulse that is now thawed.
+    pub(crate) fn release(&mut self, path: &Path) -> CgroupResult<bool> {
+        if !self.owned {
+            return Ok(false);
+        }
+        let control = path.join("cgroup.freeze");
+        if super::cgroup_v2::read_freeze_request(&control)? {
+            write_control(&control, "0")?;
+        }
+        if super::cgroup_v2::read_freeze_request(&control)? {
+            return Err(CgroupError::io(
+                &control,
+                io::Error::other("PSI freezer cancellation request did not clear"),
+            ));
+        }
+        inotify::wait_event_flag(path, "frozen", false, FREEZER_ACK_TIMEOUT)?;
+        let confirmed = self.confirmed;
+        *self = Self::default();
+        Ok(confirmed)
+    }
 }
 
 /// Narrow hook for an already provisioned foreground/background sibling pair.
 pub struct CgroupQosPair {
     interactive: PathBuf,
     background: PathBuf,
-    pulse_owned: Mutex<bool>,
+    state: Mutex<PairPulseState>,
+}
+
+#[derive(Default)]
+struct PairPulseState {
+    pulse: FreezePulse,
+    freeze_ack_timeouts: u64,
 }
 
 impl CgroupQosPair {
@@ -374,8 +447,13 @@ impl CgroupQosPair {
         Ok(Self {
             interactive,
             background,
-            pulse_owned: Mutex::new(false),
+            state: Mutex::new(PairPulseState::default()),
         })
+    }
+
+    /// Requests canceled after the acknowledgement budget, with thaw verified.
+    pub fn freeze_ack_timeouts(&self) -> u64 {
+        self.state.lock().freeze_ack_timeouts
     }
 }
 
@@ -390,22 +468,28 @@ impl AgentQosHook for CgroupQosPair {
     }
 
     fn preempt_background(&self, _reason: &str) -> Result<u64, String> {
-        let mut owned = self.pulse_owned.lock();
-        if *owned {
-            return Ok(0);
+        let mut state = self.state.lock();
+        match state
+            .pulse
+            .start(&self.background)
+            .map_err(|error| error.to_string())?
+        {
+            FreezeOutcome::Skipped => Ok(0),
+            FreezeOutcome::Confirmed => Ok(1),
+            FreezeOutcome::AckTimedOut => {
+                state.freeze_ack_timeouts += 1;
+                Ok(0)
+            }
         }
-        *owned = set_pulse_frozen(&self.background, true).map_err(|error| error.to_string())?;
-        Ok(u64::from(*owned))
     }
 
     fn restore_background(&self) -> Result<u64, String> {
-        let mut owned = self.pulse_owned.lock();
-        if !*owned {
-            return Ok(0);
-        }
-        set_pulse_frozen(&self.background, false).map_err(|error| error.to_string())?;
-        *owned = false;
-        Ok(1)
+        self.state
+            .lock()
+            .pulse
+            .release(&self.background)
+            .map(u64::from)
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -414,5 +498,69 @@ impl Drop for CgroupQosPair {
         if let Err(error) = self.restore_background() {
             tracing::warn!(%error, "could not restore PSI QoS background group");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missed_freeze_ack_is_canceled_and_never_counted_as_a_restore() {
+        let group = tempfile::tempdir().unwrap();
+        let control = group.path().join("cgroup.freeze");
+        std::fs::write(&control, "0").unwrap();
+        std::fs::write(
+            group.path().join("cgroup.events"),
+            "populated 1\nfrozen 0\n",
+        )
+        .unwrap();
+        let mut pulse = FreezePulse::default();
+
+        assert_eq!(
+            pulse.start(group.path()).unwrap(),
+            FreezeOutcome::AckTimedOut
+        );
+        assert_eq!(std::fs::read_to_string(control).unwrap(), "0");
+        assert!(!pulse.is_owned());
+        assert!(!pulse.release(group.path()).unwrap());
+    }
+
+    #[test]
+    fn already_frozen_groups_are_not_claimed_or_thawed() {
+        let group = tempfile::tempdir().unwrap();
+        let control = group.path().join("cgroup.freeze");
+        let events = group.path().join("cgroup.events");
+        std::fs::write(&events, "populated 1\nfrozen 1\n").unwrap();
+        let mut pulse = FreezePulse::default();
+
+        for request in ["0", "1"] {
+            std::fs::write(&control, request).unwrap();
+            assert_eq!(pulse.start(group.path()).unwrap(), FreezeOutcome::Skipped);
+            assert!(!pulse.release(group.path()).unwrap());
+            assert_eq!(std::fs::read_to_string(&control).unwrap(), request);
+        }
+    }
+
+    #[test]
+    fn delayed_thaw_keeps_ownership_until_readback_and_counts_once() {
+        let group = tempfile::tempdir().unwrap();
+        let control = group.path().join("cgroup.freeze");
+        let events = group.path().join("cgroup.events");
+        std::fs::write(&control, "1").unwrap();
+        std::fs::write(&events, "populated 1\nfrozen 1\n").unwrap();
+        let mut pulse = FreezePulse {
+            owned: true,
+            confirmed: true,
+        };
+
+        assert!(pulse.release(group.path()).is_err());
+        assert_eq!(std::fs::read_to_string(&control).unwrap(), "0");
+        assert!(pulse.is_owned());
+
+        std::fs::write(&events, "populated 1\nfrozen 0\n").unwrap();
+        assert!(pulse.release(group.path()).unwrap());
+        assert!(!pulse.is_owned());
+        assert!(!pulse.release(group.path()).unwrap());
     }
 }

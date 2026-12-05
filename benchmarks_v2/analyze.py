@@ -54,7 +54,8 @@ def _group(records, pair, required_blocks):
     for arm, rows in by_arm.items():
         grouped[arm] = {"measured_runs": len(rows)}
         for metric in ("latency_ns", "work_batch_ns", "restart_to_verified_work_ns", "pss_bytes", "jain_index",
-                       "slo_hit_rate", "background_throughput", "psi_freeze_events", "verified_batch_ns",
+                       "slo_hit_rate", "background_throughput", "psi_trigger_events", "psi_freeze_events",
+                       "psi_restore_events", "psi_freeze_ack_timeouts", "verified_batch_ns",
                        "prefix_cache_hit_rate", "context_latency_ns", "context_pss_bytes", "model_ttft_ns"):
             grouped[arm][metric] = distribution([r[metric] for r in rows if r.get(metric) is not None])
         grouped[arm]["cgroup_memory_peak_bytes"] = distribution([r["cgroup_v2"]["memory_peak_bytes"] for r in rows])
