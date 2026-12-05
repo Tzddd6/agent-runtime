@@ -295,12 +295,7 @@ pub fn serve_unix_with_sandbox(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let result = runtime.block_on(serve_unix_async(path, sandbox, || Ok(())));
-    let _ = std::fs::remove_file(path);
-    result
+    serve_unix_connection(path, sandbox, || Ok(()))
 }
 
 #[cfg(target_os = "linux")]
@@ -322,123 +317,28 @@ pub(crate) fn serve_fresh_unix(
     sandbox: &aios_proto::SandboxReport,
     ready: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let mut bound = false;
-    let result = runtime.block_on(serve_unix_async(path, Some(sandbox), || {
-        bound = true;
-        ready()
-    }));
-    if bound {
-        let _ = std::fs::remove_file(path);
-    }
-    result
+    serve_unix_connection(path, Some(sandbox), ready)
 }
 
 #[cfg(unix)]
-async fn serve_unix_async(
+fn serve_unix_connection(
     path: &Path,
     sandbox: Option<&aios_proto::SandboxReport>,
     ready: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt};
-
-    async fn read_line_frame_async<R: AsyncBufRead + Unpin>(
-        reader: &mut R,
-    ) -> io::Result<Option<Vec<u8>>> {
-        let mut frame = Vec::new();
-        loop {
-            let available = reader.fill_buf().await?;
-            if available.is_empty() {
-                return if frame.is_empty() {
-                    Ok(None)
-                } else {
-                    Ok(Some(trim_carriage_return(frame)))
-                };
-            }
-            if let Some(position) = available.iter().position(|byte| *byte == b'\n') {
-                frame.extend_from_slice(&available[..position]);
-                let consumed = position + 1;
-                reader.consume(consumed);
-                if frame.len() > RESIDENT_FRAME_MAX_BYTES {
-                    return Err(frame_too_large());
-                }
-                return Ok(Some(trim_carriage_return(frame)));
-            }
-            let consumed = available.len();
-            frame.extend_from_slice(available);
-            reader.consume(consumed);
-            if frame.len() > RESIDENT_FRAME_MAX_BYTES {
-                return Err(frame_too_large());
-            }
-        }
-    }
-
-    async fn read_length_prefixed_frame_async<R: AsyncRead + Unpin>(
-        reader: &mut R,
-    ) -> io::Result<Vec<u8>> {
-        let mut header = [0u8; 4];
-        reader.read_exact(&mut header).await?;
-        let length = u32::from_be_bytes(header) as usize;
-        if length > RESIDENT_FRAME_MAX_BYTES {
-            return Err(frame_too_large());
-        }
-        let mut frame = vec![0u8; length];
-        reader.read_exact(&mut frame).await?;
-        Ok(frame)
-    }
-
-    async fn read_frame_async<R: AsyncBufRead + Unpin>(
-        reader: &mut R,
-    ) -> io::Result<Option<Vec<u8>>> {
-        loop {
-            let peek = reader.fill_buf().await?;
-            if peek.is_empty() {
-                return Ok(None);
-            }
-            let first = peek[0];
-            if matches!(first, b'\n' | b'\r' | b' ' | b'\t') {
-                reader.consume(1);
-                continue;
-            }
-            let text_frame = first == JSON_OBJECT_OPEN || (0x20..=0x7e).contains(&first);
-            let frame = if text_frame {
-                read_line_frame_async(reader).await?
-            } else {
-                Some(read_length_prefixed_frame_async(reader).await?)
-            };
-            match frame {
-                None => return Ok(None),
-                Some(frame) if frame.is_empty() => continue,
-                Some(frame) => return Ok(Some(frame)),
-            }
-        }
-    }
-
-    let listener = tokio::net::UnixListener::bind(path)?;
-    ready()?;
-    let (stream, _address) = listener.accept().await?;
-    drop(listener);
-    let (read_half, write_half) = stream.into_split();
-    let mut reader = tokio::io::BufReader::new(read_half);
-    let mut writer = tokio::io::BufWriter::new(write_half);
-    loop {
-        let Some(frame) = read_frame_async(&mut reader).await? else {
-            return Ok(());
-        };
-        match handle_frame(&frame, sandbox) {
-            Step::Continue(response) => {
-                writer.write_all(&response).await?;
-                writer.flush().await?;
-            }
-            Step::Shutdown(response) => {
-                writer.write_all(&response).await?;
-                writer.flush().await?;
-                return Ok(());
-            }
-        }
-    }
+    // One owned worker process handles one connection. Both native
+    // transports can share the same blocking frame reader and dispatcher.
+    let listener = std::os::unix::net::UnixListener::bind(path)?;
+    let result = (|| {
+        ready()?;
+        let (stream, _) = listener.accept()?;
+        drop(listener);
+        let mut reader = BufReader::new(&stream);
+        let mut writer = BufWriter::new(&stream);
+        serve_with_sandbox(&mut reader, &mut writer, sandbox)
+    })();
+    let _ = std::fs::remove_file(path);
+    result
 }
 
 #[cfg(test)]

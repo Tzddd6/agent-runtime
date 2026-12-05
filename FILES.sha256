@@ -355,7 +355,7 @@ ad8302d008e6351f6b56d485c0018368541cf333d2902bfcee27efd0b226312f  rust/crates/ai
 a33435c51b948784865cfe36e18ea1011040d81ed290ae25a39cb5324869a6ee  rust/crates/aios-worker/src/bin/aios-worker.rs
 b692496d37eeaffda6a7566ac6ff7ec6de4aa5256cd73417ea9d053dcdaf3a75  rust/crates/aios-worker/src/client.rs
 6634c639d922b0c9879ff020715ad19d11edf38db53f2c7d4114e37ae2da854a  rust/crates/aios-worker/src/context_consumer.rs
-4ea3e9a8b418f1f6ce24ad98d44afa9864fd0bb3b6b610accc19f908d5c78a4f  rust/crates/aios-worker/src/daemon.rs
+d28e798c862862fcf491a92b0d3874ffa640b05b6d3562a0c186d267868fae2c  rust/crates/aios-worker/src/daemon.rs
 9ff4fb8769e2083d3d72869642692c3a516cc67dea3ef2a806bd1cc221ddc35e  rust/crates/aios-worker/src/executor.rs
 75cbf9c6515581af485df38f446775887de5586ebde29d9a7b191ccd5dc74cf3  rust/crates/aios-worker/src/lib.rs
 bcc312afef34a0a9c7e12489dbf695856b03050f042bdf0c7fd09493b63bdd19  rust/crates/aios-worker/src/oneshot.rs
