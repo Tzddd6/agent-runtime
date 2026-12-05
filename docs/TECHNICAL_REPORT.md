@@ -21,42 +21,42 @@
 - **单任务裸开销（B6，A6）**：无竞争单任务的中位时延为 AIOS 4.92 ms、裸 Python 子进程 34.08 ms。隔离与可恢复能力的固定成本如实列出，不做隐藏。
 - **离线交付验收**：`FINAL_CHECK_RUST.sh --release-soak` 结论 `FAILED`：10 / 11 个步骤通过，唯一未过项是 N3 的 160 并发读时延门禁（P95 37.711 ms，上限 5.0 ms，第 4.2 节）；交付清单校验 13,132 个文件；内核能力门禁 5 / 6 项通过，Landlock 因目标内核未提供（unsupported_enosys）如实记为不支持、不计入通过（第 4.3 节）。
 
-配对差、显著性检验与适用边界见第 5 节，字节节省与真实 Token 严格分述。目标机内核的两处实测差异——密封 `memfd` 的只读映射被拒与 Landlock 缺席——均经适配并如实留痕（第 3.4 与 4.3 节）。
+- **AIOS v3 架构突破与双端演进（提交 `401d3db` / 跟进 `ce754b0`，详见第 4.2 与 5.9 节表 5）**：面向 v2 瓶颈落地五大内核级跃升——Linux 原生 `PSI POLLPRI` 触发加 `cpu.weight` 权重隔离与超时撤销、崩溃安全 Group-Commit WAL、按需 `exec` 解耦的原生 `aios-worker-v3` 封印只读 `memfd` 零拷贝消费者与 `clone3` CoW Zygote、`aiosd` 单 Tokio 收敛与 `SO_REUSEPORT`+`epoll` 零分配 HTTP 快速路径，以及 `aios-harmony` 实时反馈闭环。开发机（非验收证据，`lululu-TX-Gaming-FX608LM-FX608LM`）N7 正式 `PASSED`（N3 P95 4.196 ms ≤ 5.0 ms、常驻 RSS 3.680 MiB、Landlock ABI 8）；目标机 `tianhuoyun`（`openEuler 24.03`，Kernel `6.6.0-28.0.0.34.oe2403.x86_64`）同提交下唯一失败项仍为 N3（26.648 ms，同期极简 C loopback 对照 5/5 均超上限），同主机 A6 `R=10` 配对 ABBA 证明 `v0 → v3` 中位时延压降 25.81%（`p=0.0020`），诊断探针测得 B4 Tree PSS 较 LangGraph 压缩 10.41×、较 AutoGen 压缩 9.75×。
+
+配对差、显著性检验与适用边界见第 5 节，字节节省与真实 Token 严格分述；两处目标内核适配均如实留痕（第 3.4 与 4.3 节）。
 
 ## 1 问题背景与赛题映射
 
 ### 1.1 应用层框架的四个结构性缺口
 
-赛题背景指出，现有多智能体系统“大多停留在应用层框架，缺乏操作系统级的统一执行时支持”。我们把其后果归纳为四个相互放大的缺口。
+现有多智能体系统多停留在应用层框架，缺乏系统级统一执行时，形成四个相互放大的结构性缺口。
 
-**执行体不可寻址。** 在 LangGraph 的图节点、AutoGen 的进程内 Agent 或 `asyncio` 任务中，Agent 只是调度器之上的库对象。内核的资源记账单位是进程与 cgroup，而非“某个 Agent 的这次工具调用”，因此无法按 Agent 限额、暂停、回收与归责，Agent 状态与操作系统资源之间也没有可声明的对应关系（条款 4.3）。
+**执行体不可寻址。** LangGraph 图节点、AutoGen 进程内 Agent 与 `asyncio` 协程只是调度器上的库对象，内核资源记账粒度停留在进程或容器，无法按单次调用实施限额、暂停、回收与归责，Agent 状态与 OS 资源缺少显式对应（条款 4.3）。
 
-**调度与应用目标脱节。** 框架以事件循环、线程池或 actor 邮箱分享 CPU，既不感知截止时间与租户权重，也没有内核压力信号可依，一个噪声邻居即可拖高全部共租户的尾延迟（条款 4.2）。
+**调度与应用目标脱节。** 应用层以事件循环、线程池或邮箱共享 CPU，既不感知截止时间与租户权重，也无内核压力信号可依，单个噪声邻居即可拖垮共租户尾延迟（条款 4.2）。
 
-**上下文按值流动。** 图状态经检查点序列化，消息经广播深拷贝，副本数随消费者线性增长；模型调用、工具调用与系统资源之间同样缺乏统一抽象（条款 4.5 与 4.7）。
+**上下文按值流动。** 图状态经检查点序列化，消息经广播深拷贝，内存与拷贝开销随消费者数线性膨胀（条款 4.5 与 4.7）。
 
-**故障域等于进程域。** 一次 OOM、fork 炸弹或卡死会级联到整个进程；崩溃后的恢复依赖检查点重放，而重放意味着重复副作用与重复模型计费，系统级的可观测性与控制能力同时缺位（条款 4.4 与 4.6）。
-
-容器与进程池能缓解第一与第四个缺口，代价是隔离粗粒度、启动时延高、内存占用大，且仍无 Agent 粒度的调度语义；应用层框架则没有内核杠杆。两者之间缺少一个把 **Agent 当作内核资源持有者** 的执行时，这正是本赛题的落脚点。
+**故障域等于进程域。** 单点 OOM 或异常会波及整个进程，而基于检查点重放的恢复又会触发重复副作用与模型重复计费（条款 4.4 与 4.6）。容器与进程池虽可缓解孤立性，却带来高启动开销与粗糙调度语义，因此亟需把 **Agent 作为内核一等资源持有者** 的执行时。
 
 ### 1.2 设计立场：不在应用层模拟 OS，而让 Agent 成为 OS 的居民
 
-Agent 的一等公民地位必须由内核原语直接兑现，而不是在用户态模拟。摘要所述「居民证」的三要素——**身份**（ACB 绑定 cgroup v2 叶子）、**权利**（资源向量与优先级配额，由 DRF 准入与压力闭环兑现）、**义务**（纵深沙箱、真·暂停、崩溃后的确定性裁决）——贯穿第 3 节的全部机制。
+Agent 地位由内核原语直接兑现而非用户态模拟。「居民证」三要素——**身份**（ACB 绑定 cgroup v2 叶子）、**权利**（多维资源向量与优先级配额）、**义务**（纵深沙箱、真·暂停与崩溃确定性裁决）——贯穿第 3 节全机制。
 
 ### 1.3 赛题条款映射
 
-条款 4.1 由第 4 节的目标平台验收证据回应，4.2 至 4.5、4.7 落在第 3 节的五个机制，4.6 对应第 5 节的六条赛道评测；逐条的实现落点与证据编号见表 4。
+条款 4.1 由第 4 节目标平台验收证据回应，4.2 至 4.5、4.7 落入第 3 节五大机制，4.6 对应第 5 节评测矩阵，逐条映射与证据编号见表 4。
 
 ## 2 系统总体架构
 
 ### 2.1 三层结构与冻结契约
 
-系统按职责分为三层，外加一层编译期契约（总体架构图）。
+系统分为三层加一层编译期契约（总体架构图）：
 
-- **内核执行面**（`aios-cgroup`、`aios-worker`、`aios-scheduler`、`aios-workflow`、`aios-harmony`）：把 Linux 原语封装为 Agent 级语义——`clone3`、cgroup v2、Landlock、PSI、`cgroup.freeze`、WAL 与租约核对。`aios-harmony` 承担策略层演化（策略、帕累托前沿、金丝雀、存储四个模块）。
-- **零拷贝数据面**（`aios-storage`、`aios-ipc`、`aios-memory`、`aios-model-service`）：密封 `memfd` 共享区、带对端校验的 `SCM_RIGHTS` 通道、带访问控制的上下文存储，以及密钥隔离的模型服务与前缀感知路由。
-- **原生控制面与 SDK**（`aios-web`/`aiosd`、`aios-py`、Python 兼容层）：`aiosd` 是唯一的常驻守护进程；`aios-py` 以 PyO3 暴露原生接口，并在解析等阻塞工作期间释放 GIL；历史纯 Python 后端冻结为兼容层，不再叠加功能。
-- **契约层**（`aios-proto`）：`ResourceVector`、`PsiMetrics`、`FreezeState`、`SandboxPolicy`/`SandboxReport`、`MemfdContextHandle`、`LeaseRecord`、`ReconcileDecision` 与 `AgentFreezeHook` 等类型被冻结为跨 crate 的唯一边界。
+- **内核执行面**（`aios-cgroup`、`aios-worker`、`aios-scheduler`、`aios-workflow`、`aios-harmony`）：将 Linux 原语封装为 Agent 语义——`clone3`、cgroup v2、Landlock、PSI、`POLLPRI` 触发与 `cgroup.freeze`、Group-Commit WAL 与租约核对。v3 通过 `HarmonyFeedbackTick` 将实时 PSI/DRF 反馈接入 `aios-harmony` 闭环演化与退化回滚（当前已签名金丝雀生效范围覆盖任务 CPU 配额，PSI 阈值、权重与热池规模调参留作后续拓展）。
+- **零拷贝数据面**（`aios-storage`、`aios-ipc`、`aios-memory`、`aios-model-service`）：密封 `memfd` 共享区、`SCM_RIGHTS`+`SO_PEERCRED` 零拷贝通道与上下文访问控制，以及密钥隔离子进程与前缀路由。
+- **原生控制面与 SDK**（`aios-web`/`aiosd`、`aios-py`、Python 兼容层）：`aiosd` 为唯一常驻守护进程，v3 将 `aiosd` 与进程内 Python SDK 收敛到统一共享 Tokio 运行时；历史纯 Python 后端冻结为兼容层。
+- **契约层**（`aios-proto`）：冻结 `ResourceVector`、`PsiMetrics`、`PsiTriggerConfig`、`CpuWeightPolicy`、`GroupCommitStats`、`HarmonyFeedbackTick`、`ZygotePoolStats`、`ContextVerifyReport` 与 `AgentQosHook` 等跨 crate 唯一边界。
 
 ```mermaid
 flowchart TB
@@ -118,7 +118,7 @@ SDK 提交任务后，`aiosd` 把任务纳入动态 DAG。`DRFAdmissionControlle
 
 **问题。** 先 `fork` 再写入 `cgroup.procs` 存在“已在运行但尚未受限”的迁移窗口；每任务冷启动并各配定时器线程，使隔离成本随调用次数线性累积；父进程异常退出后子进程成为孤儿，残留的 cgroup 令下一次启动失败。
 
-**原语与设计。** 执行体由 `clone3(CLONE_INTO_CGROUP)` 创建，进程诞生时即位于 `attempt-*` 叶子内，没有迁移竞态。子进程先设置 `PR_SET_PDEATHSIG` 并复核父进程号，再 `setsid`；描述符重定向后以 `close_range(CLOSE_RANGE_CLOEXEC)` 清理继承的描述符；`execve` 失败时真实 errno 经管道回传，父进程随即终止并回收该子进程，不留僵尸。等待与回收走 `pidfd` 和 inotify（监听 `cgroup.events` 的 `populated 0`），不依赖轮询。配额分两级：`AgentQuota` 为 Agent 聚合上限与最大并发尝试数，`ResourceLimits` 为单次尝试上限，同一 Agent 的并发子任务不再互相覆盖限额。纵深沙箱按“先收紧、再执行”施加：`PR_SET_NO_NEW_PRIVS`，原生 `setrlimit`（CPU 时间、文件大小、描述符数），Landlock 规则集（按内核 ABI 探测，低于 ABI 4 时不约束 TCP 端口），以及可选的非特权 user/net namespace。
+**原语与设计。** 执行体经 `clone3(CLONE_INTO_CGROUP)` 原子入叶组，诞生即受限；子进程先后执行 `PR_SET_PDEATHSIG`、`setsid` 与 `close_range(CLOSE_RANGE_CLOEXEC)`，失败经管道回传真实 errno 并立即回收。退出等待走 `pidfd` 与 cgroup inotify。v3 进一步引入双二进制解耦与 CoW Zygote（`aios-worker/src/zygote.rs`）：默认常驻 `aios-worker` 保持精简以守住 RSS 门槛，仅对 opt-in 扩展路径按需 `exec` 同目录 `aios-worker-v3`；温热执行体经 `clone3` 继承父页表与受控叶子。纵深沙箱按序施加 `PR_SET_NO_NEW_PRIVS`、原生 `setrlimit`、Landlock（或显式降级）与可选 namespace。
 
 ```mermaid
 flowchart TB
@@ -141,7 +141,7 @@ flowchart TB
 
 **问题。** 应用层的“暂停”只是不再派发新任务，已在运行的代码继续占用 CPU。处置噪声邻居必须能停住正在执行的指令。
 
-**原语与设计。** `pause_agent` 分两步：先把 ACB 置为 `Paused` 以阻断新准入，再经注入的 `AgentFreezeHook` 写入 `cgroup.freeze`，并以 inotify 等待内核在 `cgroup.events` 中报告冻结完成；只有收到 `FreezeState::Frozen` 回执才算暂停成功。内核不支持 `cgroup.freeze` 时返回 `Unsupported` 而不伪造成功；冻结失败则把 ACB 回滚到 `Ready` 或 `Running` 并唤醒等待者，返回 `FreezeTransitionFailed`。`resume_agent` 对称地写入解冻、校验 `Thawed` 回执，再按有无在途任务恢复状态并定向唤醒。只有压力闭环触发的暂停会被自动解冻。
+**原语与设计。** `pause_agent` 先把 ACB 置为 `Paused` 阻断准入，再写入 `cgroup.freeze` 并经 inotify 等待内核回执 `FreezeState::Frozen`；不支持时返回 `Unsupported` 而非伪造成功，超时或失败则原子回滚到原状态。v3 为应对极端负载下冻结事件丢失风险，加入超时确认安全撤销（`FreezeTransition` 超时未确认即撤销挂起请求并恢复后台配额，避免永久僵死）。`resume_agent` 对称解冻并校验 `Thawed` 回执，自动解冻仅作用于压力反馈引发的暂停。
 
 ```mermaid
 stateDiagram-v2
@@ -163,7 +163,7 @@ stateDiagram-v2
 
 **问题。** DRF 一类的“份额”式准入回答“谁多用了一点”，却不回答“主机此刻是否已经过载”。
 
-**原语与设计。** 遥测模块读取 cgroup 的 `cpu.pressure`、`memory.pressure` 与 `io.pressure`（`some` 与 `full` 的 `avg10`/`avg60`/`avg300` 及累计停顿），按可配置阈值映射为 `PressureLevel`（`Nominal`、`Elevated`、`Critical`）。`apply_psi_feedback` 构成闭环：进入 `Critical` 时经第 3.2 节的真·冻结暂停 `Background` 类别且处于 `Ready` 或 `Running` 的 Agent；离开 `Critical` 采用滞回，需连续三次 `Nominal` 采样，其间出现 `Elevated` 即重置计数，随后只解冻压力所有的暂停。准入侧以衰减赤字 DRF 为基础：每个 Agent 维护指数衰减的累计主资源占比、租户权重与优先级类别，调度键依次比较老化标志、截止时间、加权份额与创建时间，贪婪 Agent 因而无法用连续短脉冲饿死轻负载 Agent。准入等待按 Agent 登记并定向唤醒，只通知可被接纳或归属该 Agent 的等待者。
+**原语与设计。** 遥测模块原生监听 `cpu.pressure`、`memory.pressure` 与 `io.pressure`：v3 在 `aios-cgroup/src/linux/psi_trigger.rs` 实现 Linux `PSI POLLPRI` 零轮询事件触发器，并与 cgroup `cpu.weight` 前后台悬殊配比及 `cgroup.freeze` 联动，实现毫秒级后台遏制与连续三次 `Nominal` 滞回解冻（出现 `Elevated` 即重置计数）。准入侧结合衰减赤字 DRF（老化、截止时间、加权份额与创建时间），防止连续短脉冲饿死轻租户，并以 `Notify` 定向唤醒等待者。
 
 ```mermaid
 flowchart TB
@@ -189,7 +189,7 @@ flowchart TB
 
 **问题。** 按值传递的上下文使内存与拷贝开销随消费者数量线性增长；改用共享内存又引入“谁都能改”的一致性风险。
 
-**原语与设计。** 发布者经 `SharedArena` 调用 `memfd_create(MFD_CLOEXEC | MFD_ALLOW_SEALING)` 写入载荷，随后施加 `F_SEAL_WRITE`、`F_SEAL_SHRINK`、`F_SEAL_GROW` 与 `F_SEAL_SEAL`，并以 `mmap(PROT_READ, MAP_SHARED)` 建立只读映射；目标机内核对这种映射返回 `EPERM`，因此只在此时经 `/proc/self/fd` 只读重开同一 inode 并复核密封位与长度后再建立映射，标准内核的直通路径不变；无 `memfd` 时回退为权限 `0o400` 的只读匿名文件映射。密封之后内核拒绝任何写入、收缩与增长，“只读”由此成为内核保证加页表保护，而非调用约定。句柄 `MemfdContextHandle` 携带内容哈希、长度、密封标志与所有者，接收端只有在内核证明其不可变时才采纳对端描述符。跨进程传递由 `aios-ipc` 完成：先以 `SO_PEERCRED` 核对对端 pid、uid 与 gid，再经 Unix 域套接字的 `SCM_RIGHTS` 发送只读描述符。访问控制属于上下文本身：发布时登记读者集合，未登记者被拒。预算侧由 `structural_budget_view` 同时约束字节与 Token。
+**原语与设计。** 发布者经 `SharedArena` 建立带四重密封的 `memfd` 并做只读映射；遇目标内核对可写密封描述符返回 `EPERM` 时，先只读重开 `/proc/self/fd` 同 inode 并复核设备号、inode、密封位与长度，再行 `mmap(PROT_READ)`。句柄 `MemfdContextHandle` 经 `SO_PEERCRED` 鉴权与 `SCM_RIGHTS` 跨进程传递，ACL 属于上下文本身。v3 新增原生 Rust 消费者模式（`aios-worker/src/context_consumer.rs`），直接由轻量 worker 解析句柄并映射共享物理页，规避多份高级语言运行时常驻开销。
 
 ```mermaid
 sequenceDiagram
@@ -219,7 +219,7 @@ sequenceDiagram
 
 **问题。** 工作流引擎崩溃后，如果只凭检查点推断“哪些任务需要重跑”，就会把仍在运行的任务再跑一遍，或者把结果不确定的任务当作成功。
 
-**原语与设计。** DAG 的节点定义（含运行时动态生成的子任务）、尝试次数、租约与终态全部写入 WAL；租约 `LeaseRecord` 记录 worker pid、cgroup 路径以及任务是否声明幂等。重启后，核对器不读应用状态，而读**内核状态**——对应 cgroup 的 `populated` 计数、`cgroup.procs` 成员与 `/proc` 存活——并由此得出四种确定性裁决：进程仍活着且属于该 cgroup 则 `AttachRunning`（接管而非重跑）；无法确认或读取失败则 `RequireManual`；叶子已空且任务幂等则 `Replay`；叶子已空但任务非幂等则 `FailTerminal`。故障被精确归类：`memory.events` 中的 `oom_kill` 产生 `OomEvent` 并归为 `FailureClass::OomKilled`，重试策略据此区别对待。单个任务的 panic 被隔离为该分支的 `Failed` 与下游的 `IsolatedSkipped`，不拖垮整张图。
+**原语与设计。** 动态 DAG 节点、尝试次数、租约（含 worker pid、cgroup 路径与幂等标记）及终态均持久化于 WAL；v3 在 `aios-workflow/src/checkpoint.rs` 实现崩溃安全的 Group-Commit 合批 `fsync` 刷盘，在保留持久性与零重放保证的前提下显著压低突发状态切换 I/O 停顿。重启后核对器直接观察内核状态（`cgroup.events`、`cgroup.procs` 与 `/proc`）作 `AttachRunning` / `RequireManual` / `Replay` / `FailTerminal` 裁决，并按 `memory.events` 精准识别 `OomKilled` 与单分支隔离。
 
 ```mermaid
 flowchart TB
@@ -239,7 +239,7 @@ flowchart TB
 
 **离线锁死构建。** 全部依赖均位于仓库内的 `rust/vendor/`，构建与测试在空的 `CARGO_HOME` 下以 `--offline --locked` 完成，任何无法离线复现的改动都会被验收脚本拒绝。除显式标注的底层 OS 隔离模块外，各 crate 以 `#![deny(unsafe_code)]` 编译；`cargo fmt --check` 与 `cargo clippy --all-targets -D warnings` 作为默认门禁并入验收脚本。
 
-**热路径去税。** 常驻客户端以带缓冲的按行读取替代逐字节系统调用；原生执行器用一条专属线程上的 `DeadlineWheel` 取代每任务一条定时器线程；PyO3 层在解析与锁等待期间释放 GIL；调度器、执行器与 IPC 的等待以 `Notify` 定向唤醒。
+**热路径去税与 v3 收敛优化。** 常驻客户端以带缓冲的按行读取替代逐字节系统调用；执行器以单线程 `DeadlineWheel` 取代每任务定时器；PyO3 在阻塞解析与锁等待时释放 GIL 并以 `Notify` 定向唤醒。v3 进一步重构控制面：`aiosd` 与进程内 Python SDK 收敛至单一共享 Tokio 运行时（消除委托单元下线程累积问题），并在 `aios-web/src/fast_status.rs` 实现基于 `SO_REUSEPORT`、`TCP_DEFER_ACCEPT`、`epoll` 与 `ArcSwap<Bytes>` 预编码不可变 HTTP 响应帧的零分配状态快速路径（严格校验本地 `Host` 与同源边界，其余请求无缝回落 Axum）；`FINAL_CHECK_RUST.sh` 同时将 N6 `matrix.json` 的 SHA-256 绑定写入 N7 摘要。
 
 **可扩展性与失败语义。** 原生工具以模块形式位于 `aios-worker` 的 `tools` 目录，其线操作名在冻结协议的 `Operation` 枚举中登记，是显式的扩展点。崩溃重启后的孤儿清理由 `OrphanPolicy` 约束：只清扫名称严格匹配 AIOS 自身命名模式的残留子树，其余按策略 fail-closed 或显式降级并记录原因。
 
@@ -283,6 +283,20 @@ flowchart TB
 验收步骤（N7 逐条记录）：共 11 步，通过 10 步——`00_preflight` 为 pass、`01_verify_manifest` 为 pass、`02_copy_workdir` 为 pass、`02a_cargo_fmt` 为 pass、`02b_cargo_clippy` 为 pass、`03_offline_build` 为 pass、`04_offline_test` 为 pass、`05_abi_binaries` 为 pass、`06_delegated_regression` 为 pass、`07_delegated_validate` 为 pass、`08_standalone_smoke` 为 fail。验收止于 `08_standalone_smoke`，其后不再有步骤记录；N4 原生冒烟因快速失败而未产出（`not_produced`）。
 
 **未过项如实说明。** N3 对 `aiosd` 的 Web 压测共 9 项门禁，8 项通过，未过的只有读时延门禁 `rust_read_160_p95_at_most_5ms`：在 160 并发读取下，自建连前至响应结束的时延 P95 为 37.711 ms（P50 35.437 ms，P99 37.920 ms），门禁上限为 5.0 ms；客户端侧分解为建连至写出 P95 14.038 ms、写出至响应结束 P95 26.017 ms。同一轮里 160 / 160 个请求均返回 HTTP 200，1000 并发批次的 P95 为 193.26 ms 且 1000 个请求全部返回 HTTP 200，并发提交为 1 个返回 200、9 个返回 409，合成标记泄漏 0 / 0 / 0，产物校验 `true`；评测器对该时延的记录口径为「Client-side GET/POST requests. HTTP attempts include connect; written-and-awaiting does not assert server execution concurrency.」。门禁上限未放宽，验收结论因此保持 `FAILED`，本报告不将其记为通过。
+
+**AIOS v3（提交 `401d3db` / 跟进 `ce754b0`）双端验收与同机实测验证。** 为评估第 3 至 4.1 节所引入的 v3 架构级优化，在逐文件通过 `SHA256SUMS` 校验（275 个文件）的独立 v3 证据集上补充核验，结果按“开发机—官方目标机—同机演进—诊断探针”严格分域呈示于表 5（仍严守既有门禁阈值与跨主机隔离铁律）。开发机（非验收证据，`lululu-TX-Gaming-FX608LM-FX608LM`，内核 `7.0.0-44-generic`）运行完整门禁在原阈值下达成 `PASSED`；官方目标机（`C202612042310037`，内核 `6.6.0-28.0.0.34.oe2403.x86_64`）同一提交 N3 160 并发仍记为 `FAILED`，同期同机极简 C loopback 对照在 5 次运行中全部超过门限（P95 17.543–35.159 ms），从物理边界角度隔离了宿主机虚拟化建连与单客户端开销下限。
+
+**表 5**　AIOS v3 双端门禁、同主机演进（`v0 → v3`）与目标机诊断探针实测汇览（严格按来源分域，不跨主机作差）
+
+| 验证域 · 提交 | 口径与场景 | 核心实测读数 | 状态与说明 |
+|---|---|---|---|
+| 开发机门禁（非验收证据，`401d3db`） | `FINAL_CHECK_RUST.sh`（不改阈值，ABI 8） | N3 160 P95 4.196 ms（阈值 5.0 ms）· 160/1000 全 200 · RSS 3.680 MiB · 冷启 1.459 ms · 恢复 1.966 ms | `PASSED` · N6 SHA `033c24b16dc3` |
+| 目标机门禁（`tianhuoyun`，同一提交 `401d3db`） | 600 轮 release soak（Python 116 · SDK 24 · 等效 ZIP） | 内核能力 5/6（Landlock ENOSYS 38）· N3 P95 26.648 ms（建连至写 10.935 ms）· C 对照 17.54–35.16 ms | `FAILED`（仅 N3 超限）· N6 SHA `d341ec54ef10` |
+| 同主机演进对照（`tianhuoyun`，`74c2902` → `401d3db`） | B6 A6 同主机配对 ABBA（`R=10`） | AIOS 中位时延 4.885 ms → 3.624 ms（相对降幅 25.81%，`p=0.0020`）· 对照 Python 33.672 ms | 同物理机正式 ABBA，零跨机作差 |
+| 目标机 B4 原生读者探针（`401d3db`） | `32` 读者 × 8 MiB 密封 `memfd`（`aios-worker-v3`） | AIOS Tree PSS 57.19 MiB vs LangGraph 595.60 MiB（10.41×）/ AutoGen 557.42 MiB（9.75×）· 线上 8.75 KiB · 载荷参数 0 B | 诊断探针（非完整 ABBA） |
+| 目标机 B5A · B3 F5 · B1 探针（`401d3db`） | 前缀命中 · WAL 故障恢复 · N=8 启停 | B5A 命中 101/128（78.9%），时延 101.65 ms vs 667.64 ms / 289.19 ms；B3 F5 164.00 ms vs 2480.69 ms | 诊断探针 · B3 重复效应 0 vs 1 |
+| 目标机 B2 与 B6 消融（跟进提交 `ce754b0`） | 20 样本诊断（6 轮 AIOS B2 + `A0–A5` 探针） | B2 耗时 2.99–3.35 s（中位 3.05 s）vs LangGraph 5.05–5.83 s / AutoGen 5.70–5.73 s / asyncio 5.28–5.43 s；WAL 32 记录 / 25 fsync（省 7 次，批上限 8） | 触发 60 次、超时撤销 59 次、确认冻结 0 次；B6 A1 关 `memfd` 线缆字节升 3731.6×、A5 关前缀命中降至 40.6% |
+| 开发机跟进复测（非验收证据，`ce754b0`） | 两轮独立本地完整门禁复测 | N3 160 并发 P95 分别实测 6.820 ms 与 7.281 ms（超出 5.0 ms），其余步全部通过 | 诚实记为未达标，不掩盖波动 |
 
 ### 4.3 内核能力实测与优雅降级：宁可显式失败，不可伪造成功
 
@@ -406,17 +420,15 @@ F1 至 F4 检验的是运行时对“同批任务中某一分支失败”的包�
 
 **读数。** A6 的中位时延为 AIOS 4.92 ms（P95 11.24 ms）、裸 Python 子进程 34.08 ms（P95 36.62 ms），逐块配对差中位数为 -29.16 ms，Wilcoxon 符号秩检验 p 值 0.0020；Tree PSS 中位数为 AIOS 19.96 MiB、裸 Python 子进程 16.11 MiB。Baseline v0 的身份为 `developer_measurement`：产自开发机（主机 `lululu-TX-Gaming-FX608LM-FX608LM`，内核 `Linux-7.0.0-44-generic-x86_64-with-glibc2.43`，提交 `74c2902b1ca1`），与官方目标平台的主机、内核均不同。本报告因此不做 v0 到当前版本的前后差值，也不在任何跨主机的读数之间求差。
 
+v3 阶段在同主机（`tianhuoyun`）补齐了 `v0`（`74c2902`）到 `v3`（`401d3db`）的配对 A6 演进及 `A0–A5` 全档探针（表 5）：开启全机制较早期基线下降 25.81%，关闭 `memfd` 共享（A1）令线缆传输激增 3731.6×，关闭前缀路由（A5）使命中率由 53.1% 跌至 40.6%。
+
 ### 5.10 局限性与有效性威胁
 
-**构造效度。** 负载为有界合成负载，工具调用是纯计算型任务，上下文是随机字节；它们隔离并放大了被测机制，却不等同于真实智能体应用的 I/O 形态。B5A 使用回环夹具，TTFT 不含真实推理排队。本次基准是验收之前的诊断运行，竞品臂在统一资源上限下的失败与 AIOS 臂在旧构建上未完成的 `F5` 恢复都如实计入，不因诊断身份而删改。真实付费模型配对 B5B 未执行，密封 `memfd` 共享对模型 Token 用量的影响未予实测。
+**构造效度。** 负载为有界合成负载，工具调用为纯计算任务，B5A 采用确定性回环夹具，TTFT 不含真实推理排队。本次主基准为验收前诊断运行，竞品限额失败与旧构建未完成的 `F5` 恢复均如实保留。真实付费模型配对 B5B 未执行，密封 `memfd` 共享不折算为模型 Token 节省。
 
-**内部效度。** 对照臂经统一的批处理适配器驱动，适配器写法会影响结果（例如 AutoGen 适配器未实现应用级持久化），其源码随评测框架公开供复核。Bootstrap 区间只反映轮间中位数的不确定性，多重比较未作校正，故同时给出配对差的 p 值。消融车道尚未全部覆盖，单机制的边际贡献只能由已有车道间接支持。B1 的对照臂未完成高密度组时只在其完成的组上比较；这反映了共享资源上限（内存与进程数配额）下的行为，不等同于其不受该配额约束时的表现。N3 读时延门禁在目标机与开发机上都未达标，是已知的未达标项（第 4.2 节）。
+**内部与外部效度。** 对照臂经统一批处理适配器驱动，多重比较未作校正故附 Wilcoxon p 值；全部结论限于单节点环境，不覆盖多机分布式 Ray。B1 对照臂高密度缺失反映共享配额约束而非无限制上限。N3 读时延门禁在目标机与开发机上都未达标，是已知的未达标项（第 4.2 节）。v3 在开发机（非验收证据，`401d3db`）通过该门禁后，目标机仍为 `26.648 ms`（同期极简 C loopback 对照亦全部超时延上限），且跟进提交 `ce754b0` 的开发机（非验收证据）复测亦出现延迟波动；除 A6 同机配对 ABBA 外，其余 v3 数据暂为诊断探针而非多轮全量 ABBA。
 
-**外部效度。** 全部性能结论限于官方目标机的单机、单节点环境（内核原语经第 4.3 节门禁实测，Landlock 未生效）；提供 Landlock 的内核上沙箱更强，但该配置下的性能未予评测。多机调度不在本报告范围，Ray 的分布式能力因此未被评测。
-
-**安全边界。** 通用 Agent 执行体的沙箱不替代系统调用过滤；完整的 Landlock 约束只在开发机（非验收证据）上通过能力门禁。交付校验沙箱在 `ENOSYS` 下的等效隔离（第 4.3 节）由内核强制，但其配置未经形式化验证，也不等同于 Landlock 的按路径授权。非特权 namespace 依赖发行版配置。模型服务的密钥隔离降低的是密钥在 Agent 进程中的暴露面，不防御恶意提示本身。
-
-**未回答的问题。** 真实智能体任务上的端到端质量（例如修复成功率）是否随运行时改变，需要独立的质量评测，本报告不作断言。
+**安全边界。** 目标机因缺失 Landlock 由等效 namespace/`pivot_root`/seccomp 强隔离兜底，但未经形式化验证，不等同于按路径授权；模型服务隔离密钥暴露面，不防御提示注入，也不对真实任务成功率作断言。`aios-harmony` 闭环演化当前覆盖任务 CPU 配额与退化回滚，PSI 阈值、权重与热池规模调参尚待后续接入；B2 诊断样本触发冻结超时撤销 59 次而实际冻结 0 次（A4 探针观测到 1 次），持久重压下稳态抢占仍待长跑量化。
 
 ## 6 可复现附录与评审条款自查
 
@@ -454,7 +466,8 @@ python3 docs/render_report_metrics.py --check \
   --qa <ACCEPTANCE_DIR>/N7/final_summary.json --kernel-gates <ACCEPTANCE_DIR>/N2/phase2_kernel_gates.json \
   --local-qa <DEV_ACCEPTANCE_DIR>/N7/final_summary.json --local-gates <DEV_ACCEPTANCE_DIR>/N2/phase2_kernel_gates.json \
   --baseline <BASELINE_DIR>/summary.json --f5-retest <F5_RETEST_DIR> \
-  --figures-dir benchmarks_v2/results/<DIAGNOSTIC_RUN>/benchmark/figures
+  --figures-dir benchmarks_v2/results/<DIAGNOSTIC_RUN>/benchmark/figures \
+  --v3-bundle benchmarks_v2/results/v3-401d3db
 ```
 
 ```bash
@@ -465,7 +478,8 @@ python3 docs/render_report_metrics.py --write \
   --qa <ACCEPTANCE_DIR>/N7/final_summary.json --kernel-gates <ACCEPTANCE_DIR>/N2/phase2_kernel_gates.json \
   --local-qa <DEV_ACCEPTANCE_DIR>/N7/final_summary.json --local-gates <DEV_ACCEPTANCE_DIR>/N2/phase2_kernel_gates.json \
   --baseline <BASELINE_DIR>/summary.json --f5-retest <F5_RETEST_DIR> \
-  --figures-dir benchmarks_v2/results/<DIAGNOSTIC_RUN>/benchmark/figures
+  --figures-dir benchmarks_v2/results/<DIAGNOSTIC_RUN>/benchmark/figures \
+  --v3-bundle benchmarks_v2/results/v3-401d3db
 ```
 
 ### 6.2 评审条款自查

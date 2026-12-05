@@ -92,6 +92,7 @@ Zero external dependencies (Python 3.11+ standard library only).
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import datetime
 import hashlib
@@ -289,7 +290,7 @@ CJK_MAX_CHARS = 8500
 VALID_ROOTS = frozenset(
     {
         "summary", "qa", "baseline", "gates", "local", "local_gates", "view", "figures",
-        "verdict", "local_verdict", "n3", "local_n3", "benchmark", "retest",
+        "verdict", "local_verdict", "n3", "local_n3", "benchmark", "retest", "v3",
     }
 )
 VALID_FUNCS = frozenset({"ratio", "reduction_pct", "delta_pct"})
@@ -361,10 +362,13 @@ VIEW_ARM_STATUS_RE = re.compile(rf"^view\.{_TRACK_PATTERN}\.([a-z][a-z0-9_]*)\.s
 VIEW_RECOVERY_STATUS_RE = re.compile(rf"^view\.{_TRACK_PATTERN}\.recovery_status$")
 # Conditions may also compare the renderer-derived acceptance verdict of either
 # site and the identity of the bound benchmark collection.
+V3_BOUND, V3_NONE = "bound", "none"
+V3_STATUSES = (V3_BOUND, V3_NONE)
 ROOT_STATUS_DOMAINS = {
     "verdict.status": VERDICT_STATUSES,
     "local_verdict.status": VERDICT_STATUSES,
     "benchmark.status": BENCHMARK_STATUSES,
+    "v3.status": V3_STATUSES,
 }
 _VIEW_ARM_FIELD = (
     r"(?:status|complete_groups|incomplete_groups|failed_runs|pids_limit_events|oom_kills|timed_out_runs"
@@ -3206,6 +3210,7 @@ def render_document(
     benchmark_mode: str = BENCHMARK_OFFICIAL,
     diagnostic: dict[str, Any] | None = None,
     retest: dict[str, Any] | None = None,
+    v3: dict[str, Any] | None = None,
 ) -> tuple[str, int, dict[str, Any]]:
     """Render the template against the evidence, or refuse.
 
@@ -3257,12 +3262,14 @@ def render_document(
     validate_conditionals(nodes)
     replays = identity.get("sample_replay")
     view = build_track_view(summary, lenient=allow_incomplete_tracks, replays=replays)
+    v3_ctx = v3 if v3 is not None else {"status": V3_NONE}
     identity["track_view"] = view
     statuses = {
         "view": view,
         "verdict": identity.get("verdict"),
         "local_verdict": identity.get("developer_verdict"),
         "benchmark": identity.get("benchmark"),
+        "v3": v3_ctx,
     }
     selected = apply_conditionals(nodes, statuses)
 
@@ -3281,6 +3288,7 @@ def render_document(
         "local_n3": local_acceptance.get("n3") if local_acceptance is not None else None,
         "benchmark": identity.get("benchmark"),
         "retest": identity.get("retest"),
+        "v3": v3_ctx,
         # Private to the resolver; not a citable namespace.
         "_recovery_unverified": _unverified_recovery(summary, replays),
         "_benchmark_mode": benchmark_mode,
@@ -3533,6 +3541,295 @@ def load_f5_retest(directory: Path) -> dict[str, Any]:
     return package
 
 
+def _find_n3_batch(n3_doc: dict[str, Any], concurrency: int, label: str) -> dict[str, Any]:
+    for batch in n3_doc.get("read_batches") or []:
+        if isinstance(batch, dict) and batch.get("concurrency_requested") == concurrency:
+            return batch
+    raise BindingError(f"{label}: missing read_batches entry for concurrency_requested={concurrency}")
+
+
+def _parse_control_loopback(path: Path) -> dict[str, Any]:
+    p95_values: list[float] = []
+    for raw_line in _read_text(path).splitlines():
+        stripped = raw_line.strip()
+        if not stripped.startswith("{'200':"):
+            continue
+        # Lines are written as 3 space-separated Python dict reprs: status, latency, breakdown.
+        marker = "} {"
+        first_end = stripped.find(marker)
+        second_end = stripped.find(marker, first_end + 1) if first_end != -1 else -1
+        if first_end == -1 or second_end == -1:
+            raise BindingError(f"{path}: malformed control loopback summary line {stripped!r}")
+        lat_dict = ast.literal_eval(stripped[first_end + 2 : second_end + 1])
+        p95 = float(lat_dict["p95"])
+        if not math.isfinite(p95):
+            raise BindingError(f"{path}: non-finite control p95")
+        p95_values.append(p95)
+    if not p95_values:
+        raise BindingError(f"{path}: no 160-concurrency C loopback control measurement recorded")
+    over_limit = sum(1 for val in p95_values if val > 5.0)
+    return {
+        "runs": len(p95_values),
+        "over_limit": over_limit,
+        "min_p95_ms": min(p95_values),
+        "max_p95_ms": max(p95_values),
+    }
+
+
+def load_v3_bundle(
+    bundle_dir: Path,
+    *,
+    qa: dict[str, Any] | None = None,
+    local: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Load and verify the checksummed AIOS v3 evidence tree (SHA256SUMS + evidence-index.json)."""
+    if not bundle_dir.is_dir():
+        raise BindingError(f"--v3-bundle directory does not exist: {bundle_dir}")
+    entries = verify_manifest(bundle_dir, name="SHA256SUMS")
+    required = (
+        "evidence-index.json",
+        "local-acceptance/N7/final_summary.json",
+        "local-acceptance/N2/phase3_metrics.json",
+        "local-acceptance/N2/phase2_kernel_gates.json",
+        "local-acceptance/N3/n3_web_stress.json",
+        "tianhuoyun-acceptance/evidence/N7/final_summary.json",
+        "tianhuoyun-acceptance/evidence/N2/phase2_kernel_gates.json",
+        "tianhuoyun-acceptance/evidence/N3/n3_web_stress.json",
+        "tianhuoyun-diagnostic/control.log",
+        "tianhuoyun-diagnostic/probe/runs.jsonl",
+        "tianhuoyun-freezer-followup/probe/runs.jsonl",
+        "local-freezer-followup-1/N7/final_summary.json",
+        "local-freezer-followup-2/N7/final_summary.json",
+        "same-host-a6/summary.json",
+        "tianhuoyun-v0-a6/results/summary.json",
+    )
+    _require_covered(entries, required, bundle_dir / "SHA256SUMS")
+
+    index, _ = _load_json(bundle_dir / "evidence-index.json")
+    local_n7, _ = _load_json(bundle_dir / "local-acceptance/N7/final_summary.json")
+    local_p3, _ = _load_json(bundle_dir / "local-acceptance/N2/phase3_metrics.json")
+    local_gates, _ = _load_json(bundle_dir / "local-acceptance/N2/phase2_kernel_gates.json")
+    local_n3, _ = _load_json(bundle_dir / "local-acceptance/N3/n3_web_stress.json")
+
+    target_n7, _ = _load_json(bundle_dir / "tianhuoyun-acceptance/evidence/N7/final_summary.json")
+    target_gates, _ = _load_json(bundle_dir / "tianhuoyun-acceptance/evidence/N2/phase2_kernel_gates.json")
+    target_n3, _ = _load_json(bundle_dir / "tianhuoyun-acceptance/evidence/N3/n3_web_stress.json")
+
+    local_commit = local_n7["git"]["git_commit"]
+    target_commit = target_n7["git"]["git_commit"]
+    if local_n7["git"]["git_dirty"] is not False or target_n7["git"]["git_dirty"] is not False:
+        raise BindingError("v3 bundle acceptance trees must be clean (git_dirty=false)")
+    if local_commit != index["local_gate"]["commit"] or target_commit != index["tianhuoyun_gate"]["commit"]:
+        raise BindingError("v3 bundle git commit disagrees with evidence-index.json")
+    if local_commit != target_commit:
+        raise BindingError("v3 local and tianhuoyun N7 gates must come from the same commit")
+    if local_n7["overall"] != "PASSED":
+        raise BindingError(f"v3 local gate must be PASSED, got {local_n7['overall']!r}")
+    if target_n7["overall"] != "FAILED" or target_n7.get("failed_step") != N3_SMOKE_STEP:
+        raise BindingError("v3 tianhuoyun gate must honestly record N3-only FAILED")
+    if qa is not None:
+        if target_n7["hardware_fingerprint"]["hostname"] != qa["hardware_fingerprint"]["hostname"]:
+            raise BindingError("v3 tianhuoyun hostname disagrees with --qa")
+        if target_n7["hardware_fingerprint"]["kernel_release"] != qa["hardware_fingerprint"]["kernel_release"]:
+            raise BindingError("v3 tianhuoyun kernel disagrees with --qa")
+    if local is not None and local_n7["hardware_fingerprint"]["hostname"] != local["hardware_fingerprint"]["hostname"]:
+        raise BindingError("v3 developer-machine hostname disagrees with --local-qa")
+
+    local_b160 = _find_n3_batch(local_n3, 160, "v3 local N3")
+    local_b1000 = _find_n3_batch(local_n3, 1000, "v3 local N3")
+    if local_n3.get("passed") is not True or local_b160.get("http_200") != 160 or local_b1000.get("http_200") != 1000:
+        raise BindingError("v3 local N3 must pass with all 160 and 1000 HTTP 200")
+    local_p95 = float(local_b160["latency_http_200_ms"]["p95"])
+    if abs(local_p95 - float(index["local_gate"]["n3_160_p95_ms"])) > 1e-6 or local_p95 > 5.0:
+        raise BindingError("v3 local N3 P95 disagrees with index or exceeds 5.0 ms")
+    local_n6_sha = local_n7["evidence"]["N6"]["related_sha256"][SDK_MATRIX_FILE]
+    if local_n6_sha != index["local_gate"]["n6_matrix_sha256"]:
+        raise BindingError("v3 local N6 matrix SHA-256 disagrees with evidence-index.json")
+
+    target_b160 = _find_n3_batch(target_n3, 160, "v3 target N3")
+    target_b1000 = _find_n3_batch(target_n3, 1000, "v3 target N3")
+    if target_b160.get("http_200") != 160 or target_b1000.get("http_200") != 1000:
+        raise BindingError("v3 target N3 did not complete all 160/1000 HTTP 200 responses")
+    target_p95 = float(target_b160["latency_http_200_ms"]["p95"])
+    if abs(target_p95 - float(index["tianhuoyun_gate"]["n3_160_p95_ms"])) > 1e-6:
+        raise BindingError("v3 target N3 P95 disagrees with evidence-index.json")
+    target_n6_sha = target_n7["evidence"]["N6"]["related_sha256"][SDK_MATRIX_FILE]
+    if target_n6_sha != index["tianhuoyun_gate"]["n6_matrix_sha256"]:
+        raise BindingError("v3 target N6 matrix SHA-256 disagrees with evidence-index.json")
+
+    c_loopback = _parse_control_loopback(bundle_dir / "tianhuoyun-diagnostic/control.log")
+
+    same_host_a6, _ = _load_json(bundle_dir / "same-host-a6/summary.json")
+    v0_a6, _ = _load_json(bundle_dir / "tianhuoyun-v0-a6/results/summary.json")
+    if same_host_a6["provenance"]["hostname"] != target_n7["hardware_fingerprint"]["hostname"]:
+        raise BindingError("v3 same-host A6 summary came from a different host than tianhuoyun N7")
+    a6_deltas = [row for row in same_host_a6["vs_baseline_v0"]["B6"] if row.get("arm") == "aios"]
+    if len(a6_deltas) != 1:
+        raise BindingError("v3 same-host A6 summary must record exactly one AIOS v0->v3 delta")
+    a6_delta = a6_deltas[0]
+    a6_group = same_host_a6["tracks"]["B6"]["groups"][0]
+    a6_info = {
+        "v0_commit": v0_a6["provenance"]["source_commit"],
+        "v3_commit": target_commit,
+        "v0_median_ms": float(a6_delta["baseline_ns"]) / 1_000_000.0,
+        "v3_median_ms": float(a6_delta["candidate_ns"]) / 1_000_000.0,
+        "reduction_pct": -float(a6_delta["relative_change"]) * 100.0,
+        "python_median_ms": float(a6_group["arms"]["python"]["latency_ns"]["median"]) / 1_000_000.0,
+        "wilcoxon_p": float(a6_group["paired"]["wilcoxon_p"]),
+        "paired_blocks": int(a6_group["paired"]["paired_blocks"]),
+    }
+
+    diag_rows = _load_runs(bundle_dir / "tianhuoyun-diagnostic/probe/runs.jsonl")
+    by_ta: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for row in diag_rows:
+        by_ta[(str(row.get("track")), str(row.get("arm")))].append(row.get("result") or {})
+    b4_aios = by_ta[("B4", "aios")][0]
+    b4_lg = by_ta[("B4", "langgraph")][0]
+    b4_ag = by_ta[("B4", "autogen")][0]
+    b4_info = {
+        "consumers": 32,
+        "payload_mib": 8,
+        "aios_pss_bytes": int(b4_aios["pss_bytes"]),
+        "langgraph_pss_bytes": int(b4_lg["pss_bytes"]),
+        "autogen_pss_bytes": int(b4_ag["pss_bytes"]),
+        "langgraph_pss_ratio": float(b4_lg["pss_bytes"]) / float(b4_aios["pss_bytes"]),
+        "autogen_pss_ratio": float(b4_ag["pss_bytes"]) / float(b4_aios["pss_bytes"]),
+        "aios_latency_ns": float(b4_aios["latency_ns"]),
+        "langgraph_latency_ns": float(b4_lg["latency_ns"]),
+        "autogen_latency_ns": float(b4_ag["latency_ns"]),
+        "wire_bytes": int(b4_aios["ipc_wire_bytes"]),
+        "payload_copy_bytes": int(b4_aios["application_payload_argument_bytes"]),
+    }
+
+    b5_aios = by_ta[("B5A", "aios")][0]
+    b5_lg = by_ta[("B5A", "langgraph")][0]
+    b5_ag = by_ta[("B5A", "autogen")][0]
+    b5_info = {
+        "aios_hits": int(b5_aios["fixture_prefix_hits"]),
+        "aios_total": int(b5_aios["fixture_requests"]),
+        "aios_hit_rate_pct": float(b5_aios["prefix_cache_hit_rate"]) * 100.0,
+        "aios_latency_ns": float(b5_aios["latency_ns"]),
+        "langgraph_latency_ns": float(b5_lg["latency_ns"]),
+        "autogen_latency_ns": float(b5_ag["latency_ns"]),
+    }
+
+    b3_aios = by_ta[("B3", "aios")][0]
+    b3_lg = by_ta[("B3", "langgraph")][0]
+    b3_info = {
+        "aios_latency_ns": float(b3_aios["latency_ns"]),
+        "langgraph_latency_ns": float(b3_lg["latency_ns"]),
+        "aios_dup": int(b3_aios["duplicate_effects"]),
+        "langgraph_dup": int(b3_lg["duplicate_effects"]),
+    }
+
+    b1_aios = by_ta[("B1", "aios")][0]
+    b1_py = by_ta[("B1", "python")][0]
+    b1_info = {
+        "aios_latency_ns": float(b1_aios["latency_ns"]),
+        "python_latency_ns": float(b1_py["latency_ns"]),
+    }
+
+    f_rows = _load_runs(bundle_dir / "tianhuoyun-freezer-followup/probe/runs.jsonl")
+    f_by_ta: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for row in f_rows:
+        f_by_ta[(str(row.get("track")), str(row.get("arm")))].append(row.get("result") or {})
+    b2_aios = f_by_ta[("B2", "aios")]
+    b2_lg = f_by_ta[("B2", "langgraph")]
+    b2_ag = f_by_ta[("B2", "autogen")]
+    b2_as = f_by_ta[("B2", "asyncio")]
+    b2_aios_lats = [float(r["latency_ns"]) / 1e9 for r in b2_aios]
+    b2_lg_lats = [float(r["latency_ns"]) / 1e9 for r in b2_lg]
+    b2_ag_lats = [float(r["latency_ns"]) / 1e9 for r in b2_ag]
+    b2_as_lats = [float(r["latency_ns"]) / 1e9 for r in b2_as]
+    b2_gc = b2_aios[0]["group_commit"]
+    b2_info = {
+        "samples": len(f_rows),
+        "aios_runs": len(b2_aios),
+        "aios_min_s": min(b2_aios_lats),
+        "aios_max_s": max(b2_aios_lats),
+        "aios_median_s": statistics.median(b2_aios_lats),
+        "langgraph_min_s": min(b2_lg_lats),
+        "langgraph_max_s": max(b2_lg_lats),
+        "autogen_min_s": min(b2_ag_lats),
+        "autogen_max_s": max(b2_ag_lats),
+        "asyncio_min_s": min(b2_as_lats),
+        "asyncio_max_s": max(b2_as_lats),
+        "psi_triggers": sum(int(r.get("psi_trigger_events") or 0) for r in b2_aios),
+        "psi_ack_timeouts": sum(int(r.get("psi_freeze_ack_timeouts") or 0) for r in b2_aios),
+        "psi_freezes": sum(int(r.get("psi_freeze_events") or 0) for r in b2_aios),
+        "wal_records": int(b2_gc["records_committed"]),
+        "wal_fsyncs": int(b2_gc["fsync_calls"]),
+        "wal_fsyncs_saved": int(b2_gc["fsyncs_saved"]),
+        "wal_max_batch": int(b2_gc["max_batch_size"]),
+    }
+
+    b6_arms = {arm: f_by_ta[("B6", arm)][0] for arm in ("A0", "A1", "A2", "A3", "A4", "A5")}
+    b6_info = {
+        "a0_wire_bytes": int(b6_arms["A0"]["ipc_wire_bytes"]),
+        "a1_wire_bytes": int(b6_arms["A1"]["ipc_wire_bytes"]),
+        "a1_wire_ratio": float(b6_arms["A1"]["ipc_wire_bytes"]) / float(b6_arms["A0"]["ipc_wire_bytes"]),
+        "a0_hit_rate_pct": float(b6_arms["A0"]["prefix_cache_hit_rate"]) * 100.0,
+        "a5_hit_rate_pct": float(b6_arms["A5"]["prefix_cache_hit_rate"]) * 100.0,
+        "a4_freezes": int(b6_arms["A4"].get("psi_freeze_events") or 0),
+    }
+
+    fn1, _ = _load_json(bundle_dir / "local-freezer-followup-1/N7/final_summary.json")
+    fn2, _ = _load_json(bundle_dir / "local-freezer-followup-2/N7/final_summary.json")
+    followup_gates = index["freezer_followup_local_gates"]
+    followup_commit = fn1["git"]["git_commit"]
+    if fn2["git"]["git_commit"] != followup_commit or followup_commit != followup_gates[0]["commit"]:
+        raise BindingError("v3 followup commit disagrees across local-freezer-followup summaries")
+
+    return {
+        "status": V3_BOUND,
+        "commit": target_commit,
+        "followup_commit": followup_commit,
+        "manifest_entries": len(entries),
+        "local": {
+            "hostname": local_n7["hardware_fingerprint"]["hostname"],
+            "kernel": local_n7["hardware_fingerprint"]["kernel_release"],
+            "overall": local_n7["overall"],
+            "n3_p95_ms": local_p95,
+            "n3_gate_ms": float(index["local_gate"]["n3_gate_ms"]),
+            "n3_160_ok": int(local_b160["http_200"]),
+            "n3_1000_ok": int(local_b1000["http_200"]),
+            "rss_max_mib": float(local_p3["peak_rss"]["max_mib"]),
+            "cold_start_ms": float(local_p3["cold_start"]["summary_ms"]["median"]),
+            "recovery_ms": float(local_p3["sigkill_recovery"]["summary_ms"]["median"]),
+            "landlock_abi": int(local_gates["gates"]["landlock_abi"]["evidence"]["kernel_abi"]),
+            "n6_matrix_sha256": local_n6_sha,
+        },
+        "target": {
+            "hostname": target_n7["hardware_fingerprint"]["hostname"],
+            "kernel": target_n7["hardware_fingerprint"]["kernel_release"],
+            "overall": target_n7["overall"],
+            "n3_p95_ms": target_p95,
+            "n3_gate_ms": float(index["tianhuoyun_gate"]["n3_gate_ms"]),
+            "n3_connect_write_p95_ms": float(target_b160["client_timing_breakdown_ms"]["connect_through_write"]["p95"]),
+            "n3_after_write_p95_ms": float(target_b160["client_timing_breakdown_ms"]["after_write_through_eof"]["p95"]),
+            "n3_160_ok": int(target_b160["http_200"]),
+            "n3_1000_ok": int(target_b1000["http_200"]),
+            "landlock_errno": int(target_n7["landlock_abi"]["errno"]),
+            "gates_passed": sum(1 for row in target_gates["gates"].values() if row.get("passed")),
+            "gates_total": len(target_gates["gates"]),
+            "n6_matrix_sha256": target_n6_sha,
+        },
+        "c_loopback": c_loopback,
+        "a6": a6_info,
+        "b4": b4_info,
+        "b5a": b5_info,
+        "b3_f5": b3_info,
+        "b1_probe": b1_info,
+        "b2": b2_info,
+        "b6": b6_info,
+        "followup": {
+            "commit": followup_commit,
+            "local_n3_1_ms": float(followup_gates[0]["n3_160_p95_ms"]),
+            "local_n3_2_ms": float(followup_gates[1]["n3_160_p95_ms"]),
+        },
+    }
+
+
 def install_figures(
     entries: dict[str, dict[str, Any]], figures_dir: Path, dest_dir: Path
 ) -> dict[str, str]:
@@ -3589,6 +3886,7 @@ VERDICT_DETAIL_RE = re.compile(r"^(?:local_)?n3\.|^(?:local_)?verdict\.(?:n3_|wa
 # Fields of the benchmark root that every binding carries; every other field,
 # and the whole retest root, exist only for a diagnostic benchmark.
 BENCHMARK_ROOT_RE = re.compile(r"^(benchmark|retest)\.")
+V3_ROOT_RE = re.compile(r"^v3\.(?!status$)")
 BENCHMARK_ALWAYS_RE = re.compile(
     r"^benchmark\.(?:status|target_platform|role|build_commit|accepted_commit|n7_summary_sha256|hostname"
     r"|kernel_release|n0_fingerprint_sha256)$"
@@ -3725,6 +4023,12 @@ def audit_template(template_text: str) -> dict[str, Any]:
                         errors.append(
                             f"Line {line}: {candidate} exists only for a diagnostic benchmark; cite it inside "
                             f"a branch guarded by 'benchmark.status == {BENCHMARK_DIAGNOSTIC}'"
+                        )
+                if V3_ROOT_RE.match(candidate):
+                    if not _asserts(guards, "v3.status", V3_BOUND):
+                        errors.append(
+                            f"Line {line}: {candidate} exists only when a verified v3 bundle is bound; cite it inside "
+                            f"a branch guarded by 'v3.status == {V3_BOUND}'"
                         )
                 if VERDICT_CITATION_RE.match(candidate):
                     lane = "local_" if candidate.startswith("local") else ""
@@ -5540,6 +5844,116 @@ def _self_test_packages(tmp: Path, fx: dict[str, Any], template_path: Path | Non
         code, _, _ = run_cli([*cli, *binding, "--check"])
         if code != 0:
             problems.append("--check no longer passes after the installed figure was restored")
+
+        # --- Verified v3 bundle loader: positive path + fail-closed checks ---
+        v3_dir = Path(tmp) / "v3_bundle"
+        v3_commit = qa_failed["git"]["git_commit"]
+        v3_followup_commit = "b" * 40
+        v3_loc_passed = _mutated(
+            _mutated(_mutated(local_failed, "overall", value="PASSED"), "failed_step", value=None),
+            "evidence", "N6", "related_sha256", value={SDK_MATRIX_FILE: "e" * 64},
+        )
+        v3_loc_p3 = {"passed": True, "peak_rss": {"max_mib": 3.68}, "cold_start": {"summary_ms": {"median": 1.46}}, "sigkill_recovery": {"summary_ms": {"median": 1.97}}}
+        v3_loc_n3 = _fixture_n3(passed=True, p95_ms=4.196, aiosd_sha256=_fixture_binary(v3_loc_passed, "aiosd"))
+        v3_tgt_n7 = _mutated(qa_failed, "evidence", "N6", "related_sha256", value={SDK_MATRIX_FILE: "f" * 64})
+        v3_tgt_n3 = _fixture_n3(passed=False, p95_ms=26.648, aiosd_sha256=_fixture_binary(v3_tgt_n7, "aiosd"), failing=(N3_LATENCY_GATE,))
+        v3_a6 = {
+            "provenance": {"hostname": qa_failed["hardware_fingerprint"]["hostname"]},
+            "vs_baseline_v0": {"B6": [{"arm": "aios", "baseline_ns": 5_000_000.0, "candidate_ns": 3_750_000.0, "relative_change": -0.25}]},
+            "tracks": {"B6": {"groups": [{"arms": {"python": {"latency_ns": {"median": 33_000_000.0}}}, "paired": {"wilcoxon_p": 0.001953125, "paired_blocks": 10}}]}},
+        }
+        v3_v0_a6 = {"provenance": {"source_commit": "7" * 40}}
+        v3_diag_runs = "\n".join([
+            json.dumps({"track": "B1", "arm": "aios", "result": {"latency_ns": 10_000_000}}),
+            json.dumps({"track": "B1", "arm": "python", "result": {"latency_ns": 50_000_000}}),
+            json.dumps({"track": "B3", "arm": "aios", "result": {"latency_ns": 164_000_000, "duplicate_effects": 0}}),
+            json.dumps({"track": "B3", "arm": "langgraph", "result": {"latency_ns": 2_480_000_000, "duplicate_effects": 1}}),
+            json.dumps({"track": "B4", "arm": "aios", "result": {"pss_bytes": 60_000_000, "latency_ns": 295_000_000, "ipc_wire_bytes": 8960, "application_payload_argument_bytes": 0}}),
+            json.dumps({"track": "B4", "arm": "langgraph", "result": {"pss_bytes": 600_000_000, "latency_ns": 888_000_000}}),
+            json.dumps({"track": "B4", "arm": "autogen", "result": {"pss_bytes": 580_000_000, "latency_ns": 726_000_000}}),
+            json.dumps({"track": "B5A", "arm": "aios", "result": {"fixture_prefix_hits": 101, "fixture_requests": 128, "prefix_cache_hit_rate": 101 / 128, "latency_ns": 101_000_000}}),
+            json.dumps({"track": "B5A", "arm": "langgraph", "result": {"latency_ns": 667_000_000}}),
+            json.dumps({"track": "B5A", "arm": "autogen", "result": {"latency_ns": 289_000_000}}),
+        ]) + "\n"
+        v3_f_runs = "\n".join([
+            json.dumps({"track": "B2", "arm": "aios", "result": {"latency_ns": 3_000_000_000, "psi_trigger_events": 10, "psi_freeze_ack_timeouts": 10, "psi_freeze_events": 0, "group_commit": {"records_committed": 32, "fsync_calls": 25, "fsyncs_saved": 7, "max_batch_size": 8}}}),
+            json.dumps({"track": "B2", "arm": "langgraph", "result": {"latency_ns": 5_500_000_000}}),
+            json.dumps({"track": "B2", "arm": "autogen", "result": {"latency_ns": 5_700_000_000}}),
+            json.dumps({"track": "B2", "arm": "asyncio", "result": {"latency_ns": 5_300_000_000}}),
+            *[json.dumps({"track": "B6", "arm": a, "result": {"ipc_wire_bytes": 8388672 if a == "A1" else 2248, "prefix_cache_hit_rate": 0.4 if a == "A5" else 0.55, "psi_freeze_events": 1 if a == "A4" else 0}}) for a in ("A0", "A1", "A2", "A3", "A4", "A5")],
+        ]) + "\n"
+        v3_idx = {
+            "local_gate": {"commit": v3_commit, "n3_160_p95_ms": 4.196, "n3_gate_ms": 5.0, "n6_matrix_sha256": "e" * 64},
+            "tianhuoyun_gate": {"commit": v3_commit, "n3_160_p95_ms": 26.648, "n3_gate_ms": 5.0, "n6_matrix_sha256": "f" * 64},
+            "freezer_followup_local_gates": [{"commit": v3_followup_commit, "n3_160_p95_ms": 6.820}, {"commit": v3_followup_commit, "n3_160_p95_ms": 7.281}],
+        }
+        v3_files = {
+            "evidence-index.json": _fixture_json_bytes(v3_idx),
+            "local-acceptance/N7/final_summary.json": _fixture_json_bytes(v3_loc_passed),
+            "local-acceptance/N2/phase3_metrics.json": _fixture_json_bytes(v3_loc_p3),
+            "local-acceptance/N2/phase2_kernel_gates.json": _fixture_json_bytes(fx["local_gates"]),
+            "local-acceptance/N3/n3_web_stress.json": _fixture_json_bytes(v3_loc_n3),
+            "tianhuoyun-acceptance/evidence/N7/final_summary.json": _fixture_json_bytes(v3_tgt_n7),
+            "tianhuoyun-acceptance/evidence/N2/phase2_kernel_gates.json": _fixture_json_bytes(fx["gates"]),
+            "tianhuoyun-acceptance/evidence/N3/n3_web_stress.json": _fixture_json_bytes(v3_tgt_n3),
+            "tianhuoyun-diagnostic/control.log": ("{'200': 160} {'p50': 15.0, 'p95': 20.0, 'p99': 21.0} {'connect_through_write': {'p95': 10.0}}\n" * 5).encode("utf-8"),
+            "tianhuoyun-diagnostic/probe/runs.jsonl": v3_diag_runs.encode("utf-8"),
+            "tianhuoyun-freezer-followup/probe/runs.jsonl": v3_f_runs.encode("utf-8"),
+            "local-freezer-followup-1/N7/final_summary.json": _fixture_json_bytes(_mutated(v3_loc_passed, "git", "git_commit", value=v3_followup_commit)),
+            "local-freezer-followup-2/N7/final_summary.json": _fixture_json_bytes(_mutated(v3_loc_passed, "git", "git_commit", value=v3_followup_commit)),
+            "same-host-a6/summary.json": _fixture_json_bytes(v3_a6),
+            "tianhuoyun-v0-a6/results/summary.json": _fixture_json_bytes(v3_v0_a6),
+        }
+        v3_sums = "".join(f"{hashlib.sha256(b).hexdigest()}  ./{k}\n" for k, b in sorted(v3_files.items())).encode("utf-8")
+        _write_package(v3_dir, {**v3_files, "SHA256SUMS": v3_sums})
+        v3_loaded = load_v3_bundle(v3_dir, qa=qa_failed, local=local_failed)
+        counted["value"] += 1
+        if v3_loaded["a6"]["reduction_pct"] != 25.0 or v3_loaded["b2"]["wal_records"] != 32:
+            problems.append(f"v3 bundle loaded unexpected values: {v3_loaded['a6']}")
+        counted["refused"] += 2
+        ctrl_orig = (v3_dir / "tianhuoyun-diagnostic/control.log").read_bytes()
+        try:
+            (v3_dir / "tianhuoyun-diagnostic/control.log").write_bytes(b"tampered\n")
+            try:
+                load_v3_bundle(v3_dir, qa=qa_failed, local=local_failed)
+                problems.append("v3 tampered file was not refused")
+            except BindingError as exc:
+                if "does not match its SHA256SUMS entry" not in str(exc):
+                    problems.append(f"v3 tampered error unexpected: {exc}")
+        finally:
+            (v3_dir / "tianhuoyun-diagnostic/control.log").write_bytes(ctrl_orig)
+        try:
+            load_v3_bundle(v3_dir, qa=_mutated(qa_failed, "hardware_fingerprint", "hostname", value="wrong.host"), local=local_failed)
+            problems.append("v3 mismatched qa hostname was not refused")
+        except BindingError as exc:
+            if "hostname disagrees with --qa" not in str(exc):
+                problems.append(f"v3 hostname error unexpected: {exc}")
+        out_v3_doc = tmp / "out_v3" / "report.md"
+        out_v3_figs = tmp / "out_v3" / "figures"
+        cli_v3 = [
+            *cli[: cli.index("--output")],
+            "--output", str(out_v3_doc),
+            "--figures-dest", str(out_v3_figs),
+            "--figures-dir", str(bench / "figures"),
+            *binding,
+            "--v3-bundle", str(v3_dir),
+        ]
+        code, out, err = run_cli([*cli_v3, "--write"])
+        v3_write_rep = json.loads(out) if code == 0 else {}
+        v3_doc_text = out_v3_doc.read_text(encoding="utf-8") if out_v3_doc.is_file() else ""
+        if (
+            code != 0
+            or v3_write_rep.get("v3", {}).get("status") != V3_BOUND
+            or "{{" in v3_doc_text
+            or "<!--" in v3_doc_text
+            or "表 5" not in v3_doc_text
+            or not CJK_MIN_CHARS <= v3_write_rep.get("prose_cjk", 0) <= CJK_MAX_CHARS
+        ):
+            problems.append(f"--write with --v3-bundle failed (code {code}): {err[-300:]}")
+        code, out, err = run_cli([*cli_v3, "--check"])
+        v3_rep = json.loads(out) if code == 0 else {}
+        if code != 0 or v3_rep.get("v3", {}).get("status") != V3_BOUND or v3_rep.get("document", {}).get("matches") is not True:
+            problems.append(f"--check with --v3-bundle failed (code {code}): {err[-300:]}")
         cli_ok = True
     return problems, {"counted": counted, "cli": cli_ok, "variant": variant}
 
@@ -6423,6 +6837,11 @@ def run_self_test(template_path: Path | None) -> int:
             "{{local_verdict.overall}}",
             "developer-machine evidence is cited without labelling",
         ),
+        (
+            "v3 field outside bound guard",
+            "{{v3.local.n3_p95_ms | fixed(3)}}",
+            "exists only when a verified v3 bundle is bound",
+        ),
     ]
     for label, text, needle in audit_cases:
         if needle not in audit_errors(text):
@@ -6449,6 +6868,10 @@ def run_self_test(template_path: Path | None) -> int:
     labelled = audit_template("开发机（非验收证据）：{{local.hardware_fingerprint.hostname}}")
     if any("developer-machine" in error for error in labelled["errors"]):
         print("Self-test failed: audit rejected a labelled developer-machine line", file=sys.stderr)
+        return 1
+    v3_guarded = audit_template("<!-- if v3.status == bound -->v3={{v3.commit | short_sha(7)}}<!-- /if -->")
+    if any("v3.commit" in error for error in v3_guarded["errors"]):
+        print(f"Self-test failed: audit rejected guarded v3 expression: {v3_guarded['errors']}", file=sys.stderr)
         return 1
 
     # Figures: collected, verified against the run's seal, installed and re-verified.
@@ -6995,6 +7418,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Same-commit paired F5 retest package, bound only beside --diagnostic-benchmark",
     )
     parser.add_argument(
+        "--v3-bundle",
+        type=Path,
+        help="Optional verified AIOS v3 evidence directory containing SHA256SUMS and evidence-index.json",
+    )
+    parser.add_argument(
         "--expect-target-platform",
         default=DEFAULT_TARGET_PLATFORM,
         help="Platform label the evidence must declare in provenance.target_platform (default: %(default)s)",
@@ -7073,6 +7501,7 @@ def main(argv: list[str] | None = None) -> int:
         local_acceptance: dict[str, Any] | None = None
         diagnostic: dict[str, Any] | None = None
         retest: dict[str, Any] | None = None
+        v3_bundle: dict[str, Any] | None = None
         benchmark_mode = BENCHMARK_DIAGNOSTIC if args.diagnostic_benchmark else BENCHMARK_OFFICIAL
         if args.qa is not None and (args.allow_n3_latency_only_fail or args.diagnostic_benchmark):
             acceptance = load_acceptance_package(acceptance_package_root(args.qa), qa)
@@ -7081,6 +7510,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.diagnostic_benchmark:
             diagnostic = load_diagnostic_benchmark(args.summary)
             retest = load_f5_retest(args.f5_retest)
+        if args.v3_bundle is not None:
+            v3_bundle = load_v3_bundle(args.v3_bundle, qa=qa, local=local)
 
         figure_entries: dict[str, dict[str, Any]] = {}
         figure_seal: Path | None = None
@@ -7106,6 +7537,7 @@ def main(argv: list[str] | None = None) -> int:
             benchmark_mode=benchmark_mode,
             diagnostic=diagnostic,
             retest=retest,
+            v3=v3_bundle,
         )
 
         # The band is measured on the bound text, where placeholder values have
@@ -7170,6 +7602,16 @@ def main(argv: list[str] | None = None) -> int:
         "developer_acceptance": _acceptance_summary(identity.get("developer_verdict")),
         "benchmark": identity.get("benchmark"),
         "retest": identity.get("retest"),
+        "v3": (
+            {
+                "status": V3_BOUND,
+                "commit": v3_bundle["commit"],
+                "followup_commit": v3_bundle["followup_commit"],
+                "manifest_entries": v3_bundle["manifest_entries"],
+            }
+            if v3_bundle is not None
+            else {"status": V3_NONE}
+        ),
         "tracks": _view_digest(identity["track_view"]),
         "figures": {
             "source": str(args.figures_dir) if args.figures_dir is not None else None,
