@@ -361,3 +361,155 @@ pub trait AgentFreezeHook: Send + Sync {
     fn thaw_agent(&self, agent: &str, timeout_ms: u64) -> Result<FreezeTransition, String>;
     fn freeze_state(&self, agent: &str) -> FreezeState;
 }
+
+/// Kernel PSI `POLLPRI` trigger configuration written to `<pressure>` trigger fds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PsiTriggerConfig {
+    pub some_stall_us: u64,
+    pub window_us: u64,
+    #[serde(default = "default_true")]
+    pub monitor_cpu: bool,
+    #[serde(default = "default_true")]
+    pub monitor_memory: bool,
+    #[serde(default)]
+    pub monitor_io: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+impl Default for PsiTriggerConfig {
+    fn default() -> Self {
+        Self {
+            some_stall_us: 25_000,
+            window_us: 500_000,
+            monitor_cpu: true,
+            monitor_memory: true,
+            monitor_io: false,
+        }
+    }
+}
+
+/// Kernel PSI `POLLPRI` wakeup event delivered without busy polling.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PsiTriggerEvent {
+    pub resource: String,
+    pub stall_us: u64,
+    pub window_us: u64,
+    pub level: PressureLevel,
+    pub triggered_at: f64,
+}
+
+/// Cgroup v2 `cpu.weight` mapping per [`PriorityClass`] (kernel range 1..=10000).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpuWeightPolicy {
+    pub interactive_weight: u32,
+    pub standard_weight: u32,
+    pub background_weight: u32,
+}
+
+impl Default for CpuWeightPolicy {
+    fn default() -> Self {
+        Self {
+            interactive_weight: 10_000,
+            standard_weight: 1_000,
+            background_weight: 1,
+        }
+    }
+}
+
+impl CpuWeightPolicy {
+    /// Returns the cgroup v2 `cpu.weight` value for the given priority class.
+    #[must_use]
+    pub const fn weight_for(self, class: PriorityClass) -> u32 {
+        match class {
+            PriorityClass::Interactive => self.interactive_weight,
+            PriorityClass::Standard => self.standard_weight,
+            PriorityClass::Background => self.background_weight,
+        }
+    }
+}
+
+/// Telemetry emitted by Group-Commit WAL batching in `aios-workflow`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GroupCommitStats {
+    pub batches: u64,
+    pub records_committed: u64,
+    pub fsync_calls: u64,
+    pub max_batch_size: u64,
+    pub fsyncs_saved: u64,
+}
+
+/// Live OS scheduler telemetry tick fed from `aios-scheduler` into `aios-harmony`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HarmonyFeedbackTick {
+    pub task_type: String,
+    pub pressure_level: PressureLevel,
+    pub urgent_p95_ms: f64,
+    pub slo_hit_rate: f64,
+    pub psi_freeze_events: u64,
+    pub oom_kills: u64,
+    pub group_commit_avg_batch: f64,
+    pub observed_at: f64,
+}
+
+/// CoW Zygote pool telemetry reported by `aios-worker`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZygotePoolStats {
+    pub ready_workers: u32,
+    pub busy_workers: u32,
+    pub cow_forks_total: u64,
+    pub cold_spawns_total: u64,
+    pub reclaimed_total: u64,
+}
+
+/// Native sealed `memfd` consumer verification receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextVerifyReport {
+    pub ctx_id: String,
+    pub sha256: String,
+    pub byte_len: u64,
+    pub sealed_flags: u32,
+    pub write_denied: bool,
+    pub reopened_ro_inode: bool,
+}
+
+/// Decoupled OS QoS hook allowing `aios-scheduler` to apply live `cpu.weight` and preemption.
+pub trait AgentQosHook: Send + Sync {
+    fn set_cpu_weight(&self, agent: &str, weight: u32) -> Result<(), String>;
+    fn preempt_background(&self, reason: &str) -> Result<u64, String>;
+    fn restore_background(&self) -> Result<u64, String>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v3_contract_defaults_and_roundtrip() {
+        let psi = PsiTriggerConfig::default();
+        assert_eq!(psi.some_stall_us, 25_000);
+        assert_eq!(psi.window_us, 500_000);
+
+        let weights = CpuWeightPolicy::default();
+        assert_eq!(weights.weight_for(PriorityClass::Interactive), 10_000);
+        assert_eq!(weights.weight_for(PriorityClass::Standard), 1_000);
+        assert_eq!(weights.weight_for(PriorityClass::Background), 1);
+
+        let tick = HarmonyFeedbackTick {
+            task_type: "urgent-qos".to_owned(),
+            pressure_level: PressureLevel::Elevated,
+            urgent_p95_ms: 18.5,
+            slo_hit_rate: 1.0,
+            psi_freeze_events: 2,
+            oom_kills: 0,
+            group_commit_avg_batch: 8.0,
+            observed_at: 1_700_000_000.0,
+        };
+        let encoded = serde_json::to_string(&tick).expect("serialize tick");
+        let decoded: HarmonyFeedbackTick =
+            serde_json::from_str(&encoded).expect("deserialize tick");
+        assert_eq!(decoded, tick);
+    }
+}
