@@ -41,6 +41,8 @@ use parking_lot::Mutex;
 use serde_json::Value;
 
 use crate::client::ResidentClient;
+#[cfg(target_os = "linux")]
+use crate::zygote::Controller as ZygoteController;
 
 /// Default heartbeat period; matches `WorkerSupervisor(heartbeat_interval=2.0)`.
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
@@ -248,6 +250,8 @@ pub struct ResidentWorker {
     process: Mutex<Option<ResidentProcess>>,
     manager: Option<Arc<CgroupManager>>,
     sandbox_policy: Option<SandboxPolicy>,
+    #[cfg(target_os = "linux")]
+    zygote: Option<Arc<ZygoteController>>,
     heartbeat: Mutex<Option<HeartbeatTask>>,
     initialized: AtomicBool,
 }
@@ -289,6 +293,8 @@ impl ResidentWorker {
             process: Mutex::new(None),
             manager,
             sandbox_policy,
+            #[cfg(target_os = "linux")]
+            zygote: None,
             heartbeat: Mutex::new(None),
             initialized: AtomicBool::new(false),
         }
@@ -609,6 +615,24 @@ impl ResidentWorker {
             let group = manager
                 .create_attempt(&self.agent, "resident", limits)
                 .map_err(|error| self.spawn_error(io::Error::other(error)))?;
+            #[cfg(target_os = "linux")]
+            if let Some(zygote) = &self.zygote {
+                return match zygote.spawn(group.path(), socket_path) {
+                    Ok(pid) => Ok(ResidentProcess {
+                        pid,
+                        child: None,
+                        group: Some(group),
+                        exit: None,
+                        zygote: Some(Arc::clone(zygote)),
+                    }),
+                    Err(error) => {
+                        let _ = group.kill();
+                        let _ = group.remove();
+                        let _ = std::fs::remove_file(socket_path);
+                        Err(self.spawn_error(error))
+                    }
+                };
+            }
             let specification = aios_cgroup::SpawnSpec {
                 program: self.worker_binary.clone(),
                 args: vec!["--listen".into(), socket_path.as_os_str().to_owned()],
@@ -631,6 +655,8 @@ impl ResidentWorker {
                 child: spawned.child,
                 group: Some(group),
                 exit: None,
+                #[cfg(target_os = "linux")]
+                zygote: None,
             });
         }
 
@@ -888,6 +914,10 @@ pub struct WorkerSupervisor {
     manager: Option<Arc<CgroupManager>>,
     sandbox_policy: Option<SandboxPolicy>,
     runtime: tokio::runtime::Runtime,
+    #[cfg(target_os = "linux")]
+    zygote: Option<Arc<ZygoteController>>,
+    #[cfg(target_os = "linux")]
+    owns_zygote_manager: bool,
     workers: parking_lot::RwLock<HashMap<String, Arc<ResidentWorker>>>,
 }
 
@@ -911,6 +941,20 @@ impl WorkerSupervisor {
     /// when the configured binary does not exist, or [`SupervisorError::Io`]
     /// when the tokio runtime cannot be created.
     pub fn new(config: SupervisorConfig) -> Result<Self, SupervisorError> {
+        #[cfg(target_os = "linux")]
+        if zygote_enabled() {
+            let root = std::env::var_os("AIOS_ZYGOTE_CGROUP_ROOT").ok_or_else(|| {
+                io::Error::other("AIOS_ZYGOTE=1 requires AIOS_ZYGOTE_CGROUP_ROOT")
+            })?;
+            let manager = CgroupManager::new(Some(root.into()), true).map_err(io::Error::other)?;
+            let mut supervisor = Self::build(
+                config,
+                Some(Arc::new(manager)),
+                Some(SandboxPolicy::default()),
+            )?;
+            supervisor.owns_zygote_manager = true;
+            return Ok(supervisor);
+        }
         Self::build(config, None, None)
     }
 
@@ -939,11 +983,32 @@ impl WorkerSupervisor {
             .thread_name("aios-worker-supervisor")
             .enable_time()
             .build()?;
+        #[cfg(target_os = "linux")]
+        let zygote = if zygote_enabled() {
+            let root = manager
+                .as_ref()
+                .and_then(|manager| manager.root())
+                .ok_or_else(|| {
+                    io::Error::other("AIOS_ZYGOTE=1 requires a delegated cgroup v2 root")
+                })?;
+            Some(Arc::new(ZygoteController::start(
+                &config.worker_binary,
+                root,
+                &config.backend,
+                sandbox_policy.as_ref(),
+            )?))
+        } else {
+            None
+        };
         Ok(Self {
             config,
             manager,
             sandbox_policy,
             runtime,
+            #[cfg(target_os = "linux")]
+            zygote,
+            #[cfg(target_os = "linux")]
+            owns_zygote_manager: false,
             workers: parking_lot::RwLock::new(HashMap::new()),
         })
     }
@@ -958,12 +1023,19 @@ impl WorkerSupervisor {
         let worker = registered.unwrap_or_else(|| {
             let mut workers = self.workers.write();
             Arc::clone(workers.entry(agent.to_owned()).or_insert_with(|| {
-                Arc::new(ResidentWorker::new(
+                let worker = ResidentWorker::new(
                     agent,
                     &self.config,
                     self.manager.clone(),
                     self.sandbox_policy.clone(),
-                ))
+                );
+                #[cfg(target_os = "linux")]
+                let worker = {
+                    let mut worker = worker;
+                    worker.zygote = self.zygote.clone();
+                    worker
+                };
+                Arc::new(worker)
             }))
         });
         if let Err(error) = worker.start(self.runtime.handle(), self.config.heartbeat_interval) {
@@ -1039,9 +1111,25 @@ impl WorkerSupervisor {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn zygote_enabled() -> bool {
+    std::env::var_os("AIOS_ZYGOTE").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
 impl Drop for WorkerSupervisor {
     fn drop(&mut self) {
         self.stop_all();
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(zygote) = self.zygote.take() {
+                zygote.close();
+            }
+            if self.owns_zygote_manager {
+                if let Some(Err(error)) = self.manager.as_ref().map(|manager| manager.close()) {
+                    tracing::warn!(%error, "zygote supervisor cgroup cleanup failed");
+                }
+            }
+        }
     }
 }
 
@@ -1051,6 +1139,8 @@ struct ResidentProcess {
     child: Option<Child>,
     group: Option<AttemptGroup>,
     exit: Option<i32>,
+    #[cfg(target_os = "linux")]
+    zygote: Option<Arc<ZygoteController>>,
 }
 
 impl ResidentProcess {
@@ -1060,11 +1150,18 @@ impl ResidentProcess {
             child: Some(child),
             group: None,
             exit: None,
+            #[cfg(target_os = "linux")]
+            zygote: None,
         }
     }
 
     fn try_wait(&mut self) -> io::Result<Option<i32>> {
         if self.exit.is_none() {
+            #[cfg(target_os = "linux")]
+            if let Some(zygote) = &self.zygote {
+                self.exit = zygote.poll(self.pid)?;
+                return Ok(self.exit);
+            }
             self.exit = if let Some(child) = self.child.as_mut() {
                 child.try_wait()?.map(exit_code)
             } else {
@@ -1096,6 +1193,17 @@ impl ResidentProcess {
     }
 
     fn terminate(&mut self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.zygote.is_some() {
+            // The template owns waitpid. If its control channel is interrupted,
+            // the worker's kernel cgroup is still authoritative for cleanup.
+            if let Some(group) = &self.group {
+                group.remove().map_err(io::Error::other)?;
+                self.group = None;
+            }
+            let _ = self.try_wait();
+            return Ok(());
+        }
         if self.try_wait()?.is_none() {
             self.kill()?;
             if self.wait(KILL_GRACE)?.is_none() {
@@ -1113,7 +1221,12 @@ impl ResidentProcess {
     }
 
     fn reclaim(&mut self) -> io::Result<()> {
-        let _ = self.wait(SHUTDOWN_GRACE)?;
+        let waited = self.wait(SHUTDOWN_GRACE);
+        #[cfg(target_os = "linux")]
+        if self.zygote.is_some() {
+            return self.terminate();
+        }
+        waited?;
         self.terminate()
     }
 }

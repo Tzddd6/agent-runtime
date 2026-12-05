@@ -1,6 +1,7 @@
 """Measure model-service streaming against a deterministic loopback provider."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Lock, Thread
 import json
@@ -71,7 +72,7 @@ def _fixture_messages(name):
     return [{"role": "system", "content": PREFIX + f"Tenant {tenant}."}, {"role": "user", "content": name}]
 
 
-def _native_call(client, name, released):
+def _native_call(client, name, released, profiles, prefix_affinity):
     messages = _fixture_messages(name)
     token_event = []
 
@@ -80,6 +81,8 @@ def _native_call(client, name, released):
             token_event.append(time.perf_counter_ns())
 
     request = {"model": MODEL, "messages": messages, "stream": True, "temperature": 0.0, "max_new_tokens": 8}
+    if profiles:
+        request.update(routing_profiles=profiles, prefix_affinity=prefix_affinity)
     reply = json.loads(client.request("complete", json.dumps(request), on_delta, 20))
     if reply.get("status_code") != 200 or reply.get("response_message") != ANSWER or not token_event:
         raise RuntimeError("Model service did not return the expected streamed completion")
@@ -106,52 +109,61 @@ def _http_call(client, endpoint, name, released):
     return {"ttft_ns": first_token - released, "completion_ns": time.perf_counter_ns() - released}
 
 
-def measure(runtime, requested_parallel, binary):
+def measure(runtime, requested_parallel, binary, *, sharded=True, prefix_affinity=True):
     preload(runtime)
     names = [f"query-{index:03}" for index in range(requested_parallel)]
-    with Fixture() as fixture:
-        listening = Thread(target=fixture.serve_forever, daemon=True)
-        listening.start()
-        endpoint = f"http://127.0.0.1:{fixture.server_port}/v1"
-        try:
-            if runtime == "aios":
-                from _aios_native import ModelServiceClient
+    with ExitStack() as stack:
+        fixtures = [stack.enter_context(Fixture()) for _ in range(4 if sharded else 1)]
+        endpoints = [f"http://127.0.0.1:{fixture.server_port}/v1" for fixture in fixtures]
+        for fixture in fixtures:
+            listener = Thread(target=fixture.serve_forever, args=(0.05,), daemon=True)
+            listener.start()
+            stack.callback(listener.join)
+            stack.callback(fixture.shutdown)
+        if runtime == "aios":
+            from _aios_native import ModelServiceClient
 
-                client = ModelServiceClient(binary)
-                try:
-                    client.save_profile({
-                        "id": "fixture", "provider": "vllm", "label": "Offline benchmark provider",
-                        "base_url": endpoint, "model": MODEL, "key": "synthetic-loopback-key",
-                    })
-                    client.request("select", '{"id":"fixture"}')
-                    with ThreadPoolExecutor(max_workers=requested_parallel) as pool:
-                        released = time.perf_counter_ns()
-                        samples = list(pool.map(lambda name: _native_call(client, name, released), names))
-                        pss = tree_pss([process_cgroup("self")])
-                finally:
-                    client.close()
-            else:
-                import httpx
+            client = ModelServiceClient(binary)
+            stack.callback(client.close)
+            profiles = [f"fixture-{index}" if sharded else "fixture" for index in range(len(fixtures))]
+            for profile, endpoint in zip(profiles, endpoints, strict=True):
+                client.save_profile({
+                    "id": profile, "provider": "vllm", "label": "Offline benchmark provider",
+                    "base_url": endpoint, "model": MODEL, "key": "synthetic-loopback-key",
+                })
+            client.request("select", json.dumps({"id": profiles[0]}))
+            with ThreadPoolExecutor(max_workers=requested_parallel) as pool:
+                released = time.perf_counter_ns()
+                samples = list(pool.map(lambda name: _native_call(
+                    client, name, released, profiles if sharded else [], prefix_affinity,
+                ), names))
+                pss = tree_pss([process_cgroup("self")])
+        else:
+            import httpx
 
-                limits = httpx.Limits(max_connections=requested_parallel, max_keepalive_connections=requested_parallel)
-                with httpx.Client(limits=limits, timeout=20.0, trust_env=False) as client:
-                    released = time.perf_counter_ns()
-                    samples = list(batch(runtime, names, lambda name: _http_call(
-                        client, endpoint + "/chat/completions", name, released
-                    ), max_parallel=requested_parallel).values())
-                    pss = tree_pss([process_cgroup("self")])
-        finally:
-            fixture.shutdown()
-            listening.join()
-        if fixture.requests != requested_parallel or len(samples) != requested_parallel:
+            limits = httpx.Limits(max_connections=requested_parallel, max_keepalive_connections=requested_parallel)
+            with httpx.Client(limits=limits, timeout=20.0, trust_env=False) as client:
+                def execute(name):
+                    index = int(name.rsplit("-", 1)[-1])
+                    shard = (index + index // 8) % len(endpoints)
+                    return _http_call(client, endpoints[shard] + "/chat/completions", name, released)
+
+                released = time.perf_counter_ns()
+                samples = list(batch(runtime, names, execute, max_parallel=requested_parallel).values())
+                pss = tree_pss([process_cgroup("self")])
+        requests = sum(fixture.requests for fixture in fixtures)
+        hits = sum(fixture.hits for fixture in fixtures)
+        if requests != requested_parallel or len(samples) != requested_parallel:
             raise RuntimeError("Loopback provider and caller counts differ")
         ttft = [sample["ttft_ns"] for sample in samples]
         return {
             "latency_ns": statistics.median(ttft),
             "samples": samples,
-            "fixture_requests": fixture.requests,
-            "fixture_prefix_hits": fixture.hits,
-            "fixture_max_active": fixture.max_active,
+            "fixture_requests": requests,
+            "fixture_prefix_hits": hits,
+            "prefix_cache_hit_rate": hits / requests,
+            "fixture_shards": [{"requests": fixture.requests, "hits": fixture.hits,
+                                "max_active": fixture.max_active} for fixture in fixtures],
             "provider": "deterministic loopback SSE fixture; no remote API or model token evidence",
             **pss,
         }

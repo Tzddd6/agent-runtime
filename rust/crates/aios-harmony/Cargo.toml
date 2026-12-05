@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+aios-proto = { path = "../aios-proto" }
 parking_lot.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

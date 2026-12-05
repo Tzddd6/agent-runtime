@@ -46,3 +46,11 @@ benchmarks_v2/.bench-venv/bin/python -B benchmarks_v2/seal_results.py benchmarks
 补充的生产路径 F5 验证通过 `verify_daemon_recovery.py` 在本地模型 fixture 的第二次请求期间终止真实 `aiosd`，记录同一委派 cgroup 根上的可恢复性。该探针与 workflow host 的 ABBA 数据分开存放。
 
 B4 可另外使用 `--context-reference state-message`，对照 LangGraph 全载荷 SQLite checkpoint 和 AutoGen 主题广播。它使用单独的参数键，历史 process-payload 数据保持原有口径。候选产物提供 NativeContextStore share 和 NativeContextReceiver 入口后，可以用 `--context-transport sealed-arena` 实测进程间 sealed fd 传递及映射字节。
+
+### V3 评测
+
+为 V3 产物目录额外复制 `aios-psi-preempt`，使用 `--v3 --tag final_v3 --tracks B1 B2 B3 B4 B5A B6`。正式评测还需提供同一提交的 `--tianhuoyun-evidence`。B2 各臂使用相同的急件和后台工作、预热步骤、两核亲和性与 cgroup 上限。AIOS 启用优先级权重和 PSI 抢占，结果记录实际冻结次数、SLO 命中率、后台吞吐、WAL 合批和整批确认时间。
+
+B4 在原生 Rust 读者持有已验证映射时读取 Tree PSS。B5A 的四个 loopback fixture 各自维护前缀缓存，命中率来自实际请求计数。B6 A0–A5 使用同一套扇出、流式请求、原生执行和急件负载，每条 ABBA 只切换一个机制。A6 单独报告 cgroup v2 一次性执行开销。
+
+同机演进对比使用 `analyze.py <final_v3> --compare <baseline_v0>/summary.json`。主机标识摘要、内核/OS、包版本和测量上限必须相同。只有参数与配对均一致且完成全部计量块的数据进入对比。历史 B2 和单 shard B5A 使用各自的测量口径。

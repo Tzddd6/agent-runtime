@@ -122,7 +122,13 @@ def make_plan(args):
                 yield "B1", {"agents": count}, ("aios", comparator)
     if "B2" in tracks:
         for comparator in ("langgraph", "autogen", "asyncio"):
-            yield "B2", {"urgent": 16, "background": 2, "slo_ms": 200}, ("aios", comparator)
+            parameters = {"urgent": 16, "background": 2, "slo_ms": 200}
+            if args.v3:
+                from noise_neighbors import V3_CHECKSUM_ROUNDS, V3_SHARED_CPUS
+
+                parameters.update(load_protocol="prewarmed-nested-cgroup", common_logical_cpus=V3_SHARED_CPUS,
+                                  checksum_rounds=V3_CHECKSUM_ROUNDS)
+            yield "B2", parameters, ("aios", comparator)
     if "B3" in tracks:
         for fault in ("F1", "F2", "F3", "F4", "F5"):
             for comparator in ("langgraph", "autogen", "ray"):
@@ -138,8 +144,14 @@ def make_plan(args):
     if "B5A" in tracks:
         for concurrent in (32, 64, 128):
             for comparator in ("langgraph", "autogen"):
-                yield "B5A", {"concurrency": concurrent}, ("aios", comparator)
+                parameters = {"concurrency": concurrent}
+                if args.v3:
+                    parameters["fixture_shards"] = 4
+                yield "B5A", parameters, ("aios", comparator)
     if "B6" in tracks:
+        if args.v3:
+            for disabled in ("A1", "A2", "A3", "A4", "A5"):
+                yield "B6", {"ablation": disabled}, ("A0", disabled)
         yield "B6", {"agents": 1, "ablation": "A6"}, ("aios", "python")
 
 
@@ -171,6 +183,7 @@ def sample(root, run_id, track, parameter, arm, args):
         OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", PYTHONHASHSEED="0", PYTHONNOUSERSITE="1",
         AIOS_BENCH_SAMPLE=run_id, AIOS_BENCH_SOURCE=str(args.source), AIOS_BENCH_CONTEXT=args.context_transport,
         AIOS_BENCH_V0_COMPAT="1" if args.v0_compat else "0",
+        AIOS_BENCH_V3="1" if args.v3 else "0",
     )
     with TemporaryDirectory(prefix="aios-bench-data-", dir=args.scratch) as scratch:
         environment["TMPDIR"] = scratch
@@ -182,7 +195,7 @@ def sample(root, run_id, track, parameter, arm, args):
         try:
             stdout, metadata = run_isolated(
                 root, run_id, command, environment, args.timeout, args.memory_mib * 2**20, args.pids_max,
-                cpu_milli=2000 if track == "B2" else None,
+                cpu_milli=2000 if track == "B2" or (track == "B6" and parameter["ablation"] != "A6") else None,
             )
         finally:
             if arm == "docker":
@@ -210,20 +223,26 @@ def _sample_main(argv):
         raise RuntimeError("Missing cgroup enrollment gate")
     track, arm, params, artifacts, docker_image = argv
     parameters = json.loads(params)
+    artifacts = Path(artifacts)
+    v3 = os.environ.get("AIOS_BENCH_V3") == "1"
     match track:
         case "B1":
-            result = measure(arm, parameters["agents"], Path(artifacts) / "aios-worker", docker_image)
+            result = measure(arm, parameters["agents"], artifacts / "aios-worker", docker_image)
         case "B2":
             from noise_neighbors import measure as noise
 
-            result = noise(arm)
+            result = noise(arm, artifacts / "aios-psi-preempt" if v3 else None)
         case "B3":
             from fault_matrix import measure as faults
 
             result = faults(arm, parameters["fault"])
         case "B4":
-            if arm == "aios" and os.environ.get("AIOS_BENCH_CONTEXT") == "sealed-arena":
+            if arm == "aios" and v3:
                 from arena_fanout import measure as arena
+
+                result = arena(parameters["consumers"], parameters["bytes"], artifacts / "aios-worker")
+            elif arm == "aios" and os.environ.get("AIOS_BENCH_CONTEXT") == "sealed-arena":
+                from arena_fanout import measure_python as arena
 
                 result = arena(parameters["consumers"], parameters["bytes"])
             elif arm != "aios" and parameters.get("reference_delivery") == "state-message":
@@ -237,11 +256,18 @@ def _sample_main(argv):
         case "B5A":
             from stream_latency import measure as stream
 
-            result = stream(arm, parameters["concurrency"], Path(artifacts) / "aios-model-service")
+            result = stream(arm, parameters["concurrency"], artifacts / "aios-model-service", sharded=v3)
         case "B6":
-            from single_overhead import measure as overhead
+            if parameters["ablation"] == "A6":
+                from single_overhead import measure as overhead
 
-            result = overhead(arm, Path(artifacts))
+                result = overhead(arm, artifacts)
+                if v3 and arm == "aios" and result["native_enforcement"] != "cgroup_v2":
+                    raise RuntimeError("A6 requires actual cgroup v2 enforcement")
+            else:
+                from ablation_suite import measure as ablation
+
+                result = ablation(arm, artifacts)
         case _:
             raise ValueError(f"Unknown workload {track}")
     print(json.dumps(result, ensure_ascii=False, allow_nan=False), flush=True)
@@ -250,6 +276,7 @@ def _sample_main(argv):
 def _parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--v0-compat", action="store_true", help="Tag the 74c2902 release baseline")
+    parser.add_argument("--v3", action="store_true", help="Measure native v3 transport, QoS, routing and full ablations")
     parser.add_argument("--tag", required=True)
     parser.add_argument("--source", type=Path, required=True, help="Isolated source tree")
     parser.add_argument("--artifacts", type=Path, required=True, help="Binaries and importable _aios_native.so")
@@ -276,6 +303,11 @@ def _parse_args():
         parser.error("baseline_v0 requires v0 compatibility, the full density matrix and 10+2 ABBA blocks")
     if args.v0_compat and args.context_transport == "sealed-arena":
         parser.error("74c2902 does not provide the sealed arena transport")
+    if args.v0_compat and args.v3:
+        parser.error("--v3 requires v3 artifacts and cannot be combined with --v0-compat")
+    if args.tag == "final_v3" and (not args.v3 or args.repeats < 10 or args.warmup < 2 or args.density
+                                  or set(args.tracks) != {"B1", "B2", "B3", "B4", "B5A", "B6"}):
+        parser.error("final_v3 requires --v3, all offline tracks, the full density matrix and 10+2 ABBA blocks")
     args.source = args.source.resolve(strict=True)
     args.artifacts = args.artifacts.resolve(strict=True)
     return args
@@ -285,6 +317,8 @@ def _provenance(args):
     from fault_matrix import BRANCHES
 
     binary_names = ("aiosd", "aios-worker", "aios-model-service", "_aios_native.so")
+    if args.v3:
+        binary_names += ("aios-psi-preempt",)
     binaries = {name: sha256(args.artifacts / name) for name in binary_names}
     manifest_digest = sha256(args.source / "FILES.sha256")
     if args.v0_compat and manifest_digest != BASELINE_MANIFEST_SHA256:
@@ -310,13 +344,14 @@ def _provenance(args):
         "docker_image": args.docker_image,
         "docker_image_id": docker.stdout.strip() if docker.returncode == 0 else None,
         "hostname": platform.node(),
+        "machine_id_sha256": sha256(Path("/etc/machine-id")),
         "repeats_abba": args.repeats,
         "warmup_abba": args.warmup,
         "sample_memory_ceiling_bytes": args.memory_mib * 2**20,
         "sample_pids_ceiling": args.pids_max,
         "b2_cpu_milli_ceiling": 2000,
         "b3_f5_native_replayable_tasks": [] if args.v0_compat else BRANCHES,
-        "b4_context_transport": args.context_transport,
+        "b4_context_transport": "native-worker-sealed-arena" if args.v3 else args.context_transport,
         "b4_reference_delivery": args.context_reference,
         "platform_role": "developer_measurement",
         **target_evidence,
@@ -326,7 +361,8 @@ def _provenance(args):
             "B4": "Payload argument bytes are distinct from measured IPC wire bytes.",
             "B5A": "Loopback provider measures streaming and fixture cache observations.",
             "B5B": "Paid provider track is separate and has no implementation in this offline runner.",
-            "B6": "Only the v0 single-participant A6 path is implemented.",
+            "B6": ("A0 versus one disabled mechanism per pair, plus isolated one-shot A6." if args.v3
+                   else "Single-participant A6 path."),
         },
     }
 

@@ -255,3 +255,50 @@ async fn interrupted_replayable_node_reuses_committed_predecessor() {
     assert_eq!(report.results["effect"], json!("committed"));
     assert_eq!(report.results["pure"], json!("recomputed"));
 }
+
+#[tokio::test]
+async fn ready_wave_shares_one_sync_and_enters_handlers_with_durable_leases() {
+    let dir = tempdir().unwrap();
+    let engine = NativeWorkflowEngine::new(
+        DRFAdmissionController::default(),
+        Arc::new(AtomicBool::new(true)),
+        Some(dir.path().into()),
+    )
+    .unwrap();
+    let workflow = "durable_wave";
+    let records = 4;
+    let tasks: Vec<_> = (0..records)
+        .map(|i| DagNodeSpec::new(format!("task_{i}")))
+        .collect();
+    let checkpoint = engine.checkpoint_store().clone();
+    let reached = Arc::new(tokio::sync::Barrier::new(records));
+    let report = engine
+        .run_workflow(
+            workflow,
+            tasks,
+            WorkflowRunOptions::default(),
+            Arc::new({
+                let reached = Arc::clone(&reached);
+                move |_: DagNodeSpec, _: BTreeMap<String, Value>, _: u32| -> TaskFuture {
+                    let reached = Arc::clone(&reached);
+                    let checkpoint = checkpoint.clone();
+                    Box::pin(async move {
+                        let snapshot = checkpoint.load_checkpoint(workflow)?.unwrap();
+                        assert_eq!(
+                            snapshot.states.values().filter(|s| *s == "running").count(),
+                            records
+                        );
+                        reached.wait().await;
+                        Ok(Value::Null)
+                    })
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(report.states.values().all(|state| state == "succeeded"));
+    let stats = engine.checkpoint_store().group_commit_stats();
+    assert_eq!(stats.records_committed, 2 * records as u64);
+    assert!(stats.max_batch_size >= records as u64);
+    assert!(stats.fsyncs_saved >= (records - 1) as u64);
+}

@@ -4,6 +4,7 @@
 
 mod assets;
 pub mod engineering;
+mod fast_status;
 
 use aios_model_service::client::CancelHandle;
 use arc_swap::ArcSwap;
@@ -12,7 +13,6 @@ use axum::{
     extract::{Request, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
     response::{sse::Event, Response, Sse},
-    serve::ListenerExt,
     Router,
 };
 use parking_lot::{Condvar, Mutex};
@@ -21,7 +21,6 @@ use std::{
     convert::Infallible,
     future::IntoFuture,
     io,
-    net::Ipv4Addr,
     sync::Arc,
     thread::{self, JoinHandle},
     time::Duration,
@@ -32,7 +31,6 @@ use tokio_stream::wrappers::ReceiverStream;
 
 const JSON: &str = "application/json; charset=utf-8";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
-const LISTEN_BACKLOG: u32 = 1024;
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(250);
 const JOB_EVENTS_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -127,6 +125,7 @@ pub trait Backend: Send + Sync + 'static {
 struct Snapshots {
     console: Option<Reply>,
     kernel: Reply,
+    fast: fast_status::FastStatusFrame,
 }
 
 impl Snapshots {
@@ -134,7 +133,12 @@ impl Snapshots {
         let kernel = backend.dispatch("GET", "/core/status", Value::Null);
         let console =
             (mode == Mode::Console).then(|| backend.dispatch("GET", "/api/status", Value::Null));
-        Self { console, kernel }
+        let fast = fast_status::FastStatusFrame::encode(console.as_ref(), &kernel);
+        Self {
+            console,
+            kernel,
+            fast,
+        }
     }
 }
 
@@ -155,36 +159,64 @@ pub struct Server {
 }
 
 impl Server {
+    /// Create the web runtime. Daemons can share its handle with other services.
+    pub fn runtime() -> io::Result<tokio::runtime::Runtime> {
+        let default_workers = thread::available_parallelism()
+            .map(|n| n.get().clamp(4, 16))
+            .unwrap_or(4);
+        let workers = std::env::var("AIOS_WEB_WORKERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|n| n.clamp(1, 32))
+            .unwrap_or(default_workers);
+        tokio::runtime::Builder::new_multi_thread()
+            .thread_name("aios-runtime")
+            .worker_threads(workers)
+            .enable_all()
+            .build()
+    }
+
+    /// Start a standalone server for callers such as the Python facade.
     pub fn start(
         port: u16,
         mode: Mode,
         csrf: String,
         backend: Arc<dyn Backend>,
-    ) -> Result<Self, io::Error> {
-        let default_workers = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(4, 16))
-            .unwrap_or(4);
-        let worker_threads = std::env::var("AIOS_WEB_WORKERS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .map(|n| n.clamp(1, 32))
-            .unwrap_or(default_workers);
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(worker_threads)
-            .enable_all()
-            .build()?;
-        let listener = {
-            let _runtime = runtime.enter();
-            let socket = tokio::net::TcpSocket::new_v4()?;
-            #[cfg(unix)]
-            socket.set_reuseaddr(true)?;
-            socket.bind((Ipv4Addr::LOCALHOST, port).into())?;
-            socket.listen(LISTEN_BACKLOG)?
-        };
-        let port = listener.local_addr()?.port();
-        let listener = listener.tap_io(|stream| {
-            let _ = stream.set_nodelay(true);
-        });
+    ) -> io::Result<Self> {
+        let runtime = Self::runtime()?;
+        let mut server = Self::start_on(runtime.handle(), port, mode, csrf, backend)?;
+        let completion = server.completion.clone();
+        let thread = thread::Builder::new()
+            .name("aios-axum-owner".into())
+            .spawn(move || {
+                let (lock, ready) = &*completion;
+                {
+                    let mut done = lock.lock();
+                    while !*done {
+                        ready.wait(&mut done);
+                    }
+                }
+                runtime.shutdown_timeout(HTTP_TIMEOUT);
+            })?;
+        *server.thread.get_mut() = Some(thread);
+        Ok(server)
+    }
+
+    /// Start listeners and snapshot refresh on a caller-owned Tokio runtime.
+    pub fn start_on(
+        runtime: &tokio::runtime::Handle,
+        port: u16,
+        mode: Mode,
+        csrf: String,
+        backend: Arc<dyn Backend>,
+    ) -> io::Result<Self> {
+        let shards = thread::available_parallelism().map_or(1, |n| n.get().min(16));
+        let listeners = fast_status::bind(port, shards)?;
+        let port = listeners
+            .first()
+            .ok_or_else(|| io::Error::other("no HTTP listener"))?
+            .local_addr()?
+            .port();
         let snapshots = ArcSwap::from_pointee(Snapshots::collect(backend.as_ref(), mode));
         if mode == Mode::Console {
             assets::preload();
@@ -197,38 +229,34 @@ impl Server {
             snapshots,
             refresh: Notify::new(),
         });
+        let listener = {
+            let _runtime = runtime.enter();
+            fast_status::FastListener::start(listeners, state.clone())?
+        };
         let (stop, mut stopped) = watch::channel(false);
-        let mut shutdown = stopped.clone();
         let completion = Arc::new((Mutex::new(false), Condvar::new()));
-        let finished = completion.clone();
-        let thread = thread::Builder::new()
-            .name("aios-axum".into())
-            .spawn(move || {
-                runtime.block_on(async {
-                    let refresh = tokio::spawn(update_snapshots(state.clone(), stopped.clone()));
-                    let router = Router::new().fallback(handle).with_state(state);
-                    let serving =
-                        axum::serve(listener, router).with_graceful_shutdown(async move {
-                            let _ = shutdown.wait_for(|stop| *stop).await;
-                        });
-                    let mut serving = std::pin::pin!(serving.into_future());
-                    tokio::select! {
-                        _ = &mut serving => {},
-                        _ = stopped.wait_for(|stop| *stop) => {
-                            let _ = tokio::time::timeout(HTTP_TIMEOUT, &mut serving).await;
-                        }
-                    }
-                    refresh.abort();
-                });
-                runtime.shutdown_timeout(HTTP_TIMEOUT);
-                let (lock, ready) = &*finished;
-                *lock.lock() = true;
-                ready.notify_all();
-            })?;
+        let finished = SignalFinished(completion.clone());
+        runtime.spawn(async move {
+            let _finished = finished;
+            let refresh = tokio::spawn(update_snapshots(state.clone(), stopped.clone()));
+            let router = Router::new().fallback(handle).with_state(state.clone());
+            let mut shutdown = stopped.clone();
+            let serving = axum::serve(listener, router).with_graceful_shutdown(async move {
+                let _ = shutdown.wait_for(|stop| *stop).await;
+            });
+            let mut serving = std::pin::pin!(serving.into_future());
+            tokio::select! {
+                _ = &mut serving => {},
+                _ = async { let _ = stopped.wait_for(|stop| *stop).await; } => {
+                    let _ = tokio::time::timeout(HTTP_TIMEOUT, &mut serving).await;
+                }
+            }
+            refresh.abort();
+        });
         Ok(Self {
             port,
             stop,
-            thread: Mutex::new(Some(thread)),
+            thread: Mutex::new(None),
             completion,
         })
     }
@@ -252,7 +280,23 @@ impl Server {
         let thread = self.thread.lock().take();
         if let Some(thread) = thread {
             let _ = thread.join();
+        } else {
+            let (lock, ready) = &*self.completion;
+            let mut done = lock.lock();
+            while !*done {
+                ready.wait(&mut done);
+            }
         }
+    }
+}
+
+struct SignalFinished(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for SignalFinished {
+    fn drop(&mut self) {
+        let (lock, ready) = &*self.0;
+        *lock.lock() = true;
+        ready.notify_all();
     }
 }
 
@@ -298,31 +342,30 @@ async fn handle(State(state): State<Arc<HttpState>>, request: Request) -> Respon
     response
 }
 
-fn local_host<'a>(headers: &'a HeaderMap, port: &str) -> Option<&'a str> {
-    let host = headers.get(header::HOST)?.to_str().ok()?;
-    let (addr, value) = host.rsplit_once(':')?;
-    if (addr == "127.0.0.1" || addr.eq_ignore_ascii_case("localhost")) && value == port {
-        Some(host)
-    } else {
-        None
-    }
+fn is_local_host(host: &str, port: &str) -> bool {
+    host.rsplit_once(':').is_some_and(|(addr, value)| {
+        (addr == "127.0.0.1" || addr.eq_ignore_ascii_case("localhost")) && value == port
+    })
 }
 
-fn same_origin(origin: &HeaderValue, host: &str) -> bool {
+fn is_same_origin(origin: &str, host: &str) -> bool {
     origin
-        .to_str()
-        .ok()
-        .and_then(|value| value.strip_prefix("http://"))
+        .strip_prefix("http://")
         .is_some_and(|value| value.eq_ignore_ascii_case(host))
 }
 
 async fn route(state: Arc<HttpState>, request: Request) -> Response {
     let route_started = std::time::Instant::now();
-    let Some(host) = local_host(request.headers(), &state.port_text) else {
+    let Some(host) = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .filter(|host| is_local_host(host, &state.port_text))
+    else {
         return error(403, "仅接受本机地址");
     };
     let origin = request.headers().get(header::ORIGIN);
-    if origin.is_some_and(|origin| !same_origin(origin, host)) {
+    if origin.is_some_and(|origin| !origin.to_str().is_ok_and(|v| is_same_origin(v, host))) {
         return error(403, "请求校验失败");
     }
     if request.method() == Method::GET {

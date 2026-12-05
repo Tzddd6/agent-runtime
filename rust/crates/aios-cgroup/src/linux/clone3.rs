@@ -30,6 +30,9 @@ const CLONE_INTO_CGROUP: u64 = 1 << 33;
 #[derive(Default)]
 struct CloneArgs {
     flags: u64,
+    pidfd: u64,
+    child_tid: u64,
+    parent_tid: u64,
     exit_signal: u64,
     stack: u64,
     stack_size: u64,
@@ -169,12 +172,8 @@ pub fn spawn_into_cgroup(cgroup_dir: &Path, spec: &SpawnSpec) -> CgroupResult<Cl
     let args = CloneArgs {
         flags: CLONE_INTO_CGROUP,
         exit_signal: libc::SIGCHLD as u64,
-        stack: 0,
-        stack_size: 0,
-        tls: 0,
-        set_tid: 0,
-        set_tid_size: 0,
         cgroup: cgroup.as_raw_fd() as u64,
+        ..Default::default()
     };
 
     // SAFETY: `args` points at a fully initialised clone_args and the size is
@@ -403,5 +402,17 @@ fn read_exec_error(mut file: File) -> CgroupResult<Option<std::io::Error>> {
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(CgroupError::io("clone3 exec-error pipe", error)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CloneArgs;
+
+    #[test]
+    fn clone_args_match_linux_version_two_abi() {
+        assert_eq!(std::mem::size_of::<CloneArgs>(), 88);
+        assert_eq!(std::mem::offset_of!(CloneArgs, exit_signal), 32);
+        assert_eq!(std::mem::offset_of!(CloneArgs, cgroup), 80);
     }
 }

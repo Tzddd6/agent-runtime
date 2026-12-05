@@ -223,7 +223,21 @@ impl FactorizedEvolver {
             .get("cpu_utilization_ratio")
             .and_then(Value::as_f64)
             .unwrap_or(1.0);
-        if !critical_pressure(telemetry)
+        let feedback = &telemetry["runtime_feedback"];
+        let live_pressure = matches!(
+            feedback["pressure_level"].as_str(),
+            Some("elevated" | "critical")
+        );
+        if live_pressure
+            && feedback["slo_hit_rate"]
+                .as_f64()
+                .is_some_and(|rate| rate >= 0.95)
+        {
+            // A healthy SLO under shared CPU pressure permits a small, bounded
+            // tenant quota reduction, evaluated only by the isolated canary.
+            cpu = cpu.saturating_mul(9) / 10;
+            cpu = cpu.clamp(c.min_cpu_milli, c.max_cpu_milli);
+        } else if !critical_pressure(telemetry)
             && nr_throttled > 15
             && elapsed_s.is_finite()
             && elapsed_s > 2.0
@@ -280,7 +294,15 @@ impl ParetoArchive {
             .filter(|v| v.is_finite() && *v > 0.0)
             .unwrap_or(1.0);
         let lat_eff = (1.0 / raw_elapsed.max(0.5)).clamp(0.2, 1.0);
-        let efficiency = ((0.6 * mem_eff + 0.4 * lat_eff) * 10000.0).round() / 10000.0;
+        let efficiency = if let Some(slo) = telemetry["runtime_feedback"]["slo_hit_rate"]
+            .as_f64()
+            .filter(|rate| (0.0..=1.0).contains(rate))
+        {
+            (0.5 * mem_eff + 0.25 * lat_eff + 0.25 * slo).clamp(0.0, 1.0)
+        } else {
+            0.6 * mem_eff + 0.4 * lat_eff
+        };
+        let efficiency = (efficiency * 10000.0).round() / 10000.0;
         ObjectiveVector {
             correctness,
             security_compliance: sec,

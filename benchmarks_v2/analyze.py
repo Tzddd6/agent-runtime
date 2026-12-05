@@ -53,15 +53,27 @@ def _group(records, pair, required_blocks):
     grouped = {}
     for arm, rows in by_arm.items():
         grouped[arm] = {"measured_runs": len(rows)}
-        for metric in ("latency_ns", "work_batch_ns", "restart_to_verified_work_ns", "pss_bytes", "jain_index"):
+        for metric in ("latency_ns", "work_batch_ns", "restart_to_verified_work_ns", "pss_bytes", "jain_index",
+                       "slo_hit_rate", "background_throughput", "psi_freeze_events", "verified_batch_ns",
+                       "prefix_cache_hit_rate", "context_latency_ns", "context_pss_bytes", "model_ttft_ns"):
             grouped[arm][metric] = distribution([r[metric] for r in rows if r.get(metric) is not None])
         grouped[arm]["cgroup_memory_peak_bytes"] = distribution([r["cgroup_v2"]["memory_peak_bytes"] for r in rows])
         grouped[arm]["request_ttft_ns"] = distribution(
             [sample["ttft_ns"] for row in rows for sample in row.get("samples", ()) if "ttft_ns" in sample]
         )
-        grouped[arm]["urgent_completion_ns"] = distribution(
-            [sample for row in rows for sample in row.get("urgent_completion_ns", {}).values()]
+        urgent = sorted(sample for row in rows for sample in row.get("urgent_completion_ns", {}).values())
+        grouped[arm]["urgent_completion_ns"] = distribution(urgent)
+        if urgent and all(row["track"] == "B2" for row in rows):
+            grouped[arm]["urgent_ecdf_ns"] = urgent
+        grouped[arm]["worker_latency_ns"] = distribution(
+            [sample for row in rows for sample in row.get("worker_latency_ns", ())]
         )
+        wal = [row["group_commit"] for row in rows if row.get("group_commit")]
+        if wal:
+            grouped[arm]["group_commit_avg_batch"] = distribution(
+                [sample["records_committed"] / sample["batches"] for sample in wal if sample["batches"]]
+            )
+            grouped[arm]["group_commit_fsyncs_saved"] = distribution([sample["fsyncs_saved"] for sample in wal])
         grouped[arm]["healthy_branch_rate"] = distribution(
             [row["healthy_branches_completed"] / row["healthy_branches_total"] for row in rows if "healthy_branches_total" in row]
         )
@@ -132,6 +144,16 @@ def write_summary(directory, requested=TRACKS, compare=None):
     }
     if compare is not None:
         baseline = json.loads(compare.read_text())
+        baseline_provenance = baseline["provenance"]
+        host_keys = ("machine_id_sha256", "hostname", "platform")
+        if not all(provenance.get(key) and provenance[key] == baseline_provenance.get(key) for key in host_keys):
+            raise ValueError("Longitudinal comparison requires evidence from the same machine and OS")
+        comparison_keys = (
+            "python", "packages", "docker_image_id", "sample_memory_ceiling_bytes", "sample_pids_ceiling",
+            "b2_cpu_milli_ceiling",
+        )
+        if any(provenance.get(key) != baseline_provenance.get(key) for key in comparison_keys):
+            raise ValueError("Longitudinal comparison requires identical benchmark resource and dependency settings")
         replayable_f5 = provenance.get("b3_f5_native_replayable_tasks")
         same_f5_replay = bool(replayable_f5) and (
             replayable_f5 == baseline["provenance"].get("b3_f5_native_replayable_tasks")

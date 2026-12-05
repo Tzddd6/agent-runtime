@@ -11,7 +11,7 @@ import json
 import operator
 
 
-def native_batch(ids, execute):
+def native_batch(ids, execute, checkpoint_metrics=None):
     from _aios_native.scheduler import PyDRFController
     from _aios_native.workflow import NativeWorkflowEngine
 
@@ -28,6 +28,8 @@ def native_batch(ids, execute):
         report = json.loads(engine.run(
             "bench", json.dumps(nodes), "bench-v2-v1", False, 1024, 8, 30.0, Adapter(), False
         ))
+        if checkpoint_metrics is not None:
+            checkpoint_metrics.update(json.loads(engine.checkpoint_store().group_commit_stats()))
     if any(state != "succeeded" for state in report["states"].values()):
         raise RuntimeError(f"Native workflow execution failed: {report['states']}")
     return report["results"]
@@ -113,10 +115,10 @@ def ray_batch(ids, execute):
             ray.shutdown()
 
 
-def batch(runtime, ids, execute, max_parallel=8):
+def batch(runtime, ids, execute, max_parallel=8, *, checkpoint_metrics=None):
     match runtime:
         case "aios":
-            return native_batch(ids, execute)
+            return native_batch(ids, execute, checkpoint_metrics)
         case "langgraph":
             return graph_batch(ids, execute, max_parallel)
         case "autogen":

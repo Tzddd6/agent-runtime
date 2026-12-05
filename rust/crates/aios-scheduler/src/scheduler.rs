@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use tokio::runtime::{Builder, Runtime};
+use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::{oneshot, Notify, Semaphore};
 
 use crate::context::SimpleContextStore;
@@ -426,6 +426,7 @@ struct EngineInner {
     quarantined_agents: RwLock<HashSet<String>>,
 
     runtime: Option<Runtime>,
+    runtime_handle: Handle,
 }
 
 impl EngineInner {
@@ -464,7 +465,13 @@ pub struct NativeSchedulerEngine {
 impl NativeSchedulerEngine {
     /// Creates a new [`NativeSchedulerEngine`] with a zero-overhead default noop executor.
     pub fn new(policy: SchedulerPolicy, drf: DRFAdmissionController) -> Self {
-        Self::build(policy, drf, ExecutorKind::Noop, DEFAULT_ADMISSION_TIMEOUT)
+        Self::build(
+            policy,
+            drf,
+            ExecutorKind::Noop,
+            DEFAULT_ADMISSION_TIMEOUT,
+            None,
+        )
     }
 
     /// Creates a new [`NativeSchedulerEngine`] with a custom synchronous syscall executor.
@@ -481,6 +488,26 @@ impl NativeSchedulerEngine {
             drf,
             ExecutorKind::Sync(Arc::new(executor)),
             DEFAULT_ADMISSION_TIMEOUT,
+            None,
+        )
+    }
+
+    /// Starts the scheduler's dispatchers on the caller-owned Tokio runtime.
+    pub fn with_sync_executor_on<F>(
+        policy: SchedulerPolicy,
+        drf: DRFAdmissionController,
+        runtime: Handle,
+        executor: F,
+    ) -> Self
+    where
+        F: Fn(SyscallExecInfo) -> SyscallOutcome + Send + Sync + 'static,
+    {
+        Self::build(
+            policy,
+            drf,
+            ExecutorKind::Sync(Arc::new(executor)),
+            DEFAULT_ADMISSION_TIMEOUT,
+            Some(runtime),
         )
     }
 
@@ -500,13 +527,21 @@ impl NativeSchedulerEngine {
             drf,
             ExecutorKind::Async(wrapped),
             DEFAULT_ADMISSION_TIMEOUT,
+            None,
         )
     }
 
     /// Returns a clone of the engine with a custom admission wait timeout.
     pub fn with_admission_timeout(mut self, timeout: Duration) -> Self {
         let old = &self.inner;
-        self = Self::build(old.policy, old.drf.clone(), old.executor.clone(), timeout);
+        let shared = old.runtime.is_none().then(|| old.runtime_handle.clone());
+        self = Self::build(
+            old.policy,
+            old.drf.clone(),
+            old.executor.clone(),
+            timeout,
+            shared,
+        );
         self
     }
 
@@ -515,6 +550,7 @@ impl NativeSchedulerEngine {
         drf: DRFAdmissionController,
         executor: ExecutorKind,
         admission_timeout: Duration,
+        shared_runtime: Option<Handle>,
     ) -> Self {
         let (llm_tx, llm_rx) = flume::unbounded();
         let (memory_tx, memory_rx) = flume::unbounded();
@@ -536,12 +572,19 @@ impl NativeSchedulerEngine {
             .unwrap_or(1)
             .min(MAX_WORKER_THREADS);
 
-        let runtime = Builder::new_multi_thread()
-            .worker_threads(worker_threads)
-            .thread_name("aios-sched")
-            .enable_all()
-            .build()
-            .expect("failed to build scheduler tokio runtime");
+        let (runtime, runtime_handle) = match shared_runtime {
+            Some(handle) => (None, handle),
+            None => {
+                let runtime = Builder::new_multi_thread()
+                    .worker_threads(worker_threads.min(4))
+                    .thread_name("aios-sched")
+                    .enable_all()
+                    .build()
+                    .expect("failed to build scheduler tokio runtime");
+                let handle = runtime.handle().clone();
+                (Some(runtime), handle)
+            }
+        };
 
         Self {
             inner: Arc::new(EngineInner {
@@ -577,7 +620,8 @@ impl NativeSchedulerEngine {
                 use_cloud_pool,
                 quarantined_count: AtomicUsize::new(0),
                 quarantined_agents: RwLock::new(HashSet::new()),
-                runtime: Some(runtime),
+                runtime,
+                runtime_handle,
             }),
         }
     }
@@ -592,10 +636,7 @@ impl NativeSchedulerEngine {
         self.inner.cloud_gate.reset_active(true);
         self.inner.active.store(true, Ordering::Release);
 
-        let Some(rt) = self.inner.runtime.as_ref() else {
-            return;
-        };
-        let handle = rt.handle();
+        let handle = &self.inner.runtime_handle;
 
         let llm_inner = Arc::clone(&self.inner);
         let llm_guard = WorkerGuard::new(
@@ -749,11 +790,7 @@ impl NativeSchedulerEngine {
     }
 
     pub fn runtime_handle(&self) -> &tokio::runtime::Handle {
-        self.inner
-            .runtime
-            .as_ref()
-            .expect("scheduler owns its runtime")
-            .handle()
+        &self.inner.runtime_handle
     }
 
     pub fn cloud_backlog(&self) -> usize {

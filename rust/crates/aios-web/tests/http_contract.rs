@@ -177,3 +177,27 @@ fn reads_use_snapshot_and_mutations_become_visible() {
     server.shutdown();
     server.wait();
 }
+
+#[test]
+fn partial_request_is_replayed_and_an_existing_port_cannot_be_rebound() {
+    let (server, _) = server(Mode::Console);
+    assert!(Server::start(
+        server.port(),
+        Mode::Console,
+        "other-token".into(),
+        Arc::new(TestBackend::default())
+    )
+    .is_err());
+    let mut connection = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+    connection
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    connection.write_all(b"GET /api/sta").unwrap();
+    std::thread::sleep(Duration::from_millis(10));
+    write!(connection, "tus HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://example.invalid\r\nConnection: close\r\n\r\n", server.port()).unwrap();
+    let mut raw = String::new();
+    connection.read_to_string(&mut raw).unwrap();
+    assert!(raw.starts_with("HTTP/1.1 403"));
+    server.shutdown();
+    server.wait();
+}

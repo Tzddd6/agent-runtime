@@ -1,5 +1,7 @@
 //! Standalone loopback web service for native RPC and durable console records.
 
+#![deny(unsafe_code)]
+
 use aios_harmony::{AdminSafetyCeiling, HarmonyHarnessManager};
 use aios_model_service::client::CancelHandle;
 use aios_web::{Backend, EventSink, Mode, Reply, Server};
@@ -76,6 +78,129 @@ struct ConsoleRuntime {
     engineering: Option<Arc<native_engineering::NativeEngineering>>,
     engineering_online: bool,
     harmony: Arc<HarmonyHarnessManager>,
+    runtime_psi: Arc<RuntimePsi>,
+}
+
+#[cfg(target_os = "linux")]
+struct RuntimePsiEvents {
+    receiver: std::sync::mpsc::Receiver<aios_proto::PsiTriggerEvent>,
+    latest: Option<aios_proto::PsiTriggerEvent>,
+}
+
+struct RuntimePsi {
+    #[cfg(target_os = "linux")]
+    watcher: Option<aios_cgroup::PsiTriggerWatcher>,
+    #[cfg(target_os = "linux")]
+    events: parking_lot::Mutex<RuntimePsiEvents>,
+    error: Option<String>,
+}
+
+impl RuntimePsi {
+    fn start(controller: &Arc<aios_cgroup::CgroupManager>) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            let (sender, receiver) = std::sync::mpsc::sync_channel(16);
+            let events = parking_lot::Mutex::new(RuntimePsiEvents {
+                receiver,
+                latest: None,
+            });
+            let result = if env::var("AIOS_PSI_TRIGGER").as_deref() == Ok("0") {
+                Err("disabled by AIOS_PSI_TRIGGER".to_owned())
+            } else if let Some(root) = controller.root() {
+                let config = aios_proto::PsiTriggerConfig {
+                    // Delegated, non-privileged trigger windows are 2 s multiples.
+                    window_us: 2_000_000,
+                    ..Default::default()
+                };
+                aios_cgroup::PsiTriggerWatcher::start_with_events(
+                    root,
+                    config,
+                    controller.clone(),
+                    std::time::Duration::from_millis(15),
+                    sender,
+                )
+                .map_err(|err| err.to_string())
+            } else {
+                Err("a delegated cgroup v2 root is required".to_owned())
+            };
+            match result {
+                Ok(watcher) => Self {
+                    watcher: Some(watcher),
+                    events,
+                    error: None,
+                },
+                Err(error) => Self {
+                    watcher: None,
+                    events,
+                    error: Some(error),
+                },
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = controller;
+            Self {
+                error: Some("PSI triggers require Linux".to_owned()),
+            }
+        }
+    }
+
+    fn active(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(watcher) = &self.watcher {
+            return watcher.stats().last_error.is_none();
+        }
+        false
+    }
+
+    #[cfg(target_os = "linux")]
+    fn last_event(&self) -> Option<aios_proto::PsiTriggerEvent> {
+        let mut events = self.events.lock();
+        if let Some(observed) = events.receiver.try_iter().last() {
+            events.latest = Some(observed);
+        }
+        events.latest.clone()
+    }
+
+    fn recent_level(&self) -> aios_proto::PressureLevel {
+        #[cfg(target_os = "linux")]
+        if self.active() {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0.0, |elapsed| elapsed.as_secs_f64());
+            if let Some(event) = self.last_event() {
+                if (0.0..=(event.window_us as f64 / 1_000_000.0))
+                    .contains(&(now - event.triggered_at))
+                {
+                    return event.level;
+                }
+            }
+        }
+        aios_proto::PressureLevel::Nominal
+    }
+
+    fn freeze_events(&self) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        if let Some(watcher) = &self.watcher {
+            let stats = watcher.stats();
+            return stats
+                .last_error
+                .is_none()
+                .then_some(stats.psi_freeze_events);
+        }
+        None
+    }
+
+    fn snapshot(&self) -> Value {
+        #[cfg(target_os = "linux")]
+        if let Some(watcher) = &self.watcher {
+            let stats = watcher.stats();
+            let active = stats.last_error.is_none();
+            return json!({"active": active, "mode": "pollpri", "error": stats.last_error, "stats": stats,
+                          "last_event": self.last_event()});
+        }
+        json!({"active": false, "mode": "unavailable", "error": self.error, "stats": null})
+    }
 }
 
 fn query_param(query: &str, name: &str) -> Option<String> {
@@ -343,6 +468,7 @@ impl Backend for ConsoleRuntime {
                     "enforcement": self.controller.mode().enforcement(),
                     "supported_projects": native_engineering::SUPPORTED_PROJECTS,
                     "drf": self.sdk.drf_snapshot(),
+                    "psi_preemption": self.runtime_psi.snapshot(),
                 }),
             ),
             ("GET", "/api/status") => {
@@ -441,11 +567,13 @@ fn run() -> Result<(), Box<dyn Error>> {
     };
     let _data_lease = data_lease(&options.data_dir)?;
     let data_dir = options.data_dir.canonicalize()?;
+    let runtime = Server::runtime()?;
     if options.mcp {
         let sdk = Arc::new(sdk::Sdk::start(
             &data_dir,
             options.cgroup_root,
             options.policy == "rr",
+            runtime.handle(),
         )?);
         let mcp_res = mcp::serve_stdio(&sdk);
         let stop_res = sdk.stop();
@@ -466,6 +594,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         &data_dir,
         options.cgroup_root.clone(),
         options.policy == "rr",
+        runtime.handle(),
     )?);
     let controller = match sdk.cgroup_manager() {
         Some(manager) => manager,
@@ -474,13 +603,24 @@ fn run() -> Result<(), Box<dyn Error>> {
             options.cgroup_root.is_some(),
         )?),
     };
+    let runtime_psi = Arc::new(RuntimePsi::start(&controller));
+    sdk.set_psi_trigger_active(runtime_psi.active());
     let mut engineering = sdk
         .engineering_worker()
         .map(|worker| {
-            native_engineering::NativeEngineering::open(&data_dir, worker, records.jobs())
+            native_engineering::NativeEngineering::open(
+                &data_dir,
+                worker,
+                records.jobs(),
+                runtime.handle().clone(),
+            )
         })
         .transpose()?
-        .map(|engine| engine.with_harmony(Arc::clone(&harmony)));
+        .map(|engine| {
+            engine
+                .with_harmony(Arc::clone(&harmony))
+                .with_runtime_psi(Arc::clone(&runtime_psi))
+        });
     if engineering_online {
         let Some(engine) = engineering.take() else {
             return Err("online engineering requires the configured engineering evaluator".into());
@@ -512,9 +652,6 @@ fn run() -> Result<(), Box<dyn Error>> {
     if let Some(ref eng) = engineering {
         eng.start_dispatcher()?;
     }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
     let csrf = Uuid::new_v4().simple().to_string();
     let backend = Arc::new(ConsoleRuntime {
         csrf: csrf.clone(),
@@ -527,8 +664,15 @@ fn run() -> Result<(), Box<dyn Error>> {
         engineering,
         engineering_online,
         harmony,
+        runtime_psi,
     });
-    let server = Server::start(options.port, Mode::Console, csrf, backend.clone())?;
+    let server = Server::start_on(
+        runtime.handle(),
+        options.port,
+        Mode::Console,
+        csrf,
+        backend.clone(),
+    )?;
     println!("http://127.0.0.1:{}/console/", server.port());
     io::Write::flush(&mut io::stdout())?;
     let result = runtime.block_on(shutdown_signal());

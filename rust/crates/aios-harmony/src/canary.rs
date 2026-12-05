@@ -1,5 +1,7 @@
 //! Attested canary admission, promotion and runtime-feedback orchestration.
 
+use aios_proto::{HarmonyFeedbackTick, PressureLevel};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -381,6 +383,59 @@ impl ParetoArchive {
 
         let frontier_before = Self::pareto_frontier_conn(&tx, task_type)?;
         let hypervolume_before = Self::compute_hypervolume_3d(&frontier_before);
+        let telemetry_raw: Option<String> = tx.query_row(
+            "SELECT telemetry FROM canary_runs WHERE run_id=?1",
+            [run_id],
+            |row| row.get(0),
+        )?;
+        let runtime_feedback = telemetry_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|mut value| value.as_object_mut()?.remove("runtime_feedback"));
+        if cand.operator == "runtime_feedback_mutate" && runtime_feedback.is_none() {
+            return Ok((
+                false,
+                Some(cand),
+                "missing_attested_runtime_feedback".to_owned(),
+            ));
+        }
+        if let Some(feedback) = runtime_feedback {
+            let mut proposed = frontier_before.clone();
+            let mut measured_candidate = cand.clone();
+            measured_candidate.objectives = measured;
+            measured_candidate.active = true;
+            measured_candidate.status = "measured".to_owned();
+            proposed.push(measured_candidate);
+            let invalid_feedback = serde_json::from_value::<HarmonyFeedbackTick>(feedback)
+                .ok()
+                .is_none_or(|tick| {
+                    tick.task_type != task_type
+                        || !valid_scheduler_tick(&tick)
+                        || feedback_violation(&tick, true).is_some()
+                });
+            let rejection = if invalid_feedback {
+                Some("runtime_canary_slo_or_security_violation")
+            } else if Self::compute_hypervolume_3d(&proposed) <= hypervolume_before {
+                Some("runtime_canary_no_hypervolume_gain")
+            } else {
+                None
+            };
+            if let Some(rejection) = rejection {
+                cand.active = false;
+                cand.status = "rejected".to_owned();
+                tx.execute(
+                    "UPDATE candidates SET payload=?1, active=0 WHERE task_type=?2 AND candidate_id=?3",
+                    params![serde_json::to_string(&cand)?, task_type, candidate_id],
+                )?;
+                tx.execute(
+                    "UPDATE canary_runs SET state='consumed', consumed_at=?1 WHERE run_id=?2 AND state='completed_pass'",
+                    params![now_secs(), run_id],
+                )?;
+                Self::audit(&tx, task_type, candidate_id, "canary_rejected", rejection)?;
+                tx.commit()?;
+                return Ok((false, Some(cand), rejection.to_owned()));
+            }
+        }
         let weights = preference_weights_for("balanced");
         let before_effective = frontier_before
             .iter()
@@ -562,6 +617,7 @@ pub struct HarmonyHarnessManager {
     pub archive: ParetoArchive,
     pub evolver: FactorizedEvolver,
     canary_failures: Mutex<BTreeMap<String, usize>>,
+    live_feedback: Mutex<BTreeMap<String, (HarmonyFeedbackTick, Value)>>,
 }
 
 impl HarmonyHarnessManager {
@@ -575,6 +631,7 @@ impl HarmonyHarnessManager {
             archive,
             evolver,
             canary_failures: Mutex::new(BTreeMap::new()),
+            live_feedback: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -666,6 +723,19 @@ impl HarmonyHarnessManager {
             }
         }
         self.compose(task_type, preference)
+    }
+
+    /// Server-generated request keys keep runtime feedback canaries on a
+    /// deterministic 1/16 share of consenting traffic.
+    pub fn select_for_runtime_execution(
+        &self,
+        task_type: &str,
+        preference: &str,
+        allow_canary: bool,
+        request_id: &str,
+    ) -> HarmonyResult<ComposedHarnessPolicy> {
+        let selector = Sha256::digest(request_id.as_bytes())[0];
+        self.select_for_execution(task_type, preference, allow_canary && selector & 15 == 0)
     }
 
     pub fn record_live_outcome_and_guard(
@@ -762,6 +832,77 @@ impl HarmonyHarnessManager {
             policy_signature,
             reason,
         )
+    }
+
+    /// Consume an in-process scheduler observation measured against its job
+    /// deadline. A failed SLO cannot enter the active Pareto archive.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evolve_from_scheduler_feedback(
+        &self,
+        policy: &ComposedHarnessPolicy,
+        telemetry: &Value,
+        tick: &HarmonyFeedbackTick,
+        succeeded: bool,
+        security_ok: bool,
+        run_id: &str,
+        tenant_id: &str,
+        auto_promote_canary: bool,
+    ) -> HarmonyResult<Value> {
+        let task_type = &tick.task_type;
+        if task_type != &policy.env.task_type || !valid_scheduler_tick(tick) {
+            return Ok(json!({"action": "invalid_runtime_feedback"}));
+        }
+
+        let mut latest = self.live_feedback.lock();
+        if latest
+            .get(task_type)
+            .is_some_and(|(last, _)| last.observed_at >= tick.observed_at)
+        {
+            return Ok(json!({"action": "ignored_stale_runtime_feedback"}));
+        }
+        if latest.len() >= 128 && !latest.contains_key(task_type) {
+            return Ok(json!({"action": "runtime_feedback_capacity_reached"}));
+        }
+        let reason = feedback_violation(tick, security_ok);
+        let action = if !policy.is_canary && policy.generation > 0 && reason.is_some() {
+            let reason = reason.unwrap_or_default();
+            let rolled =
+                self.archive
+                    .deactivate_candidate(task_type, &policy.candidate_id, reason)?;
+            json!({"action": "auto_rollback", "reason": reason, "rolled_back": rolled})
+        } else if !policy.is_canary
+            && tick.pressure_level == PressureLevel::Nominal
+            && reason.is_none()
+        {
+            json!({"action": "runtime_feedback_observed"})
+        } else if policy.is_canary
+            && !self.archive.get_canary_run(run_id)?.is_some_and(|run| {
+                run["task_type"] == *task_type
+                    && run["candidate_id"] == policy.candidate_id
+                    && run["tenant_id"] == tenant_id
+                    && run["policy_signature"] == policy.policy_signature()
+            })
+        {
+            json!({"action": "canary_missing_attested_execution"})
+        } else {
+            let mut measured = match telemetry.as_object() {
+                Some(object) => Value::Object(object.clone()),
+                None => json!({}),
+            };
+            measured["runtime_feedback"] = serde_json::to_value(tick)?;
+            self.evolve_from_runtime_feedback(
+                task_type,
+                policy,
+                &measured,
+                succeeded && (!policy.is_canary || reason.is_none()),
+                security_ok,
+                Some(run_id),
+                tenant_id,
+                auto_promote_canary,
+            )?
+        };
+        latest.insert(task_type.clone(), (tick.clone(), action.clone()));
+        Ok(action)
     }
 
     // Preserve the existing policy-feedback API used by aiosd.
@@ -926,7 +1067,11 @@ impl HarmonyHarnessManager {
                 efficiency: 0.0,
             },
             parent_ids: vec![parent.candidate_id],
-            operator: "factorized_mutate".to_owned(),
+            operator: if telemetry["runtime_feedback"].is_object() {
+                "runtime_feedback_mutate".to_owned()
+            } else {
+                "factorized_mutate".to_owned()
+            },
             created_at: now_secs(),
             active: false,
             status: "pending_canary".to_owned(),
@@ -989,8 +1134,14 @@ impl HarmonyHarnessManager {
             .archive
             .latest_promotion(task_type)?
             .unwrap_or(Value::Null);
+        let runtime_feedback = self
+            .live_feedback
+            .lock()
+            .get(task_type)
+            .map(|(tick, action)| json!({"tick": tick, "decision": action}));
         Ok(json!({
             "task_type": task_type,
+            "runtime_feedback": runtime_feedback,
             "total_active_candidates": active_count,
             "pending_canary_count": pending.len(),
             "pending_candidates": pending,
@@ -1005,5 +1156,30 @@ impl HarmonyHarnessManager {
 
     pub fn rollback_to(&self, task_type: &str, target_generation: u64) -> HarmonyResult<usize> {
         self.archive.rollback_to(task_type, target_generation)
+    }
+}
+
+const MIN_RUNTIME_SLO_HIT_RATE: f64 = 0.95;
+
+fn valid_scheduler_tick(tick: &HarmonyFeedbackTick) -> bool {
+    !tick.task_type.is_empty()
+        && tick.urgent_p95_ms.is_finite()
+        && tick.urgent_p95_ms >= 0.0
+        && (0.0..=1.0).contains(&tick.slo_hit_rate)
+        && tick.group_commit_avg_batch.is_finite()
+        && tick.group_commit_avg_batch >= 0.0
+        && tick.observed_at.is_finite()
+        && tick.observed_at > 0.0
+}
+
+fn feedback_violation(tick: &HarmonyFeedbackTick, security_ok: bool) -> Option<&'static str> {
+    if !security_ok {
+        Some("runtime_security_violation")
+    } else if tick.oom_kills > 0 {
+        Some("runtime_oom_kill")
+    } else if tick.slo_hit_rate < MIN_RUNTIME_SLO_HIT_RATE {
+        Some("runtime_slo_degradation")
+    } else {
+        None
     }
 }

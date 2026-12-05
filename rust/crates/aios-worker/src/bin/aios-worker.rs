@@ -5,6 +5,7 @@
 //!   one-shot Go-gate execution used by the native executor;
 //! * `--stdio` resident worker over stdin/stdout NDJSON (Windows transport);
 //! * `--listen <path>` resident worker as an AF_UNIX server (Linux transport);
+//! * `--consume-context[-copy]` verify a peer-authenticated context (Linux);
 //! * `--version` print the binary version.
 //!
 //! The parser is hand written on purpose: the binary must stay tiny and the
@@ -26,6 +27,18 @@ modes:
         resident worker over stdin/stdout NDJSON frames
   --listen <socket-path>
         resident worker as an AF_UNIX server (unix only)
+  --consume-context <socket-path> <pid> <uid> <gid>
+        verify a sealed context supplied by the given Linux Unix peer
+  --consume-context-copy <socket-path> <pid> <uid> <gid>
+        verify a by-value context supplied by the given Linux Unix peer
+  --zygote <delegated-root>
+        start a Linux CoW resident worker controller over NDJSON
+  --cold-resident <delegated-root> <cgroup> <socket-path>
+        start a cold resident and verify its delegated Linux cgroup enrollment
+  --zygote-python <delegated-root> <libpython> <python> <project-root>
+        warm a bounded Python resident and clone into each delegated cgroup
+  --cold-resident-python <delegated-root> <cgroup> <socket-path> <libpython> <python> <project-root>
+        start the same bounded Python resident without CoW prewarming
   --version
         print the binary version";
 
@@ -40,6 +53,21 @@ fn main() -> ExitCode {
 }
 
 fn run(mut arguments: impl Iterator<Item = String>) -> Result<u8, String> {
+    let first = arguments.next();
+    if let Some(mode @ ("--consume-context" | "--consume-context-copy")) = first.as_deref() {
+        return run_context_consumer(arguments, mode == "--consume-context-copy");
+    }
+    if let Some(
+        mode @ ("--zygote" | "--cold-resident" | "--zygote-python" | "--cold-resident-python"),
+    ) = first.as_deref()
+    {
+        return run_zygote_mode(
+            arguments,
+            mode.starts_with("--cold"),
+            mode.ends_with("-python"),
+        );
+    }
+    let mut arguments = first.into_iter().chain(arguments);
     let mut once = false;
     let mut stdio = false;
     let mut listen: Option<PathBuf> = None;
@@ -120,6 +148,90 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<u8, String> {
     }
     let path = listen.ok_or_else(|| "--listen requires a socket path".to_owned())?;
     run_listen(path)
+}
+
+#[cfg(target_os = "linux")]
+fn run_context_consumer(mut args: impl Iterator<Item = String>, copy: bool) -> Result<u8, String> {
+    use aios_worker::context_consumer::{self, ContextPublisher};
+    let path = args
+        .next()
+        .map(PathBuf::from)
+        .ok_or_else(|| USAGE.to_owned())?;
+    let mut number = |name: &str| {
+        args.next()
+            .and_then(|value| value.parse::<u32>().ok())
+            .ok_or_else(|| format!("context consumer requires a valid sender {name}"))
+    };
+    let source = ContextPublisher {
+        pid: number("PID")?,
+        uid: number("UID")?,
+        gid: number("GID")?,
+    };
+    if source.pid == 0 || args.next().is_some() {
+        return Err(USAGE.to_owned());
+    }
+    context_consumer::run(
+        &path,
+        source,
+        copy,
+        std::io::stdin().lock(),
+        std::io::stdout().lock(),
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(0)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_context_consumer(_args: impl Iterator<Item = String>, _copy: bool) -> Result<u8, String> {
+    Err("Context consumer requires Linux".to_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn run_zygote_mode(
+    mut args: impl Iterator<Item = String>,
+    cold: bool,
+    python: bool,
+) -> Result<u8, String> {
+    use aios_worker::zygote::{self, PythonPaths};
+    let mut path = || {
+        args.next()
+            .map(PathBuf::from)
+            .ok_or_else(|| USAGE.to_owned())
+    };
+    let root = path()?;
+    let target = if cold { Some((path()?, path()?)) } else { None };
+    let python_paths = if python {
+        Some((path()?, path()?, path()?))
+    } else {
+        None
+    };
+    if args.next().is_some() {
+        return Err(USAGE.to_owned());
+    }
+    let paths = python_paths
+        .as_ref()
+        .map(|(library, executable, project)| PythonPaths {
+            library,
+            executable,
+            project,
+        });
+    let policy = trusted_sandbox_policy()?;
+    let result = if let Some((cgroup, socket)) = target {
+        zygote::cold_resident(&root, &cgroup, &socket, &policy, paths)
+    } else {
+        zygote::serve(&root, policy, paths)
+    };
+    result.map_err(|error| error.to_string())?;
+    Ok(0)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_zygote_mode(
+    _args: impl Iterator<Item = String>,
+    _cold: bool,
+    _python: bool,
+) -> Result<u8, String> {
+    Err("Zygote mode requires Linux".to_owned())
 }
 
 fn run_once(

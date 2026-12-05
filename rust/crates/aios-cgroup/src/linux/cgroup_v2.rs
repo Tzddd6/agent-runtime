@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use aios_proto::{FreezeState, FreezeTransition, ResourceLimits, ResourceUsage};
 
 use crate::error::{CgroupError, CgroupResult};
-use crate::linux::inotify;
+use crate::linux::{inotify, psi_trigger};
 use crate::manager::{
     agent_dir_name, apply_limits, child_cgroups, sanitize_component, verify_member, write_control,
     SpawnSpec, SpawnedProcess,
@@ -53,7 +53,14 @@ pub struct LinuxManager {
 struct AgentCgroupSlot {
     path: PathBuf,
     explicit_quota: Option<ResourceLimits>,
-    freeze: Arc<Mutex<()>>,
+    freeze: Arc<Mutex<FreezeOwners>>,
+    cpu_weight: Option<u32>,
+}
+
+#[derive(Debug, Default)]
+struct FreezeOwners {
+    manual: bool,
+    psi: bool,
 }
 
 impl LinuxManager {
@@ -119,7 +126,8 @@ impl LinuxManager {
                 Ok(entry.insert(AgentCgroupSlot {
                     path,
                     explicit_quota: None,
-                    freeze: Arc::new(Mutex::new(())),
+                    freeze: Arc::new(Mutex::new(FreezeOwners::default())),
+                    cpu_weight: None,
                 }))
             }
         }
@@ -175,7 +183,7 @@ impl LinuxManager {
             let slot = self.ensure_agent_slot(&mut agents, agent_dir_name(agent))?;
             (slot.path.clone(), Arc::clone(&slot.freeze))
         };
-        let _transition = freeze.lock();
+        let mut owners = freeze.lock();
         let control = path.join("cgroup.freeze");
         let events = path.join("cgroup.events");
         let before = read_freeze_request(&control)?;
@@ -201,6 +209,11 @@ impl LinuxManager {
             }
             return Err(error);
         }
+        owners.manual = frozen;
+        // A manual resume explicitly clears any transient PSI freeze.
+        if !frozen {
+            owners.psi = false;
+        }
         Ok(FreezeTransition {
             agent: agent.to_owned(),
             state: if frozen {
@@ -211,6 +224,62 @@ impl LinuxManager {
             latency_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
             cgroup_path: Some(path.display().to_string()),
         })
+    }
+
+    pub fn set_cpu_weight(&self, agent: &str, weight: u32) -> CgroupResult<()> {
+        let mut agents = self.agents.lock();
+        self.ensure_open()?;
+        let slot = self.ensure_agent_slot(&mut agents, agent_dir_name(agent))?;
+        let mut owners = slot.freeze.lock();
+        if weight != aios_proto::CpuWeightPolicy::default().background_weight && owners.psi {
+            if !owners.manual {
+                psi_trigger::set_pulse_frozen(&slot.path, false)?;
+            }
+            owners.psi = false;
+        }
+        psi_trigger::write_weight(&slot.path, weight)?;
+        slot.cpu_weight = Some(weight);
+        Ok(())
+    }
+
+    pub fn preempt_background(&self) -> CgroupResult<u64> {
+        let agents = self.agents.lock();
+        self.ensure_open()?;
+        let mut frozen = 0;
+        for slot in agents.values() {
+            if slot.cpu_weight != Some(aios_proto::CpuWeightPolicy::default().background_weight) {
+                continue;
+            }
+            let mut owners = slot.freeze.lock();
+            if !owners.manual && !owners.psi && psi_trigger::set_pulse_frozen(&slot.path, true)? {
+                owners.psi = true;
+                frozen += 1;
+            }
+        }
+        Ok(frozen)
+    }
+
+    pub fn restore_background(&self) -> CgroupResult<u64> {
+        let agents = self.agents.lock();
+        let mut restored = 0;
+        let mut failure = None;
+        for slot in agents.values() {
+            let mut owners = slot.freeze.lock();
+            if !owners.psi {
+                continue;
+            }
+            if !owners.manual {
+                match psi_trigger::set_pulse_frozen(&slot.path, false) {
+                    Ok(changed) => restored += u64::from(changed),
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                        continue;
+                    }
+                }
+            }
+            owners.psi = false;
+        }
+        failure.map_or(Ok(restored), Err)
     }
 
     pub fn freeze_state(&self, agent: &str) -> CgroupResult<FreezeState> {
@@ -293,7 +362,7 @@ impl LinuxManager {
     }
 }
 
-fn read_freeze_request(path: &Path) -> CgroupResult<bool> {
+pub(super) fn read_freeze_request(path: &Path) -> CgroupResult<bool> {
     let value = std::fs::read_to_string(path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             CgroupError::Unsupported(format!("{} is unavailable", path.display()))

@@ -77,7 +77,12 @@ fn companion(var: &str, name: &str) -> Option<PathBuf> {
 }
 
 impl Sdk {
-    pub fn start(data: &Path, cgroup: Option<PathBuf>, rr: bool) -> Result<Self, Box<dyn Error>> {
+    pub fn start(
+        data: &Path,
+        cgroup: Option<PathBuf>,
+        rr: bool,
+        runtime: &tokio::runtime::Handle,
+    ) -> Result<Self, Box<dyn Error>> {
         let evaluator = match (
             env::var_os("AIOS_ENGINEERING_PYTHON"),
             env::var_os("AIOS_ENGINEERING_ROOT"),
@@ -136,7 +141,8 @@ impl Sdk {
         if let Some(worker) = &worker {
             let manager = worker.cgroup_manager();
             if manager.root().is_some() {
-                budgets.set_freeze_hook(manager);
+                budgets.set_freeze_hook(manager.clone());
+                budgets.set_qos_hook(manager);
             }
         }
         let services = Arc::new(Services {
@@ -156,9 +162,12 @@ impl Sdk {
             SchedulerPolicy::default()
         };
         let service = services.clone();
-        let scheduler = NativeSchedulerEngine::with_sync_executor(policy, budgets, move |info| {
-            service.execute(info)
-        });
+        let scheduler = NativeSchedulerEngine::with_sync_executor_on(
+            policy,
+            budgets,
+            runtime.clone(),
+            move |info| service.execute(info),
+        );
         services
             .quarantine
             .set(Box::new(scheduler.quarantine_reporter()))
@@ -197,6 +206,14 @@ impl Sdk {
         };
         if !valid_name(name) || !body["query_data"].is_object() {
             return Reply::json(400, json!({"error":"Invalid agent or query data"}));
+        }
+        if let Some(raw) = body.get("priority_class") {
+            let Ok(class) = serde_json::from_value::<aios_proto::PriorityClass>(raw.clone()) else {
+                return Reply::json(400, json!({"error":"Unsupported priority class"}));
+            };
+            if let Err(error) = self.services.budgets.set_agent_priority(name, class, 1.0) {
+                return Reply::json(503, json!({"error":error.to_string()}));
+            }
         }
         let id = self.scheduler.tracker().next_id();
         {
@@ -240,6 +257,10 @@ impl Sdk {
 
     pub fn history(&self) -> Value {
         json!({"syscalls":self.scheduler.tracker().history(100)})
+    }
+
+    pub fn set_psi_trigger_active(&self, active: bool) {
+        self.services.budgets.set_psi_trigger_active(active);
     }
 
     pub fn drf_snapshot(&self) -> Value {

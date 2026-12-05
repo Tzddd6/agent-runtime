@@ -4,10 +4,11 @@
 //! publication. The isolated project worker retains the existing Python AST and
 //! unittest judge across single-file and multi-file curated projects.
 
+use super::RuntimePsi;
 use aios_harmony::{ComposedHarnessPolicy, HarmonyHarnessManager, ParetoArchive};
 use aios_ipc::{Envelope, Mailboxes};
 use aios_proto::{Operation, PsiMetrics, PsiThresholds, ResourceLimits};
-use aios_scheduler::drf::DRFAdmissionController;
+use aios_scheduler::drf::{DRFAdmissionController, RuntimeFeedbackObservation};
 use aios_storage::{context_store::ContextStore, job_store::JobStore};
 use aios_web::{
     engineering::{
@@ -202,7 +203,8 @@ struct PendingJob {
 
 pub struct NativeEngineering {
     inner: Arc<Inner>,
-    runtime: Arc<tokio::runtime::Runtime>,
+    runtime: tokio::runtime::Handle,
+    canary_salt: uuid::Uuid,
     active: RwLock<Vec<Option<ActiveJob>>>,
     slot_capacity: usize,
     proposer: Option<ProposePatch>,
@@ -237,6 +239,7 @@ struct Inner {
     jobs: JobStore,
     jobs_root: PathBuf,
     harmony: Option<Arc<HarmonyHarnessManager>>,
+    runtime_psi: Option<Arc<RuntimePsi>>,
     context: Arc<Mutex<ContextStore>>,
     model_lane: Arc<tokio::sync::Semaphore>,
     fixtures: Mutex<BTreeMap<(String, &'static str), FixtureSlot>>,
@@ -576,7 +579,12 @@ impl NativeEngineering {
         })
     }
 
-    pub fn open(root: &Path, worker: ProcessService, jobs: JobStore) -> Result<Self, String> {
+    pub fn open(
+        root: &Path,
+        worker: ProcessService,
+        jobs: JobStore,
+        runtime: tokio::runtime::Handle,
+    ) -> Result<Self, String> {
         let jobs_root = root.join("jobs");
         let available = Arc::new(AtomicBool::new(true));
         let slot_capacity = configured_slot_capacity();
@@ -589,19 +597,16 @@ impl NativeEngineering {
             1,
             8192,
         );
+        let manager = worker.cgroup_manager();
+        if manager.root().is_some() {
+            drf.set_freeze_hook(manager.clone());
+            drf.set_qos_hook(manager);
+        }
         let engine = NativeWorkflowEngine::new(
             drf.clone(),
             Arc::clone(&available),
             Some(root.join("engineering-checkpoints")),
         )?;
-        let runtime = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(slot_capacity.clamp(2, 4))
-                .enable_all()
-                .thread_name("aios-engineering")
-                .build()
-                .map_err(|e| format!("无法初始化工程调度运行时: {e}"))?,
-        );
         let model_slots = std::env::var("AIOS_ENGINEERING_MODEL_SLOTS")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -618,6 +623,7 @@ impl NativeEngineering {
                 jobs,
                 jobs_root,
                 harmony: None,
+                runtime_psi: None,
                 context: Arc::new(Mutex::new(context)),
                 model_lane: Arc::new(tokio::sync::Semaphore::new(model_slots)),
                 fixtures: Mutex::new(BTreeMap::new()),
@@ -627,6 +633,7 @@ impl NativeEngineering {
                 job_changes: broadcast::Sender::new(128),
             }),
             runtime,
+            canary_salt: uuid::Uuid::new_v4(),
             active: RwLock::new((0..slot_capacity).map(|_| None).collect()),
             slot_capacity,
             proposer: None,
@@ -649,6 +656,14 @@ impl NativeEngineering {
     pub fn with_harmony(mut self, harmony: Arc<HarmonyHarnessManager>) -> Self {
         if let Some(inner) = Arc::get_mut(&mut self.inner) {
             inner.harmony = Some(harmony);
+        }
+        self
+    }
+
+    pub(super) fn with_runtime_psi(mut self, runtime_psi: Arc<RuntimePsi>) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.drf.set_psi_trigger_active(runtime_psi.active());
+            inner.runtime_psi = Some(runtime_psi);
         }
         self
     }
@@ -687,7 +702,7 @@ impl NativeEngineering {
         }
         let weak = Arc::downgrade(self);
         let queue_ready = Arc::clone(&self.inner.queue_ready);
-        let runtime = self.runtime.handle().clone();
+        let runtime = self.runtime.clone();
         let thread = thread::Builder::new()
             .name("aios-engineering-queue".into())
             .spawn(move || {
@@ -966,9 +981,19 @@ impl NativeEngineering {
             .filter(|s| !s.is_empty())
             .unwrap_or(spec.id)
             .to_owned();
+        let fresh_job_id = uuid::Uuid::new_v4().simple().to_string();
+        let selection_id = queued_id
+            .or_else(|| body["resume_job_id"].as_str())
+            .unwrap_or(&fresh_job_id);
+        let population_key = format!("{}:{selection_id}", self.canary_salt);
         let harmony_policy = match (harmony_pref, &self.inner.harmony) {
             (Some(pref), Some(mgr)) => {
-                match mgr.select_for_execution(&policy_task_type, pref, allow_canary) {
+                match mgr.select_for_runtime_execution(
+                    &policy_task_type,
+                    pref,
+                    allow_canary,
+                    &population_key,
+                ) {
                     Ok(policy) => Some(policy),
                     Err(_) => return fail(500, "无法读取 Harmony 策略档案"),
                 }
@@ -1112,7 +1137,7 @@ impl NativeEngineering {
             }
             (id.to_owned(), job, true)
         } else {
-            let id = uuid::Uuid::new_v4().simple().to_string();
+            let id = fresh_job_id;
             let job = json!({
                 "id": id,
                 "preset": "engineering",
@@ -1328,15 +1353,11 @@ impl NativeEngineering {
             .iter_mut()
             .filter_map(|slot| slot.take().map(|job| job.handle))
             .collect();
-        if tokio::runtime::Handle::try_current().is_ok() {
-            while handles.iter().any(|handle| !handle.is_finished()) {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        } else {
+        self.runtime.block_on(async {
             for handle in handles {
-                let _ = self.runtime.block_on(handle);
+                let _ = handle.await;
             }
-        }
+        });
     }
 }
 
@@ -1735,6 +1756,9 @@ impl Inner {
         };
         *previous = Some((Instant::now(), sample.clone()));
         drop(previous);
+        if let Some(runtime_psi) = &self.runtime_psi {
+            self.drf.set_psi_trigger_active(runtime_psi.active());
+        }
         let _ = self.drf.apply_psi_feedback(&sample);
         sample
     }
@@ -2317,16 +2341,21 @@ impl Inner {
             let reported = job["model_usage_reported_calls"].as_u64().unwrap_or(0);
             let total_out = job["model_usage"]["output_tokens"].as_u64();
             let avg_wait_ms = round_ms(cfg.http_admission_ms + cfg.blocking_queue_ms);
+            let mut psi = self.pressure_sample();
+            if let Some(watcher) = &self.runtime_psi {
+                psi.pressure_level = psi.pressure_level.max(watcher.recent_level());
+            }
+            let oom_kills = counter_total(&raw_receipts, "memory.events", "oom_kill");
             let hh_tel = json!({
                 "elapsed_s": elapsed_s,
                 "truncation_502_count": trunc_count,
                 "avg_queue_wait_ms": avg_wait_ms,
-                "oom_kill_count": counter_total(&raw_receipts, "memory.events", "oom_kill"),
+                "oom_kill_count": oom_kills,
                 "nr_throttled": counter_total(&raw_receipts, "cpu.stat", "nr_throttled"),
                 "worker_cpu_us": counter_total(&raw_receipts, "cpu.stat", "usage_usec"),
                 "peak_memory_bytes": peak_worker_memory(&raw_receipts),
                 "worker_resource_source": "cgroup_attempt_receipts",
-                "psi": self.pressure_sample(),
+                "psi": psi,
                 "provider_status_code": job["model_status_code"],
                 "avg_output_tokens": average_output_tokens(&job["model_usage"], calls_n, reported),
                 "total_output_tokens": total_out,
@@ -2353,16 +2382,49 @@ impl Inner {
                 "telemetry": hh_tel,
             });
             if cfg.harmony_auto_evolve || policy.is_canary {
-                if let Ok(evo) = mgr.evolve_from_runtime_feedback(
-                    &cfg.policy_task_type,
-                    policy,
-                    &hh_tel,
-                    accepted,
-                    security_ok,
-                    Some(&id),
-                    &cfg.tenant_id,
-                    cfg.harmony_auto_promote_canary,
-                ) {
+                let tick =
+                    cfg.deadline_duration
+                        .zip(oom_kills)
+                        .and_then(|(deadline, oom_kills)| {
+                            self.drf
+                                .record_runtime_feedback(RuntimeFeedbackObservation {
+                                    task_type: &cfg.policy_task_type,
+                                    latency: cfg.submitted_at.unwrap_or(run_started).elapsed(),
+                                    deadline,
+                                    psi: &psi,
+                                    psi_freeze_events: self
+                                        .runtime_psi
+                                        .as_ref()?
+                                        .freeze_events()?,
+                                    oom_kills,
+                                    group_commit: &engine.checkpoint_store().group_commit_stats(),
+                                })
+                        });
+                let evolution = if let Some(tick) = tick {
+                    job["harmony_runtime_feedback"] = json!(tick);
+                    mgr.evolve_from_scheduler_feedback(
+                        policy,
+                        &hh_tel,
+                        &tick,
+                        accepted,
+                        security_ok,
+                        &id,
+                        &cfg.tenant_id,
+                        cfg.harmony_auto_promote_canary,
+                    )
+                } else {
+                    mgr.evolve_from_runtime_feedback(
+                        &cfg.policy_task_type,
+                        policy,
+                        &hh_tel,
+                        accepted,
+                        security_ok,
+                        Some(&id),
+                        &cfg.tenant_id,
+                        cfg.harmony_auto_promote_canary,
+                    )
+                };
+                if let Ok(evo) = evolution {
                     job["harmony_evolution"] = evo;
                 }
             }
@@ -3566,7 +3628,9 @@ mod tests {
             },
         ))
         .unwrap();
-        let eng = NativeEngineering::open(dir.path(), worker, store).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let eng =
+            NativeEngineering::open(dir.path(), worker, store, runtime.handle().clone()).unwrap();
 
         let body = json!({
             "preset": "engineering",
@@ -3629,7 +3693,9 @@ mod tests {
             },
         ))
         .unwrap();
-        let eng = NativeEngineering::open(dir.path(), worker, store).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let eng =
+            NativeEngineering::open(dir.path(), worker, store, runtime.handle().clone()).unwrap();
 
         let body = json!({
             "preset": "engineering",

@@ -146,6 +146,17 @@ impl Engine {
         let _order = self.admission.lock().expect("admission lock poisoned");
         let requested_model = frame.value.get("model").and_then(Value::as_str);
         let is_mock_requested = requested_model == Some("mock-aios-core");
+        let prefix_affinity = match frame.value.get("prefix_affinity") {
+            None | Some(Value::Bool(true)) => true,
+            Some(Value::Bool(false)) => false,
+            Some(_) => {
+                return Err(ServerFrame::error(
+                    frame.id,
+                    "INVALID_PREFIX_AFFINITY",
+                    "Prefix affinity must be a boolean",
+                ))
+            }
+        };
         let allowed_profiles = match frame.value.get("routing_profiles") {
             Some(Value::Array(profiles))
                 if (1..=8).contains(&profiles.len()) && profiles.iter().all(Value::is_string) =>
@@ -200,7 +211,7 @@ impl Engine {
                     .iter()
                     .map(|(profile, _)| profile.clone())
                     .collect::<Vec<_>>();
-                let prefix = prefix_key(&frame.value);
+                let prefix = prefix_affinity.then(|| prefix_key(&frame.value)).flatten();
                 let lease = self
                     .routing
                     .reserve(&profiles, prefix.as_deref())

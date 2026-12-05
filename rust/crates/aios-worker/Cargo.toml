@@ -40,9 +40,13 @@ rustls-native-certs.workspace = true
 # Apache-2.0, both allowed by plan §0).
 encoding_rs = "0.8"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+aios-ipc = { path = "../aios-ipc" }
+aios-storage = { path = "../aios-storage" }
+
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
-nix = { workspace = true, features = ["signal", "process", "fs", "user"] }
+nix = { workspace = true, features = ["signal", "process", "fs", "user", "time"] }
 
 [dev-dependencies]
 tempfile.workspace = true

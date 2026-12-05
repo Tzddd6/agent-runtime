@@ -11,6 +11,9 @@ pub enum SchedulerError {
     #[error("Tenant scheduling weight must be positive and finite")]
     InvalidTenantWeight,
 
+    #[error("Could not set cpu.weight for agent '{agent}': {reason}")]
+    CpuWeightUpdateFailed { agent: String, reason: String },
+
     #[error("Agent is {0}")]
     AgentInactive(String),
 

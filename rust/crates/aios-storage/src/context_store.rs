@@ -81,10 +81,25 @@ impl Record {
     }
 }
 
-struct CachedObject {
-    data: Arc<Bytes>,
+enum CachedPayload {
+    Heap(Arc<Bytes>),
     #[cfg(target_os = "linux")]
-    arena: std::sync::Weak<SharedArena>,
+    Shared(std::sync::Weak<SharedArena>),
+}
+
+#[cfg(target_os = "linux")]
+struct ArenaBytes(Arc<SharedArena>);
+
+#[cfg(target_os = "linux")]
+impl AsRef<[u8]> for ArenaBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
+struct CachedObject {
+    payload: CachedPayload,
+    len: usize,
     latest: u64,
     previous: Option<u64>,
 }
@@ -97,12 +112,22 @@ struct Cache {
 }
 
 impl Cache {
-    fn get(&mut self, id: &str) -> Option<Arc<Bytes>> {
+    fn touch(&mut self, id: &str) -> Option<&CachedPayload> {
         let entry = self.entries.get_mut(id)?;
         self.sequence += 1;
         entry.previous = Some(entry.latest);
         entry.latest = self.sequence;
-        Some(entry.data.clone())
+        Some(&entry.payload)
+    }
+
+    fn get(&mut self, id: &str) -> Option<Arc<Bytes>> {
+        match self.touch(id)? {
+            CachedPayload::Heap(bytes) => Some(bytes.clone()),
+            #[cfg(target_os = "linux")]
+            CachedPayload::Shared(arena) => arena
+                .upgrade()
+                .map(|arena| Arc::new(Bytes::from_owner(ArenaBytes(arena)))),
+        }
     }
 
     fn insert(&mut self, id: &str, data: Arc<Bytes>, capacity: usize) {
@@ -110,6 +135,7 @@ impl Cache {
         if capacity == 0 || data.len() > MAX_CACHE_BYTES || self.get(id).is_some() {
             return;
         }
+        self.remove(id);
         while self.entries.len() >= capacity || self.bytes > MAX_CACHE_BYTES - data.len() {
             // Pages seen only once precede pages with two accesses. Among warm
             // pages, evict the one whose second-most-recent access is oldest.
@@ -128,9 +154,8 @@ impl Cache {
         self.entries.insert(
             id.to_owned(),
             CachedObject {
-                data,
-                #[cfg(target_os = "linux")]
-                arena: std::sync::Weak::new(),
+                len: data.len(),
+                payload: CachedPayload::Heap(data),
                 latest: self.sequence,
                 previous: None,
             },
@@ -139,7 +164,7 @@ impl Cache {
 
     fn remove(&mut self, id: &str) {
         if let Some(entry) = self.entries.remove(id) {
-            self.bytes -= entry.data.len();
+            self.bytes -= entry.len;
         }
     }
 }
@@ -427,20 +452,23 @@ impl ContextStore {
             .ok_or_else(|| Error::Missing(format!("Context object '{id}' not found")))
     }
 
-    pub fn get(&mut self, id: &str, reader: &str) -> Result<Arc<Bytes>> {
-        let record = self
-            .records
-            .get(id)
-            .ok_or_else(|| Error::Missing(format!("Context object '{id}' not found")))?;
+    fn entitled_record(&self, id: &str, reader: &str) -> Result<&Record> {
+        let record = self.record(id)?;
         if !record.acl.contains(reader) {
             return Err(Error::Denied(format!(
                 "Context ACL isolation blocked agent '{reader}' from reading '{id}'"
             )));
         }
+        Ok(record)
+    }
+
+    pub fn get(&mut self, id: &str, reader: &str) -> Result<Arc<Bytes>> {
+        self.entitled_record(id, reader)?;
         if let Some(raw) = self.cache.get(id) {
             self.cache_hits += 1;
             return Ok(raw);
         }
+        let record = self.record(id)?;
         let data = decode_file(record.path(), record.metadata["compressed"] == true)?;
         if record.metadata["sha256"] != sha256_hex(&data) {
             return Err(Error::Invalid(format!(
@@ -456,21 +484,27 @@ impl ContextStore {
     /// mapping among readers without retaining a second permanent copy.
     #[cfg(target_os = "linux")]
     pub fn shared_arena(&mut self, id: &str, reader: &str) -> Result<Arc<SharedArena>> {
-        let raw = self.get(id, reader)?;
+        self.entitled_record(id, reader)?;
         if let Some(arena) = self
             .cache
             .entries
             .get(id)
-            .and_then(|entry| entry.arena.upgrade())
+            .and_then(|entry| match &entry.payload {
+                CachedPayload::Shared(arena) => arena.upgrade(),
+                CachedPayload::Heap(_) => None,
+            })
         {
+            let _ = self.cache.touch(id);
+            self.cache_hits += 1;
             return Ok(arena);
         }
+        let raw = self.get(id, reader)?;
         let owner = self.record(id)?.metadata["owner_agent"]
             .as_str()
             .ok_or_else(|| Error::Invalid("Missing context owner".into()))?;
         let arena = Arc::new(SharedArena::new(owner, &raw)?);
         if let Some(entry) = self.cache.entries.get_mut(id) {
-            entry.arena = Arc::downgrade(&arena);
+            entry.payload = CachedPayload::Shared(Arc::downgrade(&arena));
         }
         Ok(arena)
     }
@@ -666,6 +700,35 @@ mod tests {
         let mut reopened = ContextStore::open(dir.path(), 256, 0, false).unwrap();
         assert_eq!(reopened.get(&id, "owner").unwrap().len(), LIMIT);
         assert_eq!(reopened.stats().unwrap()["unique_objects"], 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shared_arena_replaces_the_raw_cache_and_remains_acl_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ContextStore::open(dir.path(), usize::MAX, 1, true).unwrap();
+        let data = b"shared context";
+        let id = store.put("owner", data.to_vec(), &[], &[], None).unwrap();
+        let arena = store.shared_arena(&id, "owner").unwrap();
+        assert!(matches!(
+            store.cache.entries[&id].payload,
+            CachedPayload::Shared(_)
+        ));
+        assert!(matches!(
+            store.shared_arena(&id, "stranger"),
+            Err(Error::Denied(_))
+        ));
+        let read = store.get(&id, "owner").unwrap();
+        assert_eq!(read.as_ptr(), arena.as_bytes().as_ptr());
+        assert!(Arc::ptr_eq(
+            &arena,
+            &store.shared_arena(&id, "owner").unwrap()
+        ));
+        drop(arena);
+        assert_eq!(&read[..], data);
+        drop(read);
+        assert_eq!(&store.get(&id, "owner").unwrap()[..], data);
+        assert_eq!(store.cache.bytes, data.len());
     }
 
     #[test]

@@ -149,6 +149,11 @@ impl PyCheckpointStore {
         Ok(Self { inner: store })
     }
 
+    fn group_commit_stats(&self) -> PyResult<String> {
+        serde_json::to_string(&self.inner.group_commit_stats())
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+    }
+
     fn begin_new_run(&self, py: Python<'_>, wf_id: &str, plan_sig: &str) -> PyResult<()> {
         py.detach(|| self.inner.begin_new_run(wf_id, plan_sig))
             .map_err(map_checkpoint_err)

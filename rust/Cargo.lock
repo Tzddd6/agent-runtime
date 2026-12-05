@@ -39,6 +39,7 @@ dependencies = [
 name = "aios-harmony"
 version = "0.2.0"
 dependencies = [
+ "aios-proto",
  "parking_lot",
  "rusqlite",
  "serde",
@@ -165,12 +166,16 @@ dependencies = [
  "aios-workflow",
  "arc-swap",
  "axum",
+ "bytes",
  "flate2",
  "form_urlencoded",
+ "httpdate",
  "libc",
  "parking_lot",
+ "rustix",
  "serde_json",
  "sha2",
+ "socket2",
  "subtle",
  "tempfile",
  "tokio",
@@ -185,7 +190,9 @@ name = "aios-worker"
 version = "0.2.0"
 dependencies = [
  "aios-cgroup",
+ "aios-ipc",
  "aios-proto",
+ "aios-storage",
  "encoding_rs",
  "libc",
  "nix",

@@ -37,6 +37,8 @@ mod linux;
 mod windows;
 
 pub use error::{CgroupError, CgroupResult};
+#[cfg(target_os = "linux")]
+pub use linux::psi_trigger::{CgroupQosPair, PsiPreemptionStats, PsiTriggerWatcher};
 
 pub use fallback::FallbackIsolation;
 #[cfg(windows)]

@@ -289,6 +289,11 @@ for stage, path in produced.items():
         stages[stage] = {"path": path, "sha256": sha(path) if stage != "N7" and exists else None,
                          "status": "produced" if exists else "not_produced", "binding": fields["binding_source"],
                          "related": [item for item in related.get(stage, []) if (Path(evidence) / item).is_file()]}
+    if stage == "N6":
+        stages[stage]["related_sha256"] = {
+            item: sha(Path(evidence) / item) for item in related[stage]
+            if (Path(evidence) / item).is_file()
+        }
 summary = {
     "schema": "aios.final_check_rust.v1", "overall": fields["overall"], "failed_step": fields["failed_step"] or None,
     "failed_reason": fields["failed_reason"] or None,

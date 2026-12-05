@@ -811,6 +811,39 @@ impl DegradedManager {
     }
 }
 
+impl aios_proto::AgentQosHook for CgroupManager {
+    fn set_cpu_weight(&self, agent: &str, weight: u32) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        if let ManagerInner::Linux(manager) = &self.inner {
+            return manager
+                .set_cpu_weight(agent, weight)
+                .map_err(|error| error.to_string());
+        }
+        let _ = (agent, weight);
+        Err("cpu.weight requires delegated cgroup v2".to_owned())
+    }
+
+    fn preempt_background(&self, _reason: &str) -> Result<u64, String> {
+        #[cfg(target_os = "linux")]
+        if let ManagerInner::Linux(manager) = &self.inner {
+            return manager
+                .preempt_background()
+                .map_err(|error| error.to_string());
+        }
+        Err("PSI preemption requires delegated cgroup v2".to_owned())
+    }
+
+    fn restore_background(&self) -> Result<u64, String> {
+        #[cfg(target_os = "linux")]
+        if let ManagerInner::Linux(manager) = &self.inner {
+            return manager
+                .restore_background()
+                .map_err(|error| error.to_string());
+        }
+        Err("PSI preemption requires delegated cgroup v2".to_owned())
+    }
+}
+
 impl aios_proto::AgentFreezeHook for CgroupManager {
     fn freeze_agent(
         &self,

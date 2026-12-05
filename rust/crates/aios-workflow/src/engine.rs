@@ -1,6 +1,8 @@
 //! Async DAG workflow engine backed by DRF admission, incremental WAL checkpoints, and JoinSet.
 
-use crate::checkpoint::{now_unix_secs, CheckpointSnapshot, CheckpointStore};
+use crate::checkpoint::{
+    now_unix_secs, transition_record, CheckpointRecord, CheckpointSnapshot, CheckpointStore,
+};
 use crate::contract::validate_contract;
 use crate::dag::{
     validate_workflow_id, DagNodeSpec, TaskState, WorkflowDag, WorkflowGraphSnapshot,
@@ -277,6 +279,7 @@ pub struct NativeWorkflowEngine {
     checkpoint_store: CheckpointStore,
     graph_store: GraphStore,
     context_hook: Option<Arc<dyn WorkflowContextHook>>,
+    fifo: bool,
 }
 
 impl NativeWorkflowEngine {
@@ -292,6 +295,7 @@ impl NativeWorkflowEngine {
             checkpoint_store: CheckpointStore::new(checkpoint_dir)?,
             graph_store: GraphStore::new(),
             context_hook: None,
+            fifo: std::env::var_os("AIOS_WORKFLOW_SCHEDULER").is_some_and(|mode| mode == "fifo"),
         })
     }
 
@@ -345,10 +349,13 @@ impl NativeWorkflowEngine {
         &self,
         workflow_id: &str,
         tasks: Vec<DagNodeSpec>,
-        options: WorkflowRunOptions,
+        mut options: WorkflowRunOptions,
         executor: Arc<dyn WorkflowTaskExecutor>,
         mut replayable_tasks: HashSet<String>,
     ) -> Result<WorkflowReport, String> {
+        if self.fifo {
+            options.strategy = SchedulingStrategy::Fifo;
+        }
         replayable_tasks.extend(options.replayable_tasks.iter().map(|id| (*id).to_owned()));
         validate_workflow_id(workflow_id)?;
         if options.max_workers == 0 || options.max_workers > MAX_WORKERS_LIMIT {
@@ -650,10 +657,11 @@ impl NativeWorkflowEngine {
                     .iter()
                     .filter_map(|tid| {
                         dag.get(tid).map(|n| {
-                            let share = self
-                                .drf
-                                .get_or_create_agent(n.spec.agent_name())
-                                .dominant_share;
+                            let share = if options.strategy == SchedulingStrategy::Fifo {
+                                0.0
+                            } else {
+                                self.drf.scheduling_score(n.spec.agent_name())
+                            };
                             let depth = cp_depths
                                 .as_ref()
                                 .and_then(|m| m.get(tid).copied())
@@ -679,8 +687,9 @@ impl NativeWorkflowEngine {
                     }
                 }
 
+                let mut batch = DispatchBatch::default();
                 for (_, _, _, chosen_id) in candidates {
-                    if join_set.len() >= options.max_workers {
+                    if join_set.len() + batch.tasks.len() >= options.max_workers {
                         break;
                     }
                     let Some(node_spec) = dag.get(&chosen_id).map(|n| n.spec.clone()) else {
@@ -696,21 +705,17 @@ impl NativeWorkflowEngine {
                     match self.drf.try_admit_and_acquire(&agent_name, Some(req_vec)) {
                         AdmitOutcome::Admitted(held_vec) => {
                             blocked_since = None;
-                            if self
-                                .dispatch_admitted_task(
-                                    workflow_id,
-                                    plan_sig,
-                                    &chosen_id,
-                                    held_vec,
-                                    replayable_tasks.contains(&chosen_id),
-                                    options,
-                                    dag,
-                                    events,
-                                    join_set,
-                                    executor,
-                                )
-                                .await?
-                            {
+                            if self.prepare_task_dispatch(
+                                workflow_id,
+                                plan_sig,
+                                &chosen_id,
+                                held_vec,
+                                replayable_tasks.contains(&chosen_id),
+                                options,
+                                dag,
+                                events,
+                                &mut batch,
+                            )? {
                                 dispatched_any = true;
                             } else {
                                 terminated_or_unschedulable = true;
@@ -729,17 +734,18 @@ impl NativeWorkflowEngine {
                                 "time": now_unix_secs(),
                             });
                             events.push(ev.clone());
-                            self.checkpoint_store
-                                .append_terminal_async(
-                                    workflow_id,
-                                    Some(plan_sig),
-                                    &chosen_id,
-                                    TaskState::Failed,
-                                    None,
-                                    None,
-                                    &ev,
-                                )
-                                .await?;
+                            batch.records.push(transition_record(
+                                workflow_id,
+                                Some(plan_sig),
+                                &chosen_id,
+                                TaskState::Failed,
+                                None,
+                                None,
+                                &ev,
+                                &[],
+                                &[],
+                                None,
+                            ));
                             self.graph_store.publish(dag.graph_snapshot());
                             terminated_or_unschedulable = true;
                         }
@@ -756,23 +762,32 @@ impl NativeWorkflowEngine {
                                 "time": now_unix_secs(),
                             });
                             events.push(ev.clone());
-                            self.checkpoint_store
-                                .append_terminal_async(
-                                    workflow_id,
-                                    Some(plan_sig),
-                                    &chosen_id,
-                                    TaskState::Unschedulable,
-                                    None,
-                                    None,
-                                    &ev,
-                                )
-                                .await?;
+                            batch.records.push(transition_record(
+                                workflow_id,
+                                Some(plan_sig),
+                                &chosen_id,
+                                TaskState::Unschedulable,
+                                None,
+                                None,
+                                &ev,
+                                &[],
+                                &[],
+                                None,
+                            ));
                             self.graph_store.publish(dag.graph_snapshot());
                             terminated_or_unschedulable = true;
                         }
-                        AdmitOutcome::WaitPaused | AdmitOutcome::WaitCapacity => {}
+                        AdmitOutcome::WaitPaused | AdmitOutcome::WaitCapacity => {
+                            if self.fifo {
+                                ready_ids.clear();
+                                ready_ids.push(chosen_id);
+                                break;
+                            }
+                        }
                     }
                 }
+                self.flush_dispatch_batch(workflow_id, batch, join_set, executor)
+                    .await?;
             }
 
             if dispatched_any || terminated_or_unschedulable {
@@ -838,7 +853,8 @@ impl NativeWorkflowEngine {
             match outcome {
                 Ok(AdmitOutcome::Admitted(held)) => {
                     blocked_since = None;
-                    self.dispatch_admitted_task(
+                    let mut batch = DispatchBatch::default();
+                    self.prepare_task_dispatch(
                         workflow_id,
                         plan_sig,
                         id,
@@ -847,10 +863,10 @@ impl NativeWorkflowEngine {
                         options,
                         dag,
                         events,
-                        join_set,
-                        executor,
-                    )
-                    .await?;
+                        &mut batch,
+                    )?;
+                    self.flush_dispatch_batch(workflow_id, batch, join_set, executor)
+                        .await?;
                 }
                 Ok(_) => continue,
                 Err(SchedulerError::SchedulerStopped) => {
@@ -866,7 +882,7 @@ impl NativeWorkflowEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn dispatch_admitted_task(
+    fn prepare_task_dispatch(
         &self,
         workflow_id: &str,
         plan_sig: &str,
@@ -876,17 +892,16 @@ impl NativeWorkflowEngine {
         options: &WorkflowRunOptions,
         dag: &mut WorkflowDag,
         events: &mut Vec<Value>,
-        join_set: &mut InFlightTasks,
-        executor: &Arc<dyn WorkflowTaskExecutor>,
+        batch: &mut DispatchBatch,
     ) -> Result<bool, String> {
-        let mut release_guard = Some(DrfReleaseGuard {
+        let release_guard = DrfReleaseGuard {
             drf: self.drf.clone(),
             agent_name: dag
                 .get(chosen_id)
                 .map(|n| n.spec.agent_name().to_string())
                 .unwrap_or_else(|| chosen_id.to_string()),
             held_vec: Some(held_vec),
-        });
+        };
 
         let Some(spec) = dag.get(chosen_id).map(|n| n.spec.clone()) else {
             return Ok(false);
@@ -929,7 +944,7 @@ impl NativeWorkflowEngine {
         }
 
         if let Some(err) = acl_error {
-            drop(release_guard.take());
+            drop(release_guard);
             let err_val = json!({ "error": err });
             if let Some(node) = dag.get_mut(chosen_id) {
                 node.state = TaskState::Failed;
@@ -945,17 +960,18 @@ impl NativeWorkflowEngine {
                 "time": now_unix_secs(),
             });
             events.push(ev.clone());
-            self.checkpoint_store
-                .append_terminal_async(
-                    workflow_id,
-                    Some(plan_sig),
-                    chosen_id,
-                    TaskState::Failed,
-                    Some(&err_val),
-                    None,
-                    &ev,
-                )
-                .await?;
+            batch.records.push(transition_record(
+                workflow_id,
+                Some(plan_sig),
+                chosen_id,
+                TaskState::Failed,
+                Some(&err_val),
+                None,
+                &ev,
+                &[],
+                &[],
+                None,
+            ));
             self.graph_store.publish(dag.graph_snapshot());
             return Ok(false);
         }
@@ -990,39 +1006,65 @@ impl NativeWorkflowEngine {
                 .as_secs_f64(),
             idempotent: replayable,
         };
-        self.checkpoint_store
-            .append_transition_async(
-                workflow_id,
-                Some(plan_sig),
-                chosen_id,
-                TaskState::Running,
-                None,
-                None,
-                &running_ev,
-                &[],
-                &[],
-                Some(&lease),
-            )
-            .await?;
-
-        let task_id = chosen_id.to_string();
-        let exec = Arc::clone(executor);
-        if executor.delegates_admission(&spec)? {
-            // A nested syscall owns its reservation until process cleanup is confirmed.
-            drop(release_guard.take());
-        }
-        let guard_for_task = release_guard.take();
-
-        join_set.spawn(task_id, attempt_no, async move {
-            let _held = guard_for_task;
-            let contract = spec.contract.clone();
-            let raw_res = exec.execute(spec, upstream_views, attempt_no).await;
-            let val = raw_res?;
-            validate_contract(&val, contract.as_ref())?;
-            Ok(val)
+        batch.records.push(transition_record(
+            workflow_id,
+            Some(plan_sig),
+            chosen_id,
+            TaskState::Running,
+            None,
+            None,
+            &running_ev,
+            &[],
+            &[],
+            Some(&lease),
+        ));
+        batch.tasks.push(PendingDispatch {
+            spec,
+            upstream_views,
+            attempt_no,
+            release_guard,
         });
-
         Ok(true)
+    }
+
+    async fn flush_dispatch_batch(
+        &self,
+        workflow_id: &str,
+        batch: DispatchBatch,
+        join_set: &mut InFlightTasks,
+        executor: &Arc<dyn WorkflowTaskExecutor>,
+    ) -> Result<(), String> {
+        // Any error during this barrier drops all prepared reservations and
+        // launches no side effect from this batch.
+        self.checkpoint_store
+            .append_batch_async(workflow_id, batch.records)
+            .await?;
+        for task in batch.tasks {
+            let PendingDispatch {
+                spec,
+                upstream_views,
+                attempt_no,
+                release_guard,
+            } = task;
+            let task_id = spec.id.clone();
+            let exec = Arc::clone(executor);
+            let guard_for_task = if executor.delegates_admission(&spec)? {
+                // A nested syscall owns its reservation until process cleanup is confirmed.
+                drop(release_guard);
+                None
+            } else {
+                Some(release_guard)
+            };
+
+            join_set.spawn(task_id, attempt_no, async move {
+                let _held = guard_for_task;
+                let contract = spec.contract.clone();
+                let val = exec.execute(spec, upstream_views, attempt_no).await?;
+                validate_contract(&val, contract.as_ref())?;
+                Ok(val)
+            });
+        }
+        Ok(())
     }
 
     async fn handle_task_completion(
@@ -1258,6 +1300,19 @@ fn recover_spawn_tasks(dag: &mut WorkflowDag, saved: &CheckpointSnapshot) -> Res
         dag.spawn_batch(&parent_id, to_recover)?;
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct DispatchBatch {
+    records: Vec<CheckpointRecord>,
+    tasks: Vec<PendingDispatch>,
+}
+
+struct PendingDispatch {
+    spec: DagNodeSpec,
+    upstream_views: BTreeMap<String, Value>,
+    attempt_no: u32,
+    release_guard: DrfReleaseGuard,
 }
 
 #[derive(Default)]

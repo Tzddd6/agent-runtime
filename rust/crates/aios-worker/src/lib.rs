@@ -23,6 +23,8 @@ pub const SANDBOX_POLICY_ENV: &str = "AIOS_SANDBOX_POLICY";
 pub const ZIP_ALLOW_LANDLOCK_ENOSYS_ENV: &str = "AIOS_PROJECT_ZIP_ALLOW_LANDLOCK_ENOSYS";
 
 pub mod client;
+#[cfg(target_os = "linux")]
+pub mod context_consumer;
 pub mod daemon;
 pub mod executor;
 pub mod oneshot;
@@ -30,6 +32,8 @@ pub mod process_service;
 mod project_zip;
 pub mod supervisor;
 pub mod tools;
+#[cfg(target_os = "linux")]
+pub mod zygote;
 
 pub use client::ResidentClient;
 pub use executor::{

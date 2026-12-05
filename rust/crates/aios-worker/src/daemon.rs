@@ -298,8 +298,41 @@ pub fn serve_unix_with_sandbox(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let result = runtime.block_on(serve_unix_async(path, sandbox));
+    let result = runtime.block_on(serve_unix_async(path, sandbox, || Ok(())));
     let _ = std::fs::remove_file(path);
+    result
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn warm_resident() -> io::Result<()> {
+    match handle_frame(
+        br#"{"op":"exec","operation":"math.calculate","params":{"expression":"2+2"}}"#,
+        None,
+    ) {
+        Step::Continue(response) if serde_json::from_slice::<ResidentResponse>(&response)?.ok => {
+            Ok(())
+        }
+        _ => Err(io::Error::other("Native worker prewarm failed")),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn serve_fresh_unix(
+    path: &Path,
+    sandbox: &aios_proto::SandboxReport,
+    ready: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let mut bound = false;
+    let result = runtime.block_on(serve_unix_async(path, Some(sandbox), || {
+        bound = true;
+        ready()
+    }));
+    if bound {
+        let _ = std::fs::remove_file(path);
+    }
     result
 }
 
@@ -307,6 +340,7 @@ pub fn serve_unix_with_sandbox(
 async fn serve_unix_async(
     path: &Path,
     sandbox: Option<&aios_proto::SandboxReport>,
+    ready: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt};
 
@@ -383,6 +417,7 @@ async fn serve_unix_async(
     }
 
     let listener = tokio::net::UnixListener::bind(path)?;
+    ready()?;
     let (stream, _address) = listener.accept().await?;
     drop(listener);
     let (read_half, write_half) = stream.into_split();

@@ -1,8 +1,8 @@
 //! Incremental JSONL WAL checkpointing, compaction, and crash-safe resume validation.
 
 use crate::dag::{validate_workflow_id, DagNodeSpec, SpawnedTaskBatch, TaskState};
-use aios_proto::LeaseRecord;
-use parking_lot::Mutex;
+use aios_proto::{GroupCommitStats, LeaseRecord};
+use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -237,13 +237,32 @@ fn sync_with_timing<T>(sync: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     result
 }
 
-type WalSlot = Arc<Mutex<Option<File>>>;
+#[derive(Debug, Default)]
+struct WalSlot {
+    lifecycle: RwLock<()>,
+    file: Mutex<Option<File>>,
+    queue: Mutex<CommitQueue>,
+    progress: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct CommitQueue {
+    flushing: bool,
+    pending: Vec<CommitRequest>,
+}
+
+#[derive(Debug)]
+struct CommitRequest {
+    records: Vec<CheckpointRecord>,
+    receipt: Arc<Mutex<Option<Result<(), String>>>>,
+}
 
 /// Manages durable workflow checkpoints using an incremental JSONL WAL and atomic JSON snapshots.
 #[derive(Debug, Clone)]
 pub struct CheckpointStore {
     checkpoint_dir: Option<PathBuf>,
-    wal_files: Arc<Mutex<HashMap<PathBuf, WalSlot>>>,
+    wal_files: Arc<Mutex<HashMap<PathBuf, Arc<WalSlot>>>>,
+    group_commit: Arc<Mutex<GroupCommitStats>>,
 }
 
 impl CheckpointStore {
@@ -256,6 +275,7 @@ impl CheckpointStore {
         Ok(Self {
             checkpoint_dir,
             wal_files: Arc::new(Mutex::new(HashMap::new())),
+            group_commit: Arc::new(Mutex::new(GroupCommitStats::default())),
         })
     }
 
@@ -276,12 +296,12 @@ impl CheckpointStore {
             .map(|dir| dir.join(format!("{workflow_id}_checkpoint.wal")))
     }
 
-    fn wal_slot(&self, path: &Path) -> WalSlot {
+    fn wal_slot(&self, path: &Path) -> Arc<WalSlot> {
         let mut slots = self.wal_files.lock();
         Arc::clone(slots.entry(path.to_path_buf()).or_default())
     }
 
-    fn forget_wal_slot(&self, path: &Path, slot: &WalSlot) {
+    fn forget_wal_slot(&self, path: &Path, slot: &Arc<WalSlot>) {
         let mut slots = self.wal_files.lock();
         if Arc::strong_count(slot) == 2 {
             slots.remove(path);
@@ -363,29 +383,42 @@ impl CheckpointStore {
             return Ok(());
         };
         let slot = self.wal_slot(&wal);
-        let mut cached = slot.lock();
+        let _lifecycle = slot.lifecycle.write();
+        let mut cached = slot.file.lock();
         *cached = None;
         let temporary = wal.with_extension("wal.tmp");
-        {
-            let mut file = File::create(&temporary).map_err(|e| {
-                format!("Failed to create fresh WAL '{}': {e}", temporary.display())
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&temporary)
+            .map_err(|error| {
+                format!(
+                    "Failed to create fresh WAL '{}': {error}",
+                    temporary.display()
+                )
             })?;
-            write_jsonl_line(
-                &mut file,
-                &CheckpointRecord::Reset {
-                    workflow_id: workflow_id.to_owned(),
-                    plan_signature: plan_sig.to_owned(),
-                    updated_at: now_unix_secs(),
-                },
-            )?;
-            sync_with_timing(|| file.sync_all())
-                .map_err(|e| format!("Failed to sync fresh WAL: {e}"))?;
-        }
-        fs::rename(&temporary, &wal)
-            .map_err(|e| format!("Failed to replace checkpoint WAL '{}': {e}", wal.display()))?;
-        let result = self.sync_directory();
-        self.forget_wal_slot(&wal, &slot);
-        result
+        write_jsonl_line(
+            &mut file,
+            &CheckpointRecord::Reset {
+                workflow_id: workflow_id.to_owned(),
+                plan_signature: plan_sig.to_owned(),
+                updated_at: now_unix_secs(),
+            },
+        )?;
+        sync_with_timing(|| file.sync_all())
+            .map_err(|error| format!("Failed to sync fresh WAL: {error}"))?;
+        fs::rename(&temporary, &wal).map_err(|error| {
+            format!(
+                "Failed to replace checkpoint WAL '{}': {error}",
+                wal.display()
+            )
+        })?;
+        self.sync_directory()?;
+        // This fd already refers to the synced, published WAL inode.
+        *cached = Some(file);
+        Ok(())
     }
 
     fn sync_directory(&self) -> Result<(), String> {
@@ -490,30 +523,41 @@ impl CheckpointStore {
         if self.checkpoint_dir.is_none() {
             return Ok(());
         }
-        let workflow_id = workflow_id.to_owned();
-        let plan_sig = plan_sig.map(str::to_owned);
-        let task_id = task_id.to_owned();
-        let result = result.cloned();
-        let context_ref = context_ref.map(str::to_owned);
-        let event = event.clone();
-        let spawned_ids = spawned_ids.to_vec();
-        let spawned_specs = spawned_specs.to_vec();
-        let lease = lease.cloned();
-        self.offload(move |store| {
-            store.append_transition(
-                &workflow_id,
-                plan_sig.as_deref(),
-                &task_id,
+        self.append_batch_async(
+            workflow_id,
+            vec![transition_record(
+                workflow_id,
+                plan_sig,
+                task_id,
                 state,
-                result.as_ref(),
-                context_ref.as_deref(),
-                &event,
-                &spawned_ids,
-                &spawned_specs,
-                lease.as_ref(),
-            )
-        })
+                result,
+                context_ref,
+                event,
+                spawned_ids,
+                spawned_specs,
+                lease,
+            )],
+        )
         .await
+    }
+
+    pub(crate) async fn append_batch_async(
+        &self,
+        workflow_id: &str,
+        records: Vec<CheckpointRecord>,
+    ) -> Result<(), String> {
+        if self.checkpoint_dir.is_none() || records.is_empty() {
+            return Ok(());
+        }
+        let workflow_id = workflow_id.to_owned();
+        self.offload(move |store| store.commit_records(&workflow_id, records))
+            .await
+    }
+
+    /// Counts durable transition batches, records and data syncs from this store.
+    #[must_use]
+    pub fn group_commit_stats(&self) -> GroupCommitStats {
+        self.group_commit.lock().clone()
     }
 
     /// Appends a state transition and any children created by it as a single durable record.
@@ -557,16 +601,78 @@ impl CheckpointStore {
         spawned_specs: &[DagNodeSpec],
         lease: Option<&LeaseRecord>,
     ) -> Result<(), String> {
+        if self.checkpoint_dir.is_none() {
+            return validate_workflow_id(workflow_id);
+        }
+        self.commit_records(
+            workflow_id,
+            vec![transition_record(
+                workflow_id,
+                plan_sig,
+                task_id,
+                state,
+                result,
+                context_ref,
+                event,
+                spawned_ids,
+                spawned_specs,
+                lease,
+            )],
+        )
+    }
+
+    fn commit_records(
+        &self,
+        workflow_id: &str,
+        records: Vec<CheckpointRecord>,
+    ) -> Result<(), String> {
         validate_workflow_id(workflow_id)?;
         let Some(wal_path) = self.wal_path(workflow_id) else {
             return Ok(());
         };
         let slot = self.wal_slot(&wal_path);
-        let mut cached = slot.lock();
+        // Snapshot replacement and explicit reset must wait for every admitted
+        // writer, including followers waiting for an in-progress group commit.
+        let _lifecycle = slot.lifecycle.read();
+        let receipt = Arc::new(Mutex::new(None));
+        let mut queue = slot.queue.lock();
+        queue.pending.push(CommitRequest {
+            records,
+            receipt: Arc::clone(&receipt),
+        });
+        loop {
+            if let Some(result) = receipt.lock().take() {
+                return result;
+            }
+            if queue.flushing {
+                slot.progress.wait(&mut queue);
+                continue;
+            }
+
+            queue.flushing = true;
+            let batch = std::mem::take(&mut queue.pending);
+            drop(queue);
+            let result = self.write_batch(&slot, &wal_path, &batch);
+            queue = slot.queue.lock();
+            for request in batch {
+                *request.receipt.lock() = Some(result.clone());
+            }
+            queue.flushing = false;
+            slot.progress.notify_all();
+        }
+    }
+
+    fn write_batch(
+        &self,
+        slot: &WalSlot,
+        wal_path: &Path,
+        batch: &[CommitRequest],
+    ) -> Result<(), String> {
+        let mut cached = slot.file.lock();
         let result = (|| {
             if cached
                 .as_ref()
-                .is_some_and(|file| !file_is_current(file, &wal_path))
+                .is_some_and(|file| !file_is_current(file, wal_path))
             {
                 *cached = None;
             }
@@ -582,7 +688,7 @@ impl CheckpointStore {
                         .truncate(false)
                         .read(true)
                         .write(true)
-                        .open(&wal_path)
+                        .open(wal_path)
                         .map_err(|error| {
                             format!(
                                 "Failed to open checkpoint WAL '{}': {error}",
@@ -590,6 +696,9 @@ impl CheckpointStore {
                             )
                         })?,
                 );
+                // Persist the directory entry before allowing an acknowledged
+                // write, including after a failed or interrupted earlier open.
+                self.sync_directory()?;
             }
             let file = cached.as_mut().ok_or("Checkpoint WAL was not opened")?;
             file.lock().map_err(|error| {
@@ -598,20 +707,7 @@ impl CheckpointStore {
                     wal_path.display()
                 )
             })?;
-            let append = self.write_transition(
-                file,
-                &wal_path,
-                workflow_id,
-                plan_sig,
-                task_id,
-                state,
-                result,
-                context_ref,
-                event,
-                spawned_ids,
-                spawned_specs,
-                lease,
-            );
+            let append = self.write_batch_locked(file, wal_path, batch);
             let unlock = file.unlock().map_err(|error| {
                 format!(
                     "Failed to unlock checkpoint WAL '{}': {error}",
@@ -621,27 +717,16 @@ impl CheckpointStore {
             append.and(unlock)
         })();
         if result.is_err() {
-            // Drop the descriptor after failure, including when unlocking failed.
             *cached = None;
         }
         result
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn write_transition(
+    fn write_batch_locked(
         &self,
         file: &mut File,
         wal_path: &Path,
-        workflow_id: &str,
-        plan_sig: Option<&str>,
-        task_id: &str,
-        state: TaskState,
-        result: Option<&Value>,
-        context_ref: Option<&str>,
-        event: &Value,
-        spawned_ids: &[String],
-        spawned_specs: &[DagNodeSpec],
-        lease: Option<&LeaseRecord>,
+        batch: &[CommitRequest],
     ) -> Result<(), String> {
         let need_init = prepare_wal_append(file).map_err(|error| {
             format!(
@@ -649,44 +734,51 @@ impl CheckpointStore {
                 wal_path.display()
             )
         })? == 0;
-        let now = now_unix_secs();
+        let mut records = batch.iter().flat_map(|request| &request.records);
+        let mut bytes = Vec::new();
         if need_init {
-            let init_rec = CheckpointRecord::Init {
-                workflow_id: workflow_id.to_string(),
-                plan_signature: plan_sig.map(str::to_string),
-                updated_at: now,
-            };
-            write_jsonl_line(file, &init_rec)?;
+            if let Some(CheckpointRecord::State {
+                workflow_id,
+                plan_signature,
+                updated_at,
+                ..
+            }) = records.clone().next()
+            {
+                encode_jsonl(
+                    &mut bytes,
+                    &CheckpointRecord::Init {
+                        workflow_id: workflow_id.clone(),
+                        plan_signature: plan_signature.clone(),
+                        updated_at: *updated_at,
+                    },
+                )?;
+            }
         }
 
-        let rec = CheckpointRecord::State {
-            workflow_id: workflow_id.to_string(),
-            plan_signature: plan_sig.map(str::to_string),
-            task_id: task_id.to_string(),
-            state: state.as_str().to_string(),
-            spawned_ids: spawned_ids.to_vec(),
-            spawned_specs: spawned_specs.to_vec(),
-            attempt: event_attempt(event),
-            lease: lease.cloned(),
-            result: result.cloned(),
-            context_ref: context_ref.map(str::to_string),
-            event: if event.is_null() {
-                None
-            } else {
-                Some(event.clone())
-            },
-            updated_at: now,
-        };
-        write_jsonl_line(file, &rec)?;
-        sync_with_timing(|| file.sync_data()).map_err(|e| {
+        let mut count = 0u64;
+        for record in &mut records {
+            encode_jsonl(&mut bytes, record)?;
+            count += 1;
+        }
+        file.write_all(&bytes).map_err(|error| {
             format!(
-                "Failed to sync checkpoint WAL '{}': {e}",
+                "Failed to append checkpoint WAL '{}': {error}",
                 wal_path.display()
             )
         })?;
-        if need_init {
-            self.sync_directory()?;
-        }
+        self.group_commit.lock().fsync_calls += 1;
+        sync_with_timing(|| file.sync_data()).map_err(|error| {
+            format!(
+                "Failed to sync checkpoint WAL '{}': {error}",
+                wal_path.display()
+            )
+        })?;
+
+        let mut stats = self.group_commit.lock();
+        stats.batches += 1;
+        stats.records_committed += count;
+        stats.max_batch_size = stats.max_batch_size.max(count);
+        stats.fsyncs_saved += count.saturating_sub(1);
         Ok(())
     }
 
@@ -707,7 +799,8 @@ impl CheckpointStore {
 
         let wal_path = self.wal_path(&snapshot.workflow_id);
         let slot = wal_path.as_ref().map(|path| self.wal_slot(path));
-        let mut cached = slot.as_ref().map(|slot| slot.lock());
+        let _lifecycle = slot.as_ref().map(|slot| slot.lifecycle.write());
+        let mut cached = slot.as_ref().map(|slot| slot.file.lock());
         if let Some(cached) = &mut cached {
             **cached = None;
         }
@@ -852,7 +945,8 @@ impl CheckpointStore {
         validate_workflow_id(workflow_id)?;
         let wal_path = self.wal_path(workflow_id);
         let slot = wal_path.as_ref().map(|path| self.wal_slot(path));
-        let mut cached = slot.as_ref().map(|slot| slot.lock());
+        let _lifecycle = slot.as_ref().map(|slot| slot.lifecycle.write());
+        let mut cached = slot.as_ref().map(|slot| slot.file.lock());
         if let Some(cached) = &mut cached {
             **cached = None;
         }
@@ -958,12 +1052,47 @@ fn prepare_wal_append(file: &mut File) -> io::Result<u64> {
     Ok(valid)
 }
 
-fn write_jsonl_line(file: &mut File, rec: &CheckpointRecord) -> Result<(), String> {
-    let mut bytes =
-        serde_json::to_vec(rec).map_err(|e| format!("Failed to serialize WAL record: {e}"))?;
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn transition_record(
+    workflow_id: &str,
+    plan_sig: Option<&str>,
+    task_id: &str,
+    state: TaskState,
+    result: Option<&Value>,
+    context_ref: Option<&str>,
+    event: &Value,
+    spawned_ids: &[String],
+    spawned_specs: &[DagNodeSpec],
+    lease: Option<&LeaseRecord>,
+) -> CheckpointRecord {
+    CheckpointRecord::State {
+        workflow_id: workflow_id.to_string(),
+        plan_signature: plan_sig.map(str::to_string),
+        task_id: task_id.to_string(),
+        state: state.as_str().to_string(),
+        spawned_ids: spawned_ids.to_vec(),
+        spawned_specs: spawned_specs.to_vec(),
+        attempt: event_attempt(event),
+        lease: lease.cloned(),
+        result: result.cloned(),
+        context_ref: context_ref.map(str::to_string),
+        event: (!event.is_null()).then(|| event.clone()),
+        updated_at: now_unix_secs(),
+    }
+}
+
+fn encode_jsonl(bytes: &mut Vec<u8>, record: &CheckpointRecord) -> Result<(), String> {
+    serde_json::to_writer(&mut *bytes, record)
+        .map_err(|error| format!("Failed to serialize WAL record: {error}"))?;
     bytes.push(b'\n');
+    Ok(())
+}
+
+fn write_jsonl_line(file: &mut File, rec: &CheckpointRecord) -> Result<(), String> {
+    let mut bytes = Vec::new();
+    encode_jsonl(&mut bytes, rec)?;
     file.write_all(&bytes)
-        .map_err(|e| format!("Failed to write WAL record: {e}"))
+        .map_err(|error| format!("Failed to write WAL record: {error}"))
 }
 
 pub(crate) fn now_unix_secs() -> f64 {
@@ -971,4 +1100,59 @@ pub(crate) fn now_unix_secs() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_retry_keeps_committed_prefix_and_does_not_acknowledge_corruption() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = CheckpointStore::new(Some(directory.path().into())).unwrap();
+        let workflow = "wave";
+        store.begin_new_run(workflow, "plan").unwrap();
+        store
+            .append_running(workflow, Some("plan"), "first", &Value::Null)
+            .unwrap();
+        let path = directory.path().join("wave_checkpoint.wal");
+        let prefix = fs::read(&path).unwrap();
+        let make_records = || {
+            ["second", "third"]
+                .into_iter()
+                .map(|id| {
+                    transition_record(
+                        workflow,
+                        Some("plan"),
+                        id,
+                        TaskState::Running,
+                        None,
+                        None,
+                        &Value::Null,
+                        &[],
+                        &[],
+                        None,
+                    )
+                })
+                .collect()
+        };
+
+        let bad = [prefix.as_slice(), b"corrupt-record\n{\"torn"].concat();
+        fs::write(&path, &bad).unwrap();
+        assert!(store.commit_records(workflow, make_records()).is_err());
+        assert_eq!(store.group_commit_stats().records_committed, 1);
+        assert_eq!(fs::read(&path).unwrap(), bad);
+
+        let partial = [prefix.as_slice(), b"{\"record_type\":\"state"].concat();
+        fs::write(&path, partial).unwrap();
+        store.commit_records(workflow, make_records()).unwrap();
+        assert!(fs::read(&path).unwrap().starts_with(&prefix));
+        let recovered = store.load_checkpoint(workflow).unwrap().unwrap();
+        assert_eq!(recovered.states.len(), 3);
+        assert!(recovered.states.values().all(|state| state == "running"));
+        let stats = store.group_commit_stats();
+        assert_eq!(stats.records_committed, 3);
+        assert_eq!(stats.batches, 2);
+        assert_eq!(stats.fsyncs_saved, 1);
+    }
 }

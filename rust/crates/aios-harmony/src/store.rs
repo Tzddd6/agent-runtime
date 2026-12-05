@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use parking_lot::Mutex;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 
 use crate::pareto::{FactorizedEvolver, ParetoCandidate};
@@ -318,7 +318,8 @@ impl ParetoArchive {
         reason: &str,
     ) -> HarmonyResult<bool> {
         let mut db = self.db.lock();
-        let row: Option<String> = db
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<String> = tx
             .query_row(
                 "SELECT payload FROM candidates WHERE task_type=?1 AND candidate_id=?2 AND generation>0 AND active=1",
                 params![task_type, candidate_id],
@@ -331,7 +332,6 @@ impl ParetoArchive {
         let mut c: ParetoCandidate = serde_json::from_str(&raw)?;
         c.active = false;
         c.status = "rolled_back".to_owned();
-        let tx = db.transaction()?;
         tx.execute(
             "UPDATE candidates SET payload=?1, active=0 WHERE task_type=?2 AND candidate_id=?3",
             params![serde_json::to_string(&c)?, task_type, candidate_id],

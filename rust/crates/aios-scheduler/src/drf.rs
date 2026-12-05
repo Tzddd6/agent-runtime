@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use aios_proto::{AgentFreezeHook, FreezeState, PressureLevel, PriorityClass, PsiMetrics};
+use aios_proto::{
+    AgentFreezeHook, AgentQosHook, CpuWeightPolicy, FreezeState, GroupCommitStats,
+    HarmonyFeedbackTick, PressureLevel, PriorityClass, PsiMetrics,
+};
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -499,13 +502,30 @@ impl Drop for RegisteredWaiter<'_> {
     }
 }
 
+const FEEDBACK_WINDOW: usize = 32;
+const FEEDBACK_TASK_TYPES: usize = 128;
+
+/// A completed, deadline-bearing workflow observed by the runtime.
+pub struct RuntimeFeedbackObservation<'a> {
+    pub task_type: &'a str,
+    pub latency: Duration,
+    pub deadline: Duration,
+    pub psi: &'a PsiMetrics,
+    pub psi_freeze_events: u64,
+    pub oom_kills: u64,
+    pub group_commit: &'a GroupCommitStats,
+}
+
 struct DrfInner {
     state: Mutex<DrfState>,
     waiters: Mutex<HashMap<u64, Arc<AdmissionWaiter>>>,
     next_waiter: AtomicU64,
     freeze: RwLock<Option<Arc<dyn AgentFreezeHook>>>,
+    qos: RwLock<Option<Arc<dyn AgentQosHook>>>,
+    psi_trigger_active: AtomicBool,
     freeze_transition: Mutex<()>,
     pressure_feedback: Mutex<()>,
+    completion_feedback: Mutex<HashMap<String, VecDeque<(Duration, bool)>>>,
     mutation_seq: AtomicU64,
 }
 
@@ -556,8 +576,11 @@ impl DRFAdmissionController {
                 waiters: Mutex::new(HashMap::new()),
                 next_waiter: AtomicU64::new(0),
                 freeze: RwLock::new(None),
+                qos: RwLock::new(None),
+                psi_trigger_active: AtomicBool::new(false),
                 freeze_transition: Mutex::new(()),
                 pressure_feedback: Mutex::new(()),
+                completion_feedback: Mutex::new(HashMap::new()),
                 mutation_seq: AtomicU64::new(0),
             }),
         }
@@ -613,6 +636,19 @@ impl DRFAdmissionController {
     pub fn set_freeze_hook(&self, hook: Arc<dyn AgentFreezeHook>) {
         let _transition = self.inner.freeze_transition.lock();
         *self.inner.freeze.write() = Some(hook);
+    }
+
+    /// Apply relative CPU weights to delegated agent cgroups when priorities change.
+    pub fn set_qos_hook(&self, hook: Arc<dyn AgentQosHook>) {
+        *self.inner.qos.write() = Some(hook);
+    }
+
+    /// A POLLPRI watcher owns the kernel freezer pulses when active. Sampled PSI
+    /// still updates admission capacity and telemetry.
+    pub fn set_psi_trigger_active(&self, active: bool) {
+        self.inner
+            .psi_trigger_active
+            .store(active, AtomicOrdering::Release);
     }
 
     /// Pause admission and, for a delegated worker, verify that the OS froze its group.
@@ -755,6 +791,14 @@ impl DRFAdmissionController {
         if !tenant_weight.is_finite() || tenant_weight <= 0.0 {
             return Err(SchedulerError::InvalidTenantWeight);
         }
+        let _transition = self.inner.freeze_transition.lock();
+        if let Some(hook) = self.inner.qos.read().as_ref() {
+            hook.set_cpu_weight(agent, CpuWeightPolicy::default().weight_for(class))
+                .map_err(|reason| SchedulerError::CpuWeightUpdateFailed {
+                    agent: agent.to_owned(),
+                    reason,
+                })?;
+        }
         let mut state = self.inner.state.lock();
         state.get_or_create_agent_locked(agent);
         let previous = state
@@ -788,7 +832,8 @@ impl DRFAdmissionController {
         {
             return Ok(self.inner.state.lock().pressure);
         }
-        let has_freezer = self.inner.freeze.read().is_some();
+        let has_freezer = self.inner.freeze.read().is_some()
+            && !self.inner.psi_trigger_active.load(AtomicOrdering::Acquire);
         let (level, freeze, thaw) = {
             let mut state = self.inner.state.lock();
             let before = state.pressure;
@@ -846,7 +891,63 @@ impl DRFAdmissionController {
         first_error.map_or(Ok(level), Err)
     }
 
-    pub(crate) fn scheduling_score(&self, agent: &str) -> f64 {
+    /// Combine observed deadline outcomes and real kernel pressure for Harmony.
+    /// Return no tick when the runtime cannot supply a pressure measurement.
+    pub fn record_runtime_feedback(
+        &self,
+        observation: RuntimeFeedbackObservation<'_>,
+    ) -> Option<HarmonyFeedbackTick> {
+        let RuntimeFeedbackObservation {
+            task_type,
+            latency,
+            deadline,
+            psi,
+            psi_freeze_events,
+            oom_kills,
+            group_commit,
+        } = observation;
+        if task_type.is_empty()
+            || deadline.is_zero()
+            || !matches!(psi.source.as_str(), "cgroup_v2" | "proc_pressure")
+            || (psi.cpu.is_none() && psi.memory.is_none() && psi.io.is_none())
+            || !psi.sampled_at.is_finite()
+        {
+            return None;
+        }
+
+        let mut feedback = self.inner.completion_feedback.lock();
+        if feedback.len() == FEEDBACK_TASK_TYPES && !feedback.contains_key(task_type) {
+            return None;
+        }
+        let window = feedback.entry(task_type.to_owned()).or_default();
+        if window.len() == FEEDBACK_WINDOW {
+            window.pop_front();
+        }
+        window.push_back((latency, latency <= deadline));
+        let mut completed: Vec<_> = window.iter().map(|(elapsed, _)| *elapsed).collect();
+        completed.sort_unstable();
+        let p95_rank = (completed.len() * 95).div_ceil(100);
+        let slo_hits = window.iter().filter(|(_, hit)| *hit).count();
+        Some(HarmonyFeedbackTick {
+            task_type: task_type.to_owned(),
+            pressure_level: psi.pressure_level,
+            urgent_p95_ms: completed[p95_rank - 1].as_secs_f64() * 1_000.0,
+            slo_hit_rate: slo_hits as f64 / window.len() as f64,
+            psi_freeze_events,
+            oom_kills,
+            group_commit_avg_batch: if group_commit.batches > 0 {
+                group_commit.records_committed as f64 / group_commit.batches as f64
+            } else {
+                0.0
+            },
+            observed_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0.0, |elapsed| elapsed.as_secs_f64()),
+        })
+    }
+
+    /// DRF priority, tenant deficit and resource share for ready DAG tasks.
+    pub fn scheduling_score(&self, agent: &str) -> f64 {
         self.inner.state.lock().scheduling_score(agent)
     }
 

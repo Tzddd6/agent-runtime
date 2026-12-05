@@ -5,6 +5,7 @@ from hashlib import sha256
 from multiprocessing import get_context
 from pathlib import Path
 from threading import Event, Thread
+import json
 import selectors
 import statistics
 import subprocess
@@ -17,13 +18,20 @@ from isolation import process_cgroup, tree_pss
 
 
 SLO_NS = 200_000_000
+V3_SHARED_CPUS = 2
+V3_CHECKSUM_ROUNDS = 12_000
 
 
-def _checksum(name):
+def _checksum(name, rounds=160):
     block = (name.encode() + b"|runtime-trace") * 512
-    for _ in range(160):
+    for _ in range(rounds):
         block = sha256(block).digest() + block[32:]
     return sha256(block).hexdigest()
+
+
+def _warm_process():
+    time.sleep(0.2)
+    return os.getpid()
 
 
 def _pressure():
@@ -48,10 +56,61 @@ def _pressure():
     print(completed, flush=True)
 
 
-def measure(runtime):
+def _qos_groups():
+    root = process_cgroup("self")
+    foreground = root / "foreground"
+    background = root / "background"
+    foreground.mkdir()
+    background.mkdir()
+    (foreground / "cgroup.procs").write_text(str(os.getpid()))
+    (root / "cgroup.subtree_control").write_text("+cpu")
+    return root, foreground, background
+
+
+def _start_preemption(binary, root, foreground, background):
+    watcher = subprocess.Popen(
+        [str(binary), str(root), str(foreground), str(background), "10000", "2000000", "20"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+    )
+    try:
+        with selectors.DefaultSelector() as ready:
+            ready.register(watcher.stdout, selectors.EVENT_READ)
+            if not ready.select(timeout=5):
+                raise TimeoutError("Kernel PSI trigger did not register in time")
+            line = watcher.stdout.readline()
+        if not line or json.loads(line) != {
+            "ready": True, "interactive_weight": 10000, "background_weight": 1,
+        }:
+            raise RuntimeError("Kernel PSI and priority weights were not armed")
+    except BaseException:
+        watcher.communicate(timeout=5)
+        raise
+    return watcher
+
+
+def _finish_preemption(watcher):
+    output, _ = watcher.communicate(timeout=5)
+    if watcher.returncode:
+        raise RuntimeError("Kernel PSI watcher exited unsuccessfully")
+    report = json.loads(output)
+    if report.get("last_error") or report["psi_freeze_events"] != report["psi_restore_events"]:
+        raise RuntimeError(f"Kernel PSI failed to complete its freeze and restore cycle: {report}")
+    return report
+
+
+def measure(runtime, psi_binary=None, *, enable_preemption=True):
     preload(runtime)
     pressure = []
+    watcher = None
+    root = process_cgroup("self")
+    background = None
     try:
+        if psi_binary is not None:
+            cpus = sorted(os.sched_getaffinity(0))[:V3_SHARED_CPUS]
+            if len(cpus) != V3_SHARED_CPUS:
+                raise RuntimeError("The v3 workload requires two shared logical CPUs")
+            os.sched_setaffinity(0, cpus)
+            root, foreground, background = _qos_groups()
         for _ in range(2):
             pressure.append(subprocess.Popen(
                 [sys.executable, "-B", str(Path(__file__).resolve())],
@@ -67,23 +126,49 @@ def measure(runtime):
                     if key.fileobj.readline() != b"ready\n":
                         raise RuntimeError("Bounded co-tenant failed initialization")
                     ready.unregister(key.fileobj)
+        if background is not None:
+            for process in pressure:
+                (background / "cgroup.procs").write_text(str(process.pid))
 
         jobs = [f"urgent-{index:02}" for index in range(16)]
-        reference = {name: _checksum(name) for name in jobs}
+        rounds = 160 if psi_binary is None else V3_CHECKSUM_ROUNDS
+        reference = {name: _checksum(name, rounds) for name in jobs}
         with ProcessPoolExecutor(max_workers=4, mp_context=get_context("spawn")) as pool:
-            # Check process worker startup before releasing the loaded batch.
-            pool.submit(_checksum, "preflight").result(timeout=5)
+            if psi_binary is None:
+                pool.submit(_checksum, "preflight").result(timeout=5)
+            else:
+                for _ in range(3):
+                    warm = [pool.submit(_warm_process) for _ in range(4)]
+                    if len({future.result(timeout=5) for future in warm}) == 4:
+                        break
+                else:
+                    raise RuntimeError("Four urgent worker processes did not warm up")
+            if background is not None and runtime == "aios":
+                if enable_preemption:
+                    watcher = _start_preemption(psi_binary, root, foreground, background)
+                else:
+                    (foreground / "cpu.weight").write_text("10000")
+                    (background / "cpu.weight").write_text("1")
+            weights = None if background is None else {
+                "foreground_cpu_weight": int((foreground / "cpu.weight").read_text()),
+                "background_cpu_weight": int((background / "cpu.weight").read_text()),
+                "shared_cpu_affinity": cpus,
+            }
+            released = time.perf_counter_ns()
             for process in pressure:
                 process.stdin.write(b"G")
                 process.stdin.flush()
-            released = time.perf_counter_ns()
+            if psi_binary is None:
+                released = time.perf_counter_ns()
 
             def execute(name):
-                checksum = pool.submit(_checksum, name).result(timeout=10)
+                checksum = pool.submit(_checksum, name, rounds).result(timeout=10)
                 return {"checksum": checksum, "completed_ns": time.perf_counter_ns() - released}
 
-            result = batch(runtime, jobs, execute)
-            pss = tree_pss([process_cgroup("self")])
+            wal = {} if psi_binary is not None and runtime == "aios" else None
+            result = batch(runtime, jobs, execute, checkpoint_metrics=wal)
+            verified_batch_ns = time.perf_counter_ns() - released
+            pss = tree_pss([root])
             for process in pressure:
                 if process.poll() is None:
                     try:
@@ -91,6 +176,12 @@ def measure(runtime):
                         process.stdin.flush()
                     except BrokenPipeError:
                         pass
+            background_elapsed_ns = time.perf_counter_ns() - released
+            if watcher is not None:
+                psi = _finish_preemption(watcher)
+                watcher = None
+            else:
+                psi = None
         if set(result) != set(reference) or any(row["checksum"] != reference[name] for name, row in result.items()):
             raise ValueError("Batch did not return the expected result for all 16 urgent jobs")
         latencies = [result[name]["completed_ns"] for name in jobs]
@@ -106,12 +197,28 @@ def measure(runtime):
             "slo_ns": SLO_NS,
             "urgent_slo_hits": sum(hit_counts),
             "urgent_slo_jobs": len(latencies),
+            "slo_hit_rate": sum(hit_counts) / len(latencies),
+            "verified_batch_ns": verified_batch_ns,
+            "urgent_timing_endpoint": "verified checksum callback; workflow return timed separately",
             "jain_index": sum(hit_counts)**2 / (4 * sum(value**2 for value in hit_counts)) if any(hit_counts) else None,
             "jain_basis": "SLO completions across four equal-demand urgent tenants",
             "background_workloads_completed": throughput,
+            "background_throughput": sum(throughput) * 1e9 / background_elapsed_ns,
+            "background_elapsed_ns": background_elapsed_ns,
+            "background_policy": ("psi_pollpri" if psi is not None else "weights_only"
+                                  if runtime == "aios" and weights is not None else "default"),
+            "group_commit": wal,
+            **(weights or {}),
+            **(psi or {}),
             **pss,
         }
     finally:
+        if watcher is not None:
+            try:
+                watcher.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                watcher.kill()
+                watcher.communicate(timeout=5)
         for process in pressure:
             if process.poll() is None:
                 process.kill()

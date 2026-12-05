@@ -20,12 +20,14 @@ aios-workflow = { path = "../aios-workflow" }
 form_urlencoded = "1"
 arc-swap = "1"
 axum = "0.8"
+bytes.workspace = true
 flate2.workspace = true
+httpdate = "1"
 serde_json.workspace = true
 sha2.workspace = true
 subtle = "2"
 tempfile.workspace = true
-tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "signal", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "signal", "macros", "io-util"] }
 tokio-stream = "0.1"
 tower = "0.5"
 uuid.workspace = true
@@ -33,3 +35,7 @@ zip.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+socket2 = { version = "0.6", features = ["all"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["event", "net"] }
