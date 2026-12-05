@@ -9,7 +9,7 @@ use pyo3::exceptions::{PyRuntimeError, PyTimeoutError, PyValueError};
 use pyo3::prelude::*;
 use serde_json::Value;
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
-use tokio::runtime::{Builder, Runtime};
+use tokio::runtime::Handle;
 
 /// Python owns opaque handlers, SDK query objects and the public context-store facade.
 struct Callbacks {
@@ -132,7 +132,7 @@ fn workflow_error(msg: String) -> PyErr {
 #[pyclass(name = "NativeWorkflowEngine", module = "_aios_native.workflow")]
 pub(super) struct PyNativeWorkflowEngine {
     inner: NativeWorkflowEngine,
-    runtime: Runtime,
+    runtime: Handle,
 }
 
 #[pymethods]
@@ -146,11 +146,7 @@ impl PyNativeWorkflowEngine {
             checkpoint_dir,
         )
         .map_err(workflow_error)?;
-        let runtime = Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("aios-workflow")
-            .enable_all()
-            .build()?;
+        let runtime = crate::sdk_runtime()?;
         Ok(Self { inner, runtime })
     }
     fn graph_store(&self) -> PyGraphStore {

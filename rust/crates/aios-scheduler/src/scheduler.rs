@@ -521,13 +521,40 @@ impl NativeSchedulerEngine {
         F: Fn(SyscallExecInfo) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = SyscallOutcome> + Send + 'static,
     {
+        Self::with_async_executor_runtime(policy, drf, None, executor)
+    }
+
+    /// Runs asynchronous dispatchers on the caller's Tokio runtime.
+    pub fn with_async_executor_on<F, Fut>(
+        policy: SchedulerPolicy,
+        drf: DRFAdmissionController,
+        runtime: Handle,
+        executor: F,
+    ) -> Self
+    where
+        F: Fn(SyscallExecInfo) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = SyscallOutcome> + Send + 'static,
+    {
+        Self::with_async_executor_runtime(policy, drf, Some(runtime), executor)
+    }
+
+    fn with_async_executor_runtime<F, Fut>(
+        policy: SchedulerPolicy,
+        drf: DRFAdmissionController,
+        runtime: Option<Handle>,
+        executor: F,
+    ) -> Self
+    where
+        F: Fn(SyscallExecInfo) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = SyscallOutcome> + Send + 'static,
+    {
         let wrapped: AsyncExecutorFn = Arc::new(move |info| Box::pin(executor(info)));
         Self::build(
             policy,
             drf,
             ExecutorKind::Async(wrapped),
             DEFAULT_ADMISSION_TIMEOUT,
-            None,
+            runtime,
         )
     }
 
@@ -576,7 +603,7 @@ impl NativeSchedulerEngine {
             Some(handle) => (None, handle),
             None => {
                 let runtime = Builder::new_multi_thread()
-                    .worker_threads(worker_threads.min(4))
+                    .worker_threads(worker_threads)
                     .thread_name("aios-sched")
                     .enable_all()
                     .build()

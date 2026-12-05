@@ -53,9 +53,10 @@ impl PySchedulerEngine {
         };
         let requests: Requests = Default::default();
         let registry = requests.clone();
-        let engine = NativeSchedulerEngine::with_async_executor(
+        let engine = NativeSchedulerEngine::with_async_executor_on(
             policy,
             controller.inner.clone(),
+            crate::sdk_runtime()?,
             move |info| {
                 let request = registry.lock().remove(&info.id);
                 async move {

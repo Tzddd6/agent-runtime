@@ -25,6 +25,26 @@ use pyo3::types::PyDict;
 /// Native module version published as `_aios_native.__version__`.
 pub(crate) const VERSION: &str = "0.3.0";
 
+/// Share the SDK's I/O executor across the process's scheduler and workflow
+/// facades. Retained Python objects must not keep separate thread pools alive.
+fn sdk_runtime() -> std::io::Result<tokio::runtime::Handle> {
+    static RUNTIME: parking_lot::Mutex<Option<tokio::runtime::Runtime>> =
+        parking_lot::Mutex::new(None);
+    let mut runtime = RUNTIME.lock();
+    if let Some(runtime) = runtime.as_ref() {
+        return Ok(runtime.handle().clone());
+    }
+    let threads = std::thread::available_parallelism().map_or(1, |cpus| cpus.get().min(4));
+    let created = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads)
+        .thread_name("aios-sdk")
+        .enable_all()
+        .build()?;
+    let handle = created.handle().clone();
+    *runtime = Some(created);
+    Ok(handle)
+}
+
 pyo3::create_exception!(
     _aios_native,
     TimeoutExpired,
