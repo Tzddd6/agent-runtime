@@ -22,6 +22,16 @@ pub const SANDBOX_POLICY_ENV: &str = "AIOS_SANDBOX_POLICY";
 /// Trusted launch opt-in scoped to the strict cgroup delivery ZIP verifier.
 pub const ZIP_ALLOW_LANDLOCK_ENOSYS_ENV: &str = "AIOS_PROJECT_ZIP_ALLOW_LANDLOCK_ENOSYS";
 
+/// Read the trusted launch policy shared by native worker entry points.
+pub fn trusted_sandbox_policy() -> Result<aios_proto::SandboxPolicy, String> {
+    match std::env::var(SANDBOX_POLICY_ENV) {
+        Ok(raw) => serde_json::from_str(&raw)
+            .map_err(|error| format!("invalid trusted sandbox policy: {error}")),
+        Err(std::env::VarError::NotPresent) => Ok(aios_proto::SandboxPolicy::default()),
+        Err(error) => Err(format!("invalid sandbox environment: {error}")),
+    }
+}
+
 pub mod client;
 #[cfg(target_os = "linux")]
 pub mod context_consumer;

@@ -20,6 +20,7 @@ from isolation import process_cgroup, tree_pss
 SLO_NS = 200_000_000
 V3_SHARED_CPUS = 2
 V3_CHECKSUM_ROUNDS = 12_000
+PSI_STALL_US = 10_000
 
 
 def _checksum(name, rounds=160):
@@ -67,9 +68,17 @@ def _qos_groups():
     return root, foreground, background
 
 
-def _start_preemption(binary, root, foreground, background):
+def pressure_window_us():
+    line = next(line for line in Path("/proc/self/status").read_text().splitlines()
+                if line.startswith("CapEff:"))
+    capabilities = int(line.split()[1], 16)
+    # Linux requires two-second multiples without CAP_SYS_RESOURCE (24).
+    return 500_000 if capabilities & (1 << 24) else 2_000_000
+
+
+def _start_preemption(binary, root, foreground, background, window_us):
     watcher = subprocess.Popen(
-        [str(binary), str(root), str(foreground), str(background), "10000", "2000000", "20"],
+        [str(binary), str(root), str(foreground), str(background), str(PSI_STALL_US), str(window_us), "20"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
     )
     try:
@@ -102,6 +111,7 @@ def measure(runtime, psi_binary=None, *, enable_preemption=True):
     preload(runtime)
     pressure = []
     watcher = None
+    psi_window = None
     root = process_cgroup("self")
     background = None
     try:
@@ -145,7 +155,8 @@ def measure(runtime, psi_binary=None, *, enable_preemption=True):
                     raise RuntimeError("Four urgent worker processes did not warm up")
             if background is not None and runtime == "aios":
                 if enable_preemption:
-                    watcher = _start_preemption(psi_binary, root, foreground, background)
+                    psi_window = pressure_window_us()
+                    watcher = _start_preemption(psi_binary, root, foreground, background, psi_window)
                 else:
                     (foreground / "cpu.weight").write_text("10000")
                     (background / "cpu.weight").write_text("1")
@@ -208,6 +219,7 @@ def measure(runtime, psi_binary=None, *, enable_preemption=True):
             "background_policy": ("psi_pollpri" if psi is not None else "weights_only"
                                   if runtime == "aios" and weights is not None else "default"),
             "group_commit": wal,
+            "psi_window_us": psi_window,
             **(weights or {}),
             **(psi or {}),
             **pss,

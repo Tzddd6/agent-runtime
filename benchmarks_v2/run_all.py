@@ -124,10 +124,10 @@ def make_plan(args):
         for comparator in ("langgraph", "autogen", "asyncio"):
             parameters = {"urgent": 16, "background": 2, "slo_ms": 200}
             if args.v3:
-                from noise_neighbors import V3_CHECKSUM_ROUNDS, V3_SHARED_CPUS
+                from noise_neighbors import V3_CHECKSUM_ROUNDS, V3_SHARED_CPUS, pressure_window_us
 
                 parameters.update(load_protocol="prewarmed-nested-cgroup", common_logical_cpus=V3_SHARED_CPUS,
-                                  checksum_rounds=V3_CHECKSUM_ROUNDS)
+                                  checksum_rounds=V3_CHECKSUM_ROUNDS, candidate_psi_window_us=pressure_window_us())
             yield "B2", parameters, ("aios", comparator)
     if "B3" in tracks:
         for fault in ("F1", "F2", "F3", "F4", "F5"):
@@ -318,7 +318,7 @@ def _provenance(args):
 
     binary_names = ("aiosd", "aios-worker", "aios-model-service", "_aios_native.so")
     if args.v3:
-        binary_names += ("aios-psi-preempt",)
+        binary_names += ("aios-psi-preempt", "aios-worker-v3")
     binaries = {name: sha256(args.artifacts / name) for name in binary_names}
     manifest_digest = sha256(args.source / "FILES.sha256")
     if args.v0_compat and manifest_digest != BASELINE_MANIFEST_SHA256:

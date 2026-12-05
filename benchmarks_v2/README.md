@@ -49,7 +49,7 @@ B4 可另外使用 `--context-reference state-message`，对照 LangGraph 全载
 
 ### V3 评测
 
-为 V3 产物目录额外复制 `aios-psi-preempt`，使用 `--v3 --tag final_v3 --tracks B1 B2 B3 B4 B5A B6`。正式评测还需提供同一提交的 `--tianhuoyun-evidence`。B2 各臂使用相同的急件和后台工作、预热步骤、两核亲和性与 cgroup 上限。AIOS 启用优先级权重和 PSI 抢占，结果记录实际冻结次数、SLO 命中率、后台吞吐、WAL 合批和整批确认时间。
+为 V3 产物目录额外复制 `aios-psi-preempt` 和 `aios-worker-v3`，使用 `--v3 --tag final_v3 --tracks B1 B2 B3 B4 B5A B6`。正式评测还需提供同一提交的 `--tianhuoyun-evidence`。B2 各臂使用相同的急件和后台工作、预热步骤、两核亲和性与 cgroup 上限。AIOS 启用优先级权重和 PSI 抢占，结果记录内核触发窗口、实际冻结次数、SLO 命中率、后台吞吐、WAL 合批和整批确认时间。
 
 B4 在原生 Rust 读者持有已验证映射时读取 Tree PSS。B5A 的四个 loopback fixture 各自维护前缀缓存，命中率来自实际请求计数。B6 A0–A5 使用同一套扇出、流式请求、原生执行和急件负载，每条 ABBA 只切换一个机制。A6 单独报告 cgroup v2 一次性执行开销。
 
