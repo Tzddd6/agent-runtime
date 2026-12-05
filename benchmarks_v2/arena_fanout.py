@@ -162,20 +162,19 @@ def measure(consumers, payload_bytes, worker_binary, *, sealed=True):
     with TemporaryDirectory(prefix="aios-arena-data-") as directory, TemporaryDirectory(
         prefix="a4-", dir="/tmp",
     ) as unix_directory:
-        store = NativeContextStore(Path(directory), 16 * 2**20, 64, True) if sealed else None
-        retained = None
-        if store is not None:
-            context_id = store.put("publisher", body, readers, [])
-            try:
+        store = NativeContextStore(Path(directory), 16 * 2**20, 64, True)
+        context_id = store.put("publisher", body, readers, [])
+        try:
+            if sealed:
                 store.share(context_id, "unauthorized")
-            except PermissionError:
-                pass
             else:
-                raise RuntimeError("Arena publication allowed an unauthorized recipient")
-            retained = store.share(context_id, readers[0])
-            # The transport comparison retains one publisher body in both arms:
-            # the sealed arena owns it here, and the by-value sender owns it below.
-            del body
+                store.get(context_id, "unauthorized")
+        except PermissionError:
+            pass
+        else:
+            raise RuntimeError("Context publication allowed an unauthorized recipient")
+        retained = store.share(context_id, readers[0]) if sealed else None
+        del body
         sockets = [Path(unix_directory) / f"r{index}.sock" for index in range(consumers)]
         try:
             started = time.perf_counter_ns()
@@ -192,9 +191,10 @@ def measure(consumers, payload_bytes, worker_binary, *, sealed=True):
 
             def send(index):
                 recipient = workers[index].pid, os.getuid(), os.getgid()
-                if store is not None:
+                if sealed:
                     arena = store.share(context_id, readers[index])
                     return arena.send_to(str(sockets[index]), recipient, 20.0)
+                payload = store.get(context_id, readers[index])
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
                     connection.settimeout(20)
                     connection.connect(str(sockets[index]))
@@ -202,7 +202,7 @@ def measure(consumers, payload_bytes, worker_binary, *, sealed=True):
                     if struct.unpack("3i", credentials) != recipient:
                         raise RuntimeError("By-value connection did not authenticate the owned worker")
                     connection.sendall(payload_bytes.to_bytes(8, "little"))
-                    connection.sendall(body)
+                    connection.sendall(payload)
                     connection.shutdown(socket.SHUT_WR)
                 return payload_bytes + 8
 
@@ -228,7 +228,7 @@ def measure(consumers, payload_bytes, worker_binary, *, sealed=True):
             return {
                 "latency_ns": median(row["finish_ns"] - started for row in verified),
                 "handoff_latency_ns": [row["finish_ns"] - released for row in verified],
-                "context_sha256": expected, "acl_denied": True if sealed else None,
+                "context_sha256": expected, "acl_denied": True,
                 "application_payload_argument_bytes": 0 if sealed else payload_bytes * consumers,
                 "ipc_wire_bytes": sum(sent_bytes),
                 "ipc_receiver_control_bytes": sum(row["received_control_bytes"] for row in verified),
