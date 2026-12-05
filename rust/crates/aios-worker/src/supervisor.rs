@@ -24,6 +24,8 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io;
+#[cfg(unix)]
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,7 +35,8 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
-use aios_proto::ResidentResponse;
+use aios_cgroup::{AttemptGroup, CgroupManager};
+use aios_proto::{AgentFreezeHook, FreezeState, ResidentResponse, SandboxPolicy};
 use parking_lot::Mutex;
 use serde_json::Value;
 
@@ -242,8 +245,11 @@ pub struct ResidentWorker {
     state: Mutex<WorkerState>,
     /// The child process handle, independently locked so kill/wait/poll never
     /// block behind an in-flight execution.
-    process: Mutex<Option<Child>>,
+    process: Mutex<Option<ResidentProcess>>,
+    manager: Option<Arc<CgroupManager>>,
+    sandbox_policy: Option<SandboxPolicy>,
     heartbeat: Mutex<Option<HeartbeatTask>>,
+    initialized: AtomicBool,
 }
 
 impl std::fmt::Debug for ResidentWorker {
@@ -259,7 +265,12 @@ impl std::fmt::Debug for ResidentWorker {
 
 impl ResidentWorker {
     /// Build a (not yet started) worker handle.
-    fn new(agent: &str, config: &SupervisorConfig) -> Self {
+    fn new(
+        agent: &str,
+        config: &SupervisorConfig,
+        manager: Option<Arc<CgroupManager>>,
+        sandbox_policy: Option<SandboxPolicy>,
+    ) -> Self {
         Self {
             agent: agent.to_owned(),
             work_dir: config.work_dir.clone(),
@@ -276,7 +287,10 @@ impl ResidentWorker {
                 socket_path: None,
             }),
             process: Mutex::new(None),
+            manager,
+            sandbox_policy,
             heartbeat: Mutex::new(None),
+            initialized: AtomicBool::new(false),
         }
     }
 
@@ -303,7 +317,7 @@ impl ResidentWorker {
     /// Stays `Some` after a crash or `kill()` until [`ResidentWorker::stop`].
     #[must_use]
     pub fn pid(&self) -> Option<u32> {
-        self.process.lock().as_ref().map(Child::id)
+        self.process.lock().as_ref().map(|process| process.pid)
     }
 
     /// Force-terminate the worker process (best effort, idempotent).
@@ -324,8 +338,7 @@ impl ResidentWorker {
         let mut process = self.process.lock();
         process
             .as_mut()
-            .and_then(|child| child.try_wait().unwrap_or_default())
-            .map(exit_code)
+            .and_then(|child| child.try_wait().ok().flatten())
     }
 
     /// Wait for the process to exit.
@@ -340,7 +353,7 @@ impl ResidentWorker {
                 let mut process = self.process.lock();
                 let child = process.as_mut()?;
                 match child.try_wait() {
-                    Ok(Some(status)) => Some(exit_code(status)),
+                    Ok(Some(status)) => Some(status),
                     Ok(None) | Err(_) => None,
                 }
             };
@@ -366,6 +379,7 @@ impl ResidentWorker {
     ///   error (`ok: false`) without crashing;
     /// * [`SupervisorError::RestartLimit`] when a restart is needed but the
     ///   budget is exhausted.
+    /// * [`SupervisorError::Io`] with `WouldBlock` while the cgroup is frozen.
     pub fn execute(
         &self,
         operation: &str,
@@ -373,6 +387,7 @@ impl ResidentWorker {
         timeout: Duration,
     ) -> Result<Value, SupervisorError> {
         let mut state = self.state.lock();
+        self.ensure_thawed()?;
         if state.client.is_none() || !self.process_alive() {
             self.recover_locked(&mut state)?;
         }
@@ -401,6 +416,11 @@ impl ResidentWorker {
                     })
                 }
             }
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                Err(SupervisorError::Execution {
+                    message: error.to_string(),
+                })
+            }
             Err(_) => {
                 // In-flight crash: rebuild the worker for the *next* request
                 // and surface an error for this one. Never replay.
@@ -416,7 +436,7 @@ impl ResidentWorker {
     /// restarted and a [`ResidentResponse::restarted`] answer is returned.
     ///
     /// # Errors
-    /// Propagates spawn/restart-limit failures.
+    /// Propagates spawn/restart-limit failures and reports `WouldBlock` while frozen.
     pub fn ping(&self) -> Result<ResidentResponse, SupervisorError> {
         let mut state = self.state.lock();
         self.ping_locked(&mut state)
@@ -436,7 +456,7 @@ impl ResidentWorker {
                 .as_mut()
                 .and_then(|child| child.try_wait().ok().flatten());
             match (running, process.as_ref()) {
-                (None, Some(child)) => Some(child.id()),
+                (None, Some(child)) => Some(child.pid),
                 _ => None,
             }
         };
@@ -457,15 +477,29 @@ impl ResidentWorker {
     pub fn stop(&self) {
         self.stop_heartbeat();
         let mut state = self.state.lock();
-        self.close_locked(&mut state);
+        if let Err(error) = self.close_locked(&mut state) {
+            tracing::warn!(agent = %self.agent, %error, "resident worker reclamation failed");
+        }
     }
 
     // -- internals ---------------------------------------------------------
 
     /// Spawn the resident worker for the first time.
-    fn start(&self) -> Result<u32, SupervisorError> {
+    fn start(
+        self: &Arc<Self>,
+        runtime: &tokio::runtime::Handle,
+        heartbeat_interval: Duration,
+    ) -> Result<(), SupervisorError> {
+        if self.initialized.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let mut state = self.state.lock();
-        self.spawn_locked(&mut state)
+        if !self.initialized.load(Ordering::Relaxed) {
+            self.spawn_locked(&mut state)?;
+            self.start_heartbeat(runtime.clone(), heartbeat_interval);
+            self.initialized.store(true, Ordering::Release);
+        }
+        Ok(())
     }
 
     /// Environment of the resident worker: a minimal whitelist only.
@@ -484,38 +518,43 @@ impl ResidentWorker {
     }
 
     /// Base `Command` for the resident worker binary.
-    fn worker_command(&self) -> Command {
+    fn worker_command(&self) -> Result<Command, SupervisorError> {
         let mut command = Command::new(&self.worker_binary);
         command.env_clear().envs(self.worker_environment());
-        command
+        if let Some(policy) = &self.sandbox_policy {
+            let document = serde_json::to_string(policy)
+                .map_err(|error| self.spawn_error(io::Error::other(error)))?;
+            command.env(crate::SANDBOX_POLICY_ENV, document);
+        }
+        Ok(command)
+    }
+
+    fn spawn_error(&self, source: io::Error) -> SupervisorError {
+        SupervisorError::Spawn {
+            agent: self.agent.clone(),
+            source,
+        }
     }
 
     /// The spawn arguments differ per transport.
     #[cfg(unix)]
-    fn spawn_process(&self) -> Result<(Child, ResidentClient, Option<PathBuf>), SupervisorError> {
+    fn spawn_process(
+        &self,
+    ) -> Result<(ResidentProcess, ResidentClient, Option<PathBuf>), SupervisorError> {
+        let hashed = aios_cgroup::agent_dir_name(&self.agent);
         let socket_path =
             self.work_dir
-                .join(format!("worker_{}_{}.sock", self.agent, std::process::id()));
+                .join(format!("{}_{}.sock", &hashed[6..22], std::process::id()));
         let _ = std::fs::remove_file(&socket_path);
-        let mut command = self.worker_command();
-        command
-            .arg("--listen")
-            .arg(&socket_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let mut child = command.spawn().map_err(|source| SupervisorError::Spawn {
-            agent: self.agent.clone(),
-            source,
-        })?;
-        let pid = child.id();
+        let mut child = self.spawn_listener_process(&socket_path)?;
+        let pid = child.pid;
         let deadline = Instant::now() + CONNECT_TIMEOUT;
         loop {
             match ResidentClient::connect_unix(&socket_path) {
                 Ok(mut client) => {
                     client.set_pid(pid);
                     if let Err(error) = self.verify_startup(&mut client) {
-                        terminate_child(child);
+                        child.terminate().map_err(|error| self.spawn_error(error))?;
                         let _ = std::fs::remove_file(&socket_path);
                         return Err(error);
                     }
@@ -523,6 +562,7 @@ impl ResidentWorker {
                 }
                 Err(error) => {
                     if let Ok(Some(status)) = child.try_wait() {
+                        child.terminate().map_err(|error| self.spawn_error(error))?;
                         let _ = std::fs::remove_file(&socket_path);
                         return Err(SupervisorError::Spawn {
                             agent: self.agent.clone(),
@@ -532,7 +572,7 @@ impl ResidentWorker {
                         });
                     }
                     if Instant::now() >= deadline {
-                        terminate_child(child);
+                        child.terminate().map_err(|error| self.spawn_error(error))?;
                         let _ = std::fs::remove_file(&socket_path);
                         return Err(SupervisorError::Connect {
                             agent: self.agent.clone(),
@@ -547,10 +587,72 @@ impl ResidentWorker {
         }
     }
 
+    #[cfg(unix)]
+    fn spawn_listener_process(
+        &self,
+        socket_path: &Path,
+    ) -> Result<ResidentProcess, SupervisorError> {
+        if let Some(manager) = self
+            .manager
+            .as_ref()
+            .filter(|manager| manager.root().is_some())
+        {
+            let mut limits = aios_proto::ResourceLimits::default();
+            limits.pids = limits.pids.max(8);
+            let mut environment: std::collections::BTreeMap<_, _> =
+                self.worker_environment().into_iter().collect();
+            if let Some(policy) = &self.sandbox_policy {
+                let document = serde_json::to_string(policy)
+                    .map_err(|error| self.spawn_error(io::Error::other(error)))?;
+                environment.insert(crate::SANDBOX_POLICY_ENV.into(), document.into());
+            }
+            let group = manager
+                .create_attempt(&self.agent, "resident", limits)
+                .map_err(|error| self.spawn_error(io::Error::other(error)))?;
+            let specification = aios_cgroup::SpawnSpec {
+                program: self.worker_binary.clone(),
+                args: vec!["--listen".into(), socket_path.as_os_str().to_owned()],
+                env: environment,
+                cwd: None,
+                stdin_pipe: false,
+                pdeathsig: false,
+                stdout_log: Some(PathBuf::from("/dev/null")),
+                stderr_log: None,
+            };
+            let spawned = match group.spawn(&specification) {
+                Ok(spawned) => spawned,
+                Err(error) => {
+                    let _ = group.remove();
+                    return Err(self.spawn_error(io::Error::other(error)));
+                }
+            };
+            return Ok(ResidentProcess {
+                pid: spawned.pid,
+                child: spawned.child,
+                group: Some(group),
+                exit: None,
+            });
+        }
+
+        let mut command = self.worker_command()?;
+        command
+            .arg("--listen")
+            .arg(socket_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+            .spawn()
+            .map(ResidentProcess::from_child)
+            .map_err(|error| self.spawn_error(error))
+    }
+
     /// Windows/other hosts: bidirectional stdio pipes (`aios-worker --stdio`).
     #[cfg(not(unix))]
-    fn spawn_process(&self) -> Result<(Child, ResidentClient, Option<PathBuf>), SupervisorError> {
-        let mut command = self.worker_command();
+    fn spawn_process(
+        &self,
+    ) -> Result<(ResidentProcess, ResidentClient, Option<PathBuf>), SupervisorError> {
+        let mut command = self.worker_command()?;
         command
             .arg("--stdio")
             .stdin(Stdio::piped())
@@ -584,7 +686,7 @@ impl ResidentWorker {
             terminate_child(child);
             return Err(error);
         }
-        Ok((child, client, None))
+        Ok((ResidentProcess::from_child(child), client, None))
     }
 
     /// Prove the freshly spawned worker answers the resident protocol.
@@ -606,13 +708,13 @@ impl ResidentWorker {
 
     /// Spawn a fresh worker after closing the previous one.
     fn spawn_locked(&self, state: &mut WorkerState) -> Result<u32, SupervisorError> {
-        self.close_locked(state);
+        self.close_locked(state)?;
         std::fs::create_dir_all(&self.work_dir).map_err(|source| SupervisorError::WorkDir {
             path: self.work_dir.clone(),
             source,
         })?;
         let (child, client, socket_path) = self.spawn_process()?;
-        let pid = child.id();
+        let pid = child.pid;
         *self.process.lock() = Some(child);
         state.client = Some(client);
         state.socket_path = socket_path;
@@ -622,6 +724,7 @@ impl ResidentWorker {
 
     /// One normal ping, falling back to a restart exactly like Python.
     fn ping_locked(&self, state: &mut WorkerState) -> Result<ResidentResponse, SupervisorError> {
+        self.ensure_thawed()?;
         if self.process_alive() {
             if let Some(client) = state.client.as_mut() {
                 if let Ok(response) = client.ping(PING_TIMEOUT) {
@@ -639,6 +742,8 @@ impl ResidentWorker {
 
     /// Bounded restart: +1 counter, then respawn; `failed` beyond the budget.
     fn recover_locked(&self, state: &mut WorkerState) -> Result<ResidentResponse, SupervisorError> {
+        // The cgroup may have frozen while a protocol call was pending.
+        self.ensure_thawed()?;
         if state.restarts >= self.max_restarts {
             state.lifecycle = Lifecycle::Failed;
             return Err(SupervisorError::RestartLimit {
@@ -651,6 +756,22 @@ impl ResidentWorker {
         Ok(ResidentResponse::restarted(pid, state.restarts))
     }
 
+    fn ensure_thawed(&self) -> Result<(), SupervisorError> {
+        if self.manager.as_ref().is_some_and(|manager| {
+            matches!(
+                manager.freeze_state(&self.agent),
+                FreezeState::Freezing | FreezeState::Frozen
+            )
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "resident worker cgroup is frozen",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     /// Whether the child process is still running.
     fn process_alive(&self) -> bool {
         let mut process = self.process.lock();
@@ -661,24 +782,28 @@ impl ResidentWorker {
     }
 
     /// Gracefully close the worker: shutdown frame, reap, unlink socket.
-    fn close_locked(&self, state: &mut WorkerState) {
+    fn close_locked(&self, state: &mut WorkerState) -> Result<(), SupervisorError> {
         if self.process_alive() {
             if let Some(client) = state.client.as_mut() {
                 let _ = client.shutdown();
             }
         }
         drop(state.client.take());
-        if let Some(mut child) = self.process.lock().take() {
-            if wait_child(&mut child, SHUTDOWN_GRACE).is_none() {
-                let _ = child.kill();
-                let _ = wait_child(&mut child, KILL_GRACE);
-                let _ = child.wait();
+        {
+            let mut process = self.process.lock();
+            if let Some(child) = process.as_mut() {
+                if let Err(error) = child.reclaim() {
+                    state.lifecycle = Lifecycle::Failed;
+                    return Err(self.spawn_error(error));
+                }
             }
+            *process = None;
         }
         if let Some(socket_path) = state.socket_path.take() {
             let _ = std::fs::remove_file(socket_path);
         }
         state.lifecycle = Lifecycle::Stopped;
+        Ok(())
     }
 
     /// Start the independent heartbeat task for this worker.
@@ -751,13 +876,17 @@ impl Drop for ResidentWorker {
     fn drop(&mut self) {
         self.stop_heartbeat();
         let mut state = self.state.lock();
-        self.close_locked(&mut state);
+        if let Err(error) = self.close_locked(&mut state) {
+            tracing::warn!(agent = %self.agent, %error, "resident worker drop could not reclaim");
+        }
     }
 }
 
 /// Manages one resident worker per agent with independent heartbeats.
 pub struct WorkerSupervisor {
     config: SupervisorConfig,
+    manager: Option<Arc<CgroupManager>>,
+    sandbox_policy: Option<SandboxPolicy>,
     runtime: tokio::runtime::Runtime,
     workers: parking_lot::RwLock<HashMap<String, Arc<ResidentWorker>>>,
 }
@@ -782,6 +911,24 @@ impl WorkerSupervisor {
     /// when the configured binary does not exist, or [`SupervisorError::Io`]
     /// when the tokio runtime cannot be created.
     pub fn new(config: SupervisorConfig) -> Result<Self, SupervisorError> {
+        Self::build(config, None, None)
+    }
+
+    /// Keep one warm worker per agent in the same kernel hierarchy as
+    /// one-shot workers and apply the supplied sandbox before accepting work.
+    pub fn with_isolation(
+        config: SupervisorConfig,
+        manager: Arc<CgroupManager>,
+        policy: SandboxPolicy,
+    ) -> Result<Self, SupervisorError> {
+        Self::build(config, Some(manager), Some(policy))
+    }
+
+    fn build(
+        config: SupervisorConfig,
+        manager: Option<Arc<CgroupManager>>,
+        sandbox_policy: Option<SandboxPolicy>,
+    ) -> Result<Self, SupervisorError> {
         if !config.worker_binary.is_file() {
             return Err(SupervisorError::WorkerBinaryMissing(
                 config.worker_binary.clone(),
@@ -794,6 +941,8 @@ impl WorkerSupervisor {
             .build()?;
         Ok(Self {
             config,
+            manager,
+            sandbox_policy,
             runtime,
             workers: parking_lot::RwLock::new(HashMap::new()),
         })
@@ -805,20 +954,27 @@ impl WorkerSupervisor {
     /// Propagates spawn/startup failures (clear
     /// [`SupervisorError::WorkerBinaryMissing`] when the binary is gone).
     pub fn ensure_worker(&self, agent: &str) -> Result<Arc<ResidentWorker>, SupervisorError> {
-        if let Some(worker) = self.workers.read().get(agent) {
-            return Ok(Arc::clone(worker));
+        let registered = self.workers.read().get(agent).cloned();
+        let worker = registered.unwrap_or_else(|| {
+            let mut workers = self.workers.write();
+            Arc::clone(workers.entry(agent.to_owned()).or_insert_with(|| {
+                Arc::new(ResidentWorker::new(
+                    agent,
+                    &self.config,
+                    self.manager.clone(),
+                    self.sandbox_policy.clone(),
+                ))
+            }))
+        });
+        if let Err(error) = worker.start(self.runtime.handle(), self.config.heartbeat_interval) {
+            let mut workers = self.workers.write();
+            // A concurrent caller already using this handle can retry startup.
+            // Only remove a failed entry when this is the last such caller.
+            if Arc::strong_count(&worker) == 2 {
+                workers.remove(agent);
+            }
+            return Err(error);
         }
-        let mut workers = self.workers.write();
-        if let Some(worker) = workers.get(agent) {
-            return Ok(Arc::clone(worker));
-        }
-        let worker = Arc::new(ResidentWorker::new(agent, &self.config));
-        worker.start()?;
-        worker.start_heartbeat(
-            self.runtime.handle().clone(),
-            self.config.heartbeat_interval,
-        );
-        workers.insert(agent.to_owned(), Arc::clone(&worker));
         Ok(worker)
     }
 
@@ -890,29 +1046,84 @@ impl Drop for WorkerSupervisor {
 }
 
 /// Kill and reap a child without blocking protocols.
+struct ResidentProcess {
+    pid: u32,
+    child: Option<Child>,
+    group: Option<AttemptGroup>,
+    exit: Option<i32>,
+}
+
+impl ResidentProcess {
+    fn from_child(child: Child) -> Self {
+        Self {
+            pid: child.id(),
+            child: Some(child),
+            group: None,
+            exit: None,
+        }
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<i32>> {
+        if self.exit.is_none() {
+            self.exit = if let Some(child) = self.child.as_mut() {
+                child.try_wait()?.map(exit_code)
+            } else {
+                aios_cgroup::wait_pid(self.pid, Some(Duration::ZERO)).map_err(io::Error::other)?
+            };
+        }
+        Ok(self.exit)
+    }
+
+    fn kill(&mut self) -> io::Result<()> {
+        if let Some(group) = &self.group {
+            group.kill().map_err(io::Error::other)
+        } else if let Some(child) = &mut self.child {
+            child.kill()
+        } else {
+            Ok(())
+        }
+    }
+
+    fn wait(&mut self, timeout: Duration) -> io::Result<Option<i32>> {
+        let start = Instant::now();
+        loop {
+            let status = self.try_wait()?;
+            if status.is_some() || start.elapsed() >= timeout {
+                return Ok(status);
+            }
+            std::thread::sleep(WAIT_POLL_INTERVAL.min(timeout.saturating_sub(start.elapsed())));
+        }
+    }
+
+    fn terminate(&mut self) -> io::Result<()> {
+        if self.try_wait()?.is_none() {
+            self.kill()?;
+            if self.wait(KILL_GRACE)?.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "resident worker did not exit",
+                ));
+            }
+        }
+        if let Some(group) = &self.group {
+            group.remove().map_err(io::Error::other)?;
+            self.group = None;
+        }
+        Ok(())
+    }
+
+    fn reclaim(&mut self) -> io::Result<()> {
+        let _ = self.wait(SHUTDOWN_GRACE)?;
+        self.terminate()
+    }
+}
+
+#[cfg(not(unix))]
 fn terminate_child(mut child: Child) {
     let _ = child.kill();
     let _ = child.wait();
 }
 
-/// Wait up to `timeout` for a child to exit, returning its Python-style code.
-fn wait_child(child: &mut Child, timeout: Duration) -> Option<i32> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Some(exit_code(status)),
-            Ok(None) => {}
-            Err(_) => return None,
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        std::thread::sleep(WAIT_POLL_INTERVAL);
-    }
-}
-
-/// Map an exit status to the Python `Popen.returncode` convention
-/// (`-signal` when the process was killed by a signal on unix).
 fn exit_code(status: std::process::ExitStatus) -> i32 {
     #[cfg(unix)]
     {
@@ -950,7 +1161,7 @@ mod tests {
     fn worker_environment_is_a_minimal_non_secret_whitelist() {
         std::env::set_var("AIOS_SUPERVISOR_TEST_API_KEY", "sk-super-secret");
         std::env::set_var("AIOS_SUPERVISOR_TEST_SENTINEL", "should-not-be-inherited");
-        let worker = ResidentWorker::new("agent_env", &config());
+        let worker = ResidentWorker::new("agent_env", &config(), None, None);
         let environment = worker.worker_environment();
         assert!(environment
             .iter()

@@ -5,7 +5,8 @@
 //! unittest judge across single-file and multi-file curated projects.
 
 use aios_harmony::{ComposedHarnessPolicy, HarmonyHarnessManager, ParetoArchive};
-use aios_proto::{Operation, ResourceLimits};
+use aios_ipc::{Envelope, Mailboxes};
+use aios_proto::{Operation, PsiMetrics, PsiThresholds, ResourceLimits};
 use aios_scheduler::drf::DRFAdmissionController;
 use aios_storage::{context_store::ContextStore, job_store::JobStore};
 use aios_web::{
@@ -24,6 +25,7 @@ use aios_workflow::{
         WorkflowContextHook, WorkflowRunOptions, WorkflowTaskExecutor,
     },
 };
+use parking_lot::{Condvar, Mutex, RwLock};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -31,19 +33,20 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Condvar, Mutex, OnceLock, RwLock,
+        Arc, OnceLock,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use zip::ZipArchive;
+use tokio::sync::{broadcast, Notify};
 
 const ORDER_PROJECT: &str = "order_service";
 const DEFAULT_WORKER_SECONDS: f64 = 15.0;
 const ZIP_LIMIT: usize = 16 * 1024 * 1024;
+const MAX_ENGINEERING_CONTEXT_BYTES: usize = 1024 * 1024;
+const PSI_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_CONCURRENT_JOBS: usize = 4;
 const FIXTURE_CACHE_CAPACITY: usize = 32;
 const MIN_DISPATCH_BUDGET: Duration = Duration::from_millis(20);
@@ -58,8 +61,12 @@ const ONLINE_SINGLE_SYSTEM: &str = "你是严谨的 Python 工程修复代理。
 
 const REQUIREMENTS: &str = "计价先按整个商品行应用阶梯折扣并向下取整，再扣优惠券，小计不得低于 0。商品小计达到 5000 分免基础运费，未达到时首重 1000g 收 500 分、此后每满或不足 1000g 加 200 分，远程地址始终加 300 分。商品退款为 (subtotal * returned_qty) // total_qty。仅未发货且全退时退运费，已退金额超过商品小计加运费则报错，本次退款不得超过剩余可退余额。";
 
-pub const SUPPORTED_PROJECTS: [&str; 4] =
-    ["order_service", "pricing", "intervals", "text_normalization"];
+pub const SUPPORTED_PROJECTS: [&str; 4] = [
+    "order_service",
+    "pricing",
+    "intervals",
+    "text_normalization",
+];
 
 #[derive(Clone, Copy)]
 struct ProjectSpec {
@@ -147,9 +154,9 @@ impl ModelConcurrencyGate {
     }
 
     fn acquire(&self) -> ModelConcurrencyGuard<'_> {
-        let mut active = self.active.lock().unwrap();
+        let mut active = self.active.lock();
         while *active >= self.limit {
-            active = self.ready.wait(active).unwrap();
+            self.ready.wait(&mut active);
         }
         *active += 1;
         ModelConcurrencyGuard(self)
@@ -160,7 +167,7 @@ struct ModelConcurrencyGuard<'a>(&'a ModelConcurrencyGate);
 
 impl Drop for ModelConcurrencyGuard<'_> {
     fn drop(&mut self) {
-        let mut active = self.0.active.lock().unwrap();
+        let mut active = self.0.active.lock();
         *active = active.saturating_sub(1);
         self.0.ready.notify_one();
     }
@@ -196,7 +203,7 @@ struct PendingJob {
 pub struct NativeEngineering {
     inner: Arc<Inner>,
     runtime: Arc<tokio::runtime::Runtime>,
-    active: RwLock<Vec<Option<(String, tokio::task::JoinHandle<()>)>>>,
+    active: RwLock<Vec<Option<ActiveJob>>>,
     slot_capacity: usize,
     proposer: Option<ProposePatch>,
     pending: Mutex<VecDeque<PendingJob>>,
@@ -204,8 +211,27 @@ pub struct NativeEngineering {
     model_ready: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
+struct ActiveJob {
+    id: String,
+    handle: tokio::task::JoinHandle<()>,
+    finished: Arc<AtomicBool>,
+}
+
+struct CompletionNotice {
+    finished: Arc<AtomicBool>,
+    queue_ready: Arc<Notify>,
+}
+
+impl Drop for CompletionNotice {
+    fn drop(&mut self) {
+        self.finished.store(true, Ordering::Release);
+        self.queue_ready.notify_one();
+    }
+}
+
 struct Inner {
     engine: NativeWorkflowEngine,
+    drf: DRFAdmissionController,
     available: Arc<AtomicBool>,
     worker: ProcessService,
     jobs: JobStore,
@@ -214,6 +240,10 @@ struct Inner {
     context: Arc<Mutex<ContextStore>>,
     model_lane: Arc<tokio::sync::Semaphore>,
     fixtures: Mutex<BTreeMap<(String, &'static str), FixtureSlot>>,
+    ipc_metrics: Arc<ContextIpcMetrics>,
+    pressure: Mutex<Option<(Instant, PsiMetrics)>>,
+    queue_ready: Arc<Notify>,
+    job_changes: broadcast::Sender<String>,
 }
 
 type FixtureSlot = Arc<tokio::sync::Mutex<Option<Value>>>;
@@ -227,51 +257,116 @@ struct StageTiming {
 struct ScopedContext {
     store: Arc<Mutex<ContextStore>>,
     scope: String,
+    mailbox: Mailboxes,
+    secret: uuid::Uuid,
+    metrics: Arc<ContextIpcMetrics>,
+}
+
+#[derive(Default)]
+struct ContextIpcMetrics {
+    sent: AtomicU64,
+    acked: AtomicU64,
+    reference_bytes: AtomicU64,
 }
 
 impl ScopedContext {
     fn identity(&self, agent: &str) -> String {
         format!("{}/{}", self.scope, agent)
     }
+
+    fn token(&self, identity: &str) -> String {
+        let token = digest(format!("{}:{identity}", self.secret).as_bytes());
+        self.mailbox.issue(identity, token.clone());
+        token
+    }
+
+    fn send_context(&self, id: &str, owner: &str, reader: &str, grant: bool) -> Result<(), String> {
+        let request_id = digest(format!("{owner}\0{reader}\0{id}").as_bytes());
+        let token = self.token(owner);
+        let bytes = serde_json::to_vec(&json!({"context_ref": id})).map_err(|e| e.to_string())?;
+        let reference_bytes = bytes.len();
+        self.mailbox
+            .send(
+                Envelope {
+                    sender: owner.to_owned(),
+                    recipient: reader.to_owned(),
+                    request_id,
+                    payload: bytes.into(),
+                    payload_layout: Default::default(),
+                    refs: vec![id.to_owned()],
+                },
+                Some(&token),
+                1024,
+                || {
+                    if grant {
+                        self.store
+                            .lock()
+                            .grant(&[id.to_owned()], owner, reader, false, None)?;
+                    }
+                    Ok::<_, aios_storage::context_store::Error>(())
+                },
+            )
+            .map_err(|_| "engineering context handoff failed".to_owned())?;
+        self.metrics.sent.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .reference_bytes
+            .fetch_add(reference_bytes as u64, Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 impl WorkflowContextHook for ScopedContext {
     fn put(&self, owner: &str, value: &Value, readers: &[String]) -> Result<String, String> {
         let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-        let names = readers.iter().map(|id| self.identity(id)).collect::<Vec<_>>();
-        self.store
-            .lock()
-            .map_err(|_| "context lock poisoned".to_owned())?
-            .put(&self.identity(owner), bytes, &names, &[], None)
-            .map_err(|_| "engineering context write failed".to_owned())
-    }
-
-    fn build_budget_view(&self, id: &str, reader: &str, _prompt_budget: usize) -> Result<Value, String> {
-        let bytes = self
+        let names = readers
+            .iter()
+            .map(|id| self.identity(id))
+            .collect::<Vec<_>>();
+        let owner = self.identity(owner);
+        let id = self
             .store
             .lock()
-            .map_err(|_| "context lock poisoned".to_owned())?
-            .get(id, &self.identity(reader))
-            .map_err(|_| "engineering context reference unavailable or unauthorized".to_owned())?;
-        if bytes.len() > 1024 * 1024 {
-            return Err("engineering context exceeds 1 MiB".into());
+            .put(&owner, bytes, &names, &[], None)
+            .map_err(|_| "engineering context write failed".to_owned())?;
+        for reader in names {
+            self.send_context(&id, &owner, &reader, false)?;
         }
-        let value: Value = serde_json::from_slice(bytes.as_ref()).map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
+    fn build_budget_view(
+        &self,
+        id: &str,
+        reader: &str,
+        prompt_budget: usize,
+    ) -> Result<Value, String> {
+        let reader = self.identity(reader);
+        let token = self.token(&reader);
+        let message = self.mailbox.receive_reference(&reader, id, Some(&token))?;
+        let view = self
+            .store
+            .lock()
+            .structural_view(
+                id,
+                &reader,
+                prompt_budget.min(MAX_ENGINEERING_CONTEXT_BYTES),
+                None,
+            )
+            .map_err(|_| "engineering context reference unavailable or unauthorized".to_owned())?;
+        let value: Value = serde_json::from_str(&view.content).map_err(|e| e.to_string())?;
+        if let Some(message) = message {
+            if self
+                .mailbox
+                .ack(&reader, &message.receipt.message_id, Some(&token))?
+            {
+                self.metrics.acked.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         Ok(json!({"content": value}))
     }
 
     fn grant_access(&self, id: &str, owner: &str, target: &str) -> Result<(), String> {
-        self.store
-            .lock()
-            .map_err(|_| "context lock poisoned".to_owned())?
-            .grant(
-                &[id.to_owned()],
-                &self.identity(owner),
-                &self.identity(target),
-                false,
-                None,
-            )
-            .map_err(|_| "engineering context grant denied".to_owned())
+        self.send_context(id, &self.identity(owner), &self.identity(target), true)
     }
 }
 
@@ -464,20 +559,38 @@ fn fail(status: u16, detail: &str) -> Reply {
 }
 
 impl NativeEngineering {
+    pub fn job_changes(&self) -> broadcast::Receiver<String> {
+        self.inner.job_changes.subscribe()
+    }
+
+    pub fn wake_dispatcher(&self) {
+        self.inner.queue_ready.notify_one();
+    }
+
+    pub fn ipc_metrics(&self) -> Value {
+        let metrics = &self.inner.ipc_metrics;
+        json!({
+            "references_sent": metrics.sent.load(Ordering::Relaxed),
+            "references_acked": metrics.acked.load(Ordering::Relaxed),
+            "reference_payload_bytes": metrics.reference_bytes.load(Ordering::Relaxed),
+        })
+    }
+
     pub fn open(root: &Path, worker: ProcessService, jobs: JobStore) -> Result<Self, String> {
         let jobs_root = root.join("jobs");
         let available = Arc::new(AtomicBool::new(true));
         let slot_capacity = configured_slot_capacity();
         let drf_slots = (slot_capacity as u64).max(8);
+        let drf = DRFAdmissionController::new(
+            drf_slots * 500,
+            drf_slots * 160 * 1024 * 1024,
+            drf_slots * 16,
+            1.0,
+            1,
+            8192,
+        );
         let engine = NativeWorkflowEngine::new(
-            DRFAdmissionController::new(
-                drf_slots * 500,
-                drf_slots * 160 * 1024 * 1024,
-                drf_slots * 16,
-                1.0,
-                1,
-                8192,
-            ),
+            drf.clone(),
             Arc::clone(&available),
             Some(root.join("engineering-checkpoints")),
         )?;
@@ -494,16 +607,12 @@ impl NativeEngineering {
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|n| (1..=16).contains(n))
             .unwrap_or_else(|| slot_capacity.max(2));
-        let context = ContextStore::open(
-            &root.join("engineering-context"),
-            32 * 1024,
-            24 * 1024 * 1024,
-            true,
-        )
-        .map_err(|_| "cannot open engineering context store".to_owned())?;
+        let context = ContextStore::open(&root.join("engineering-context"), 32 * 1024, 1024, true)
+            .map_err(|_| "cannot open engineering context store".to_owned())?;
         Ok(Self {
             inner: Arc::new(Inner {
                 engine,
+                drf,
                 available,
                 worker,
                 jobs,
@@ -512,6 +621,10 @@ impl NativeEngineering {
                 context: Arc::new(Mutex::new(context)),
                 model_lane: Arc::new(tokio::sync::Semaphore::new(model_slots)),
                 fixtures: Mutex::new(BTreeMap::new()),
+                ipc_metrics: Arc::default(),
+                pressure: Mutex::new(None),
+                queue_ready: Arc::default(),
+                job_changes: broadcast::Sender::new(128),
             }),
             runtime,
             active: RwLock::new((0..slot_capacity).map(|_| None).collect()),
@@ -542,7 +655,7 @@ impl NativeEngineering {
 
     pub fn start_dispatcher(self: &Arc<Self>) -> io::Result<()> {
         {
-            let mut pending = self.pending.lock().unwrap();
+            let mut pending = self.pending.lock();
             for entry in std::fs::read_dir(&self.inner.jobs_root)? {
                 let path = entry?.path();
                 if path.extension().is_none_or(|ext| ext != "json") {
@@ -567,10 +680,14 @@ impl NativeEngineering {
                 }
             }
             if pending.len() > 32 {
-                return Err(io::Error::other("Persisted admission queue exceeds capacity"));
+                return Err(io::Error::other(
+                    "Persisted admission queue exceeds capacity",
+                ));
             }
         }
         let weak = Arc::downgrade(self);
+        let queue_ready = Arc::clone(&self.inner.queue_ready);
+        let runtime = self.runtime.handle().clone();
         let thread = thread::Builder::new()
             .name("aios-engineering-queue".into())
             .spawn(move || {
@@ -580,39 +697,53 @@ impl NativeEngineering {
                         break;
                     }
                     while service.dispatch_one(&mut prior) {}
+                    let deadline = service
+                        .pending
+                        .lock()
+                        .iter()
+                        .map(|job| job.deadline)
+                        .min_by(f64::total_cmp);
                     drop(service);
-                    thread::sleep(Duration::from_millis(5));
+                    runtime.block_on(async {
+                        let wake = queue_ready.notified();
+                        if let Some(deadline) = deadline {
+                            let wait =
+                                (deadline - now() - MIN_DISPATCH_BUDGET.as_secs_f64()).max(0.005);
+                            let _ = tokio::time::timeout(Duration::from_secs_f64(wait), wake).await;
+                        } else {
+                            wake.await;
+                        }
+                    });
                 }
             })?;
-        *self.dispatcher.lock().unwrap() = Some(thread);
+        *self.dispatcher.lock() = Some(thread);
         Ok(())
     }
 
     fn dispatch_one(&self, prior: &mut String) -> bool {
-        let has_slot = self
-            .active
-            .read()
-            .unwrap()
-            .iter()
-            .any(|slot| slot.as_ref().is_none_or(|(_, handle)| handle.is_finished()));
+        let has_slot = self.active.read().iter().any(|slot| {
+            slot.as_ref()
+                .is_none_or(|job| job.finished.load(Ordering::Acquire))
+        });
         let mut selected: Option<(usize, String, Value, String, bool)> = None;
         {
-            let pending = self.pending.lock().unwrap();
+            let pending = self.pending.lock();
+            if pending.is_empty() {
+                return false;
+            }
             let now_ts = now();
             let min_budget = MIN_DISPATCH_BUDGET.as_secs_f64();
             let has_online = has_slot
                 && pending
                     .iter()
                     .any(|job| job.request["deterministic_stub"] == false);
-            let model_ready =
-                has_online && self.model_ready.as_ref().is_some_and(|ready| ready());
+            let model_ready = has_online && self.model_ready.as_ref().is_some_and(|ready| ready());
             if let Some(idx) = pending
                 .iter()
                 .enumerate()
                 .filter(|(_, j)| {
                     j.deadline - now_ts <= min_budget
-                        || (has_slot
-                            && (j.request["deterministic_stub"] != false || model_ready))
+                        || (has_slot && (j.request["deterministic_stub"] != false || model_ready))
                 })
                 .min_by(|(_, a), (_, b)| {
                     (a.deadline - now_ts > min_budget, a.tenant == *prior)
@@ -639,7 +770,7 @@ impl NativeEngineering {
                 409 | 503 => return false,
                 200 => {
                     prior.clone_from(&tenant);
-                    let mut pending = self.pending.lock().unwrap();
+                    let mut pending = self.pending.lock();
                     if pending.get(index).is_some_and(|p| p.id == job_id) {
                         pending.remove(index);
                     } else if let Some(pos) = pending.iter().position(|p| p.id == job_id) {
@@ -664,11 +795,11 @@ impl NativeEngineering {
                 saved["deadline_met"] = json!(false);
             }
             saved["finished"] = json!(now());
-            if self.inner.jobs.save(&saved).is_err() {
+            if self.inner.persist(&saved).is_err() {
                 return false;
             }
         }
-        let mut pending = self.pending.lock().unwrap();
+        let mut pending = self.pending.lock();
         if pending.get(index).is_some_and(|p| p.id == job_id) {
             pending.remove(index);
         } else if let Some(pos) = pending.iter().position(|p| p.id == job_id) {
@@ -679,7 +810,9 @@ impl NativeEngineering {
 
     fn enqueue(&self, body: &Value, tenant: &str) -> Reply {
         let created = now();
-        let Some(request_id) = body["request_id"].as_str().filter(|s| valid_admission_id(s))
+        let Some(request_id) = body["request_id"]
+            .as_str()
+            .filter(|s| valid_admission_id(s))
         else {
             return fail(400, "排队任务需要合法 request_id");
         };
@@ -727,10 +860,13 @@ impl NativeEngineering {
         let request = Value::Object(request);
         let id = digest(&serde_json::to_vec(&(tenant, request_id)).expect("string tuple"))[..32]
             .to_owned();
-        let mut pending = self.pending.lock().unwrap();
+        let mut pending = self.pending.lock();
         if let Ok(saved) = self.inner.jobs.read_console_job(&id) {
             if saved["admission_request"] == request {
-                return Reply::json(200, json!({"id": id, "status": saved["status"], "replayed": true}));
+                return Reply::json(
+                    200,
+                    json!({"id": id, "status": saved["status"], "replayed": true}),
+                );
             }
             return fail(409, "同一租户请求 ID 与已保存参数冲突");
         }
@@ -758,7 +894,7 @@ impl NativeEngineering {
             "round_two_ledger": 1,
             "model_calls": 0,
         });
-        if self.inner.jobs.save(&record).is_err() {
+        if self.inner.persist(&record).is_err() {
             return fail(500, "无法持久化工程准入");
         }
         pending.push_back(PendingJob {
@@ -767,7 +903,11 @@ impl NativeEngineering {
             tenant: tenant.into(),
             deadline,
         });
-        Reply::json(202, json!({"id": id, "status": "queued", "deadline_unix": deadline}))
+        self.wake_dispatcher();
+        Reply::json(
+            202,
+            json!({"id": id, "status": "queued", "deadline_unix": deadline}),
+        )
     }
 
     pub fn submit(&self, body: &Value) -> Reply {
@@ -780,7 +920,10 @@ impl NativeEngineering {
         }
         let raw_project = body["project"].as_str().unwrap_or(ORDER_PROJECT);
         let Some(spec) = project_spec(raw_project) else {
-            return fail(400, "此入口仅支持受控工程: order_service, pricing, intervals, text_normalization");
+            return fail(
+                400,
+                "此入口仅支持受控工程: order_service, pricing, intervals, text_normalization",
+            );
         };
 
         let proposer = match body["deterministic_stub"].as_bool() {
@@ -824,10 +967,12 @@ impl NativeEngineering {
             .unwrap_or(spec.id)
             .to_owned();
         let harmony_policy = match (harmony_pref, &self.inner.harmony) {
-            (Some(pref), Some(mgr)) => match mgr.select_for_execution(&policy_task_type, pref, allow_canary) {
-                Ok(policy) => Some(policy),
-                Err(_) => return fail(500, "无法读取 Harmony 策略档案"),
-            },
+            (Some(pref), Some(mgr)) => {
+                match mgr.select_for_execution(&policy_task_type, pref, allow_canary) {
+                    Ok(policy) => Some(policy),
+                    Err(_) => return fail(500, "无法读取 Harmony 策略档案"),
+                }
+            }
             _ => None,
         };
 
@@ -840,15 +985,24 @@ impl NativeEngineering {
         } else if online {
             let budget = &body["model_budget"];
             let Some(calls) = budget["calls"].as_u64() else {
-                return fail(400, "真实模型修复需要显式设置 model_budget.calls (1-2) 和 output_tokens (256-8192)");
+                return fail(
+                    400,
+                    "真实模型修复需要显式设置 model_budget.calls (1-2) 和 output_tokens (256-8192)",
+                );
             };
             let Some(toks) = budget["output_tokens"].as_u64() else {
-                return fail(400, "真实模型修复需要显式设置 model_budget.calls (1-2) 和 output_tokens (256-8192)");
+                return fail(
+                    400,
+                    "真实模型修复需要显式设置 model_budget.calls (1-2) 和 output_tokens (256-8192)",
+                );
             };
             if !(1..=MAX_MODEL_CALLS_BUDGET).contains(&calls)
                 || !(MIN_OUTPUT_TOKENS_BUDGET..=MAX_OUTPUT_TOKENS_BUDGET).contains(&toks)
             {
-                return fail(400, "模型预算超出受控边界 (calls: 1-2, output_tokens: 256-8192)");
+                return fail(
+                    400,
+                    "模型预算超出受控边界 (calls: 1-2, output_tokens: 256-8192)",
+                );
             }
             (calls, toks)
         } else {
@@ -883,10 +1037,7 @@ impl NativeEngineering {
             .as_ref()
             .map(|p| p.env.memory_bytes)
             .unwrap_or(128 * 1024 * 1024);
-        let tester_pids_max = harmony_policy
-            .as_ref()
-            .map(|p| p.env.pids_max)
-            .unwrap_or(8);
+        let tester_pids_max = harmony_policy.as_ref().map(|p| p.env.pids_max).unwrap_or(8);
 
         let workers = match body.get("workers") {
             None => 2,
@@ -904,21 +1055,31 @@ impl NativeEngineering {
             }
             return self.enqueue(body, &tenant_id);
         }
-        let mut active = self.active.write().unwrap();
+        let mut active = self.active.write();
         if !self.inner.available.load(Ordering::Acquire) {
             return fail(503, "工程服务正在关闭");
         }
         for slot in active.iter_mut() {
-            if slot.as_ref().is_some_and(|(_, handle)| handle.is_finished()) {
+            if slot
+                .as_ref()
+                .is_some_and(|job| job.finished.load(Ordering::Acquire))
+            {
                 slot.take();
             }
         }
         let resume_id = body["resume_job_id"].as_str();
-        if active.iter().flatten().any(|(id, _)| Some(id.as_str()) == resume_id) {
+        if active
+            .iter()
+            .flatten()
+            .any(|job| Some(job.id.as_str()) == resume_id)
+        {
             return fail(409, "此工程任务正在执行中");
         }
         let Some(slot_index) = active.iter().position(Option::is_none) else {
-            return fail(409, &format!("已达到 {} 个在途工程任务上限", self.slot_capacity));
+            return fail(
+                409,
+                &format!("已达到 {} 个在途工程任务上限", self.slot_capacity),
+            );
         };
 
         let (id, mut job, resume) = if let Some(id) = queued_id {
@@ -931,7 +1092,10 @@ impl NativeEngineering {
             (id.to_owned(), job, false)
         } else if let Some(value) = body.get("resume_job_id") {
             let Some(id) = value.as_str().filter(|id| {
-                id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                id.len() == 32
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
             }) else {
                 return fail(400, "工程任务 ID 无效");
             };
@@ -1012,8 +1176,9 @@ impl NativeEngineering {
             },
         };
         if queued_id.is_some() {
-            job["admission_queue_ms"] =
-                json!(job["created"].as_f64().map(|created| ((now_ts - created) * 1000.0).max(0.0)));
+            job["admission_queue_ms"] = json!(job["created"]
+                .as_f64()
+                .map(|created| ((now_ts - created) * 1000.0).max(0.0)));
         }
         job["status"] = json!("running");
         job["workers"] = json!(workers);
@@ -1024,7 +1189,7 @@ impl NativeEngineering {
         job.as_object_mut().unwrap().remove("finished");
         job.as_object_mut().unwrap().remove("error");
         let wal_save_started = Instant::now();
-        if self.inner.jobs.save(&job).is_err() {
+        if self.inner.persist(&job).is_err() {
             return fail(500, "未能保存工程任务记录");
         }
         let initial_wal_ms = wal_save_started.elapsed().as_secs_f64() * 1000.0;
@@ -1054,7 +1219,13 @@ impl NativeEngineering {
         };
 
         let inner = Arc::clone(&self.inner);
+        let finished = Arc::new(AtomicBool::new(false));
+        let completion = CompletionNotice {
+            finished: Arc::clone(&finished),
+            queue_ready: Arc::clone(&inner.queue_ready),
+        };
         let handle = self.runtime.spawn(async move {
+            let _completion = completion;
             let result = inner
                 .run(&mut job, workers, resume, proposer, slot_index, exec_cfg)
                 .await;
@@ -1062,7 +1233,10 @@ impl NativeEngineering {
                 job["status"] = json!(if error == "工程任务已超过截止时间" {
                     job["deadline_met"] = json!(false);
                     "expired"
-                } else if resume || !inner.available.load(Ordering::Acquire) || error.starts_with("注入中断点：") {
+                } else if resume
+                    || !inner.available.load(Ordering::Acquire)
+                    || error.starts_with("注入中断点：")
+                {
                     "interrupted"
                 } else {
                     "failed"
@@ -1071,25 +1245,53 @@ impl NativeEngineering {
             }
             job["finished"] = json!(now());
             let final_save_started = Instant::now();
-            let _ = &mut job["stage_timings_ms"];
-            let final_wal_ms = final_save_started.elapsed().as_secs_f64() * 1000.0;
-            if let Some(timings) = job.get_mut("stage_timings_ms").and_then(Value::as_object_mut) {
-                let prev = timings.get("wal_write_ms").and_then(Value::as_f64).unwrap_or(0.0);
-                timings.insert("wal_write_ms".to_owned(), json!(((prev + initial_wal_ms + final_wal_ms) * 1000.0).round() / 1000.0));
-            }
-            if inner.jobs.save(&job).is_err() {
+            if inner.persist(&job).is_err() {
                 eprintln!("aiosd: failed to persist engineering result");
+                return;
+            }
+            let final_wal_ms = final_save_started.elapsed().as_secs_f64() * 1000.0;
+            if job["status"] == "succeeded" {
+                if let Some(id) = job["id"].as_str() {
+                    let _ = inner.engine.checkpoint_store().purge_workflow(id);
+                    if job["round2_used"] != true {
+                        let _ = fs::remove_file(RoundTwoLedger::for_job(&inner.jobs_root, id).0);
+                    }
+                }
+            }
+            if let Some(timings) = job
+                .get_mut("stage_timings_ms")
+                .and_then(Value::as_object_mut)
+            {
+                let prev = timings
+                    .get("wal_write_ms")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                timings.insert(
+                    "wal_write_ms".to_owned(),
+                    json!(((prev + initial_wal_ms + final_wal_ms) * 1000.0).round() / 1000.0),
+                );
+                if inner.persist(&job).is_err() {
+                    eprintln!("aiosd: failed to persist engineering timing");
+                }
             }
         });
-        active[slot_index] = Some((id.clone(), handle));
+        active[slot_index] = Some(ActiveJob {
+            id: id.clone(),
+            handle,
+            finished,
+        });
         Reply::json(200, json!({"id": id}))
     }
 
     pub fn status(&self, id: &str) -> Option<Value> {
-        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+        if id.len() != 32
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
             return None;
         }
-        let active = self.active.read().unwrap();
+        let active = self.active.read();
         let mut job = self.inner.jobs.read_console_job(id).ok()?;
         if job["native_offline_engineering"] != true && job["native_online_engineering"] != true {
             return None;
@@ -1097,7 +1299,7 @@ impl NativeEngineering {
         let is_running = active
             .iter()
             .flatten()
-            .any(|(active_id, handle)| active_id == id && !handle.is_finished());
+            .any(|job| job.id == id && !job.finished.load(Ordering::Acquire));
         if is_running && job["status"] == "interrupted" && job["finished"].is_null() {
             job["status"] = json!("running");
             if let Some(graph) = self.inner.engine.graph(id) {
@@ -1116,15 +1318,15 @@ impl NativeEngineering {
 
     pub fn stop(&self) {
         self.inner.available.store(false, Ordering::Release);
-        if let Some(dispatcher) = self.dispatcher.lock().unwrap().take() {
+        self.wake_dispatcher();
+        if let Some(dispatcher) = self.dispatcher.lock().take() {
             let _ = dispatcher.join();
         }
         let handles: Vec<_> = self
             .active
             .write()
-            .unwrap()
             .iter_mut()
-            .filter_map(|slot| slot.take().map(|(_, handle)| handle))
+            .filter_map(|slot| slot.take().map(|job| job.handle))
             .collect();
         if tokio::runtime::Handle::try_current().is_ok() {
             while handles.iter().any(|handle| !handle.is_finished()) {
@@ -1138,21 +1340,60 @@ impl NativeEngineering {
     }
 }
 
+impl Drop for NativeEngineering {
+    fn drop(&mut self) {
+        self.wake_dispatcher();
+    }
+}
+
 fn plan(online: bool, cfg: &JobExecutionConfig) -> Vec<DagNodeSpec> {
     let prefix = cfg.spec.id;
     [
-        ("baseline", format!("{prefix}_baseline_agent"), &[][..], true),
-        ("diagnose", format!("{prefix}_analyst_agent"), &["baseline"][..], false),
-        ("audit", format!("{prefix}_auditor_agent"), &["baseline"][..], false),
-        ("patch", format!("{prefix}_patcher_agent"), &["diagnose"][..], false),
-        ("verify", format!("{prefix}_tester_agent"), &["patch"][..], true),
-        ("review", format!("{prefix}_reviewer_agent"), &["baseline", "audit", "verify"][..], false),
+        (
+            "baseline",
+            format!("{prefix}_baseline_agent"),
+            &[][..],
+            true,
+        ),
+        (
+            "diagnose",
+            format!("{prefix}_analyst_agent"),
+            &["baseline"][..],
+            false,
+        ),
+        (
+            "audit",
+            format!("{prefix}_auditor_agent"),
+            &["baseline"][..],
+            false,
+        ),
+        (
+            "patch",
+            format!("{prefix}_patcher_agent"),
+            &["diagnose"][..],
+            false,
+        ),
+        (
+            "verify",
+            format!("{prefix}_tester_agent"),
+            &["patch"][..],
+            true,
+        ),
+        (
+            "review",
+            format!("{prefix}_reviewer_agent"),
+            &["baseline", "audit", "verify"][..],
+            false,
+        ),
     ]
     .into_iter()
     .map(|(id, agent, deps, worker)| {
         let mut task = DagNodeSpec::new(id);
         task.agent = Some(agent);
-        task.depends_on = deps.iter().map(|dependency| (*dependency).to_owned()).collect();
+        task.depends_on = deps
+            .iter()
+            .map(|dependency| (*dependency).to_owned())
+            .collect();
         task.resources = if worker {
             TaskResourceSpec {
                 cpu_milli: cfg.tester_cpu_milli,
@@ -1186,7 +1427,10 @@ fn plan(online: bool, cfg: &JobExecutionConfig) -> Vec<DagNodeSpec> {
 }
 
 fn combine_usage(first: Option<&Value>, second: Option<&Value>) -> Value {
-    match (first.filter(|v| v.is_object()), second.filter(|v| v.is_object())) {
+    match (
+        first.filter(|v| v.is_object()),
+        second.filter(|v| v.is_object()),
+    ) {
         (None, None) => Value::Null,
         (Some(a), None) => a.clone(),
         (None, Some(b)) => b.clone(),
@@ -1221,21 +1465,37 @@ fn counter_total(receipts: &[Value], file: &str, key: &str) -> Option<u64> {
         let raw = receipt["usage"][file].as_str()?;
         let count = raw.lines().find_map(|line| {
             let (name, value) = line.split_once(' ')?;
-            (name == key).then(|| value.trim().parse::<u64>().ok()).flatten()
+            (name == key)
+                .then(|| value.trim().parse::<u64>().ok())
+                .flatten()
         })?;
         sum.checked_add(count)
     })
 }
 
 fn peak_worker_memory(receipts: &[Value]) -> Option<u64> {
-    receipts.iter().map(|r| r["usage"]["memory.peak"].as_str()?.trim().parse::<u64>().ok())
-        .collect::<Option<Vec<_>>>()?.into_iter().max()
+    receipts
+        .iter()
+        .map(|r| {
+            r["usage"]["memory.peak"]
+                .as_str()?
+                .trim()
+                .parse::<u64>()
+                .ok()
+        })
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .max()
 }
 
 /// Persist an external effect boundary separately from the completed first DAG.
 struct RoundTwoLedger(PathBuf);
 
 impl RoundTwoLedger {
+    fn for_job(jobs_root: &Path, id: &str) -> Self {
+        Self(jobs_root.join(format!("{id}_round_two.wal")))
+    }
+
     fn read(&self) -> io::Result<Option<Value>> {
         let mut options = OpenOptions::new();
         options.read(true);
@@ -1267,11 +1527,17 @@ impl RoundTwoLedger {
         verification: Option<&Value>,
         artifact: Option<&Value>,
     ) -> io::Result<()> {
-        let parent = self.0.parent().ok_or_else(|| io::Error::other("Missing ledger directory"))?;
+        let parent = self
+            .0
+            .parent()
+            .ok_or_else(|| io::Error::other("Missing ledger directory"))?;
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer(tmp.as_file_mut(), &json!({
-            "phase": phase, "proposal": proposal, "verification": verification, "artifact": artifact,
-        }))?;
+        serde_json::to_writer(
+            tmp.as_file_mut(),
+            &json!({
+                "phase": phase, "proposal": proposal, "verification": verification, "artifact": artifact,
+            }),
+        )?;
         tmp.as_file().sync_all()?;
         tmp.persist(&self.0)?;
         #[cfg(unix)]
@@ -1350,7 +1616,10 @@ fn build_token_accounting(
     let mut failed_total = 0_u64;
 
     let attempts: Vec<(&Value, bool)> = match p2 {
-        Some(second) => vec![(p1, r1_tests_passed && p1["error"].is_null()), (second, accepted && second["error"].is_null())],
+        Some(second) => vec![
+            (p1, r1_tests_passed && p1["error"].is_null()),
+            (second, accepted && second["error"].is_null()),
+        ],
         None => vec![(p1, accepted && p1["error"].is_null())],
     };
 
@@ -1392,7 +1661,8 @@ fn build_token_accounting(
     let combined_in = actual_in + est_in;
     let combined_out = actual_out + est_out;
     let combined_tot = actual_total + est_total;
-    let cost_rmb = ((combined_in as f64) * 2.0 / 1_000_000.0 + (combined_out as f64) * 8.0 / 1_000_000.0 * 10000.0)
+    let cost_rmb = ((combined_in as f64) * 2.0 / 1_000_000.0
+        + (combined_out as f64) * 8.0 / 1_000_000.0 * 10000.0)
         / 1.0; // keep full calculation clean below
     let _ = cost_rmb;
     let est_cost_rmb = (((combined_in as f64) * 2.0 / 1_000_000.0
@@ -1442,6 +1712,33 @@ fn average_output_tokens(usage: &Value, calls: u64, reported: u64) -> Option<f64
 }
 
 impl Inner {
+    fn persist(&self, job: &Value) -> io::Result<()> {
+        self.jobs.save(job)?;
+        if let Some(id) = job["id"].as_str() {
+            let _ = self.job_changes.send(id.to_owned());
+        }
+        Ok(())
+    }
+
+    fn pressure_sample(&self) -> PsiMetrics {
+        let mut previous = self.pressure.lock();
+        if let Some((stamp, sample)) = previous.as_ref() {
+            if stamp.elapsed() < PSI_SAMPLE_INTERVAL {
+                return sample.clone();
+            }
+        }
+        let manager = self.worker.cgroup_manager();
+        let thresholds = PsiThresholds::default();
+        let sample = match manager.root() {
+            Some(root) => aios_cgroup::sample_cgroup_pressure(root, &thresholds),
+            None => aios_cgroup::sample_host_pressure(&thresholds),
+        };
+        *previous = Some((Instant::now(), sample.clone()));
+        drop(previous);
+        let _ = self.drf.apply_psi_feedback(&sample);
+        sample
+    }
+
     async fn run(
         &self,
         job: &mut Value,
@@ -1453,15 +1750,21 @@ impl Inner {
     ) -> Result<(), &'static str> {
         let id = job["id"].as_str().unwrap_or_default().to_owned();
         let online = proposer.is_some();
-        let tasks = plan(online, &cfg);
+        let mut tasks = plan(online, &cfg);
         let signature = compute_plan_signature(&tasks).map_err(|_| "无法校验工程计划")?;
         if resume {
             self.reconcile(&id, &signature, online)?;
         }
+        // Keep the persisted plan identity stable across upgrades. Internal receipts
+        // and source files are lossless; only the query sent to a model is compacted.
+        for task in &mut tasks {
+            task.context_byte_budget = Some(MAX_ENGINEERING_CONTEXT_BYTES);
+        }
 
         if let (Some(mgr), Some(policy)) = (&self.harmony, &cfg.harmony_policy) {
             if policy.is_canary {
-                let effective = ParetoArchive::expected_effective_policy(&policy.general, &policy.env);
+                let effective =
+                    ParetoArchive::expected_effective_policy(&policy.general, &policy.env);
                 let _ = mgr.begin_canary_run(
                     &id,
                     &cfg.policy_task_type,
@@ -1474,6 +1777,7 @@ impl Inner {
         }
 
         let run_started = Instant::now();
+        self.pressure_sample();
         let timing = Arc::new(StageTiming::default());
         // Only the embedded, unchanged starter single-file project is reusable per tenant.
         // Every proposed patch still enters its own isolated verifier and produces fresh receipts.
@@ -1484,7 +1788,7 @@ impl Inner {
             && cfg.harmony_policy.is_none()
         {
             let key = (cfg.tenant_id.clone(), cfg.spec.id);
-            let mut fixtures = self.fixtures.lock().unwrap();
+            let mut fixtures = self.fixtures.lock();
             if fixtures.len() < FIXTURE_CACHE_CAPACITY || fixtures.contains_key(&key) {
                 Some(Arc::clone(fixtures.entry(key).or_default()))
             } else {
@@ -1503,10 +1807,16 @@ impl Inner {
             fixture,
             timing: Arc::clone(&timing),
         });
-        let engine = self.engine.clone().with_context_hook(Arc::new(ScopedContext {
-            store: Arc::clone(&self.context),
-            scope: id.clone(),
-        }));
+        let engine = self
+            .engine
+            .clone()
+            .with_context_hook(Arc::new(ScopedContext {
+                store: Arc::clone(&self.context),
+                scope: id.clone(),
+                mailbox: Mailboxes::new(true),
+                secret: uuid::Uuid::new_v4(),
+                metrics: Arc::clone(&self.ipc_metrics),
+            }));
 
         let (report, checkpoint_syncs) = measure_syncs(engine.run_workflow(
             &id,
@@ -1561,14 +1871,19 @@ impl Inner {
         } else {
             "none"
         };
-        let r1_verify_ran = report.states.get("verify").is_some_and(|s| s == "succeeded");
+        let r1_verify_ran = report
+            .states
+            .get("verify")
+            .is_some_and(|s| s == "succeeded");
         let r1_tests_passed = r1_verify_ran && checked["success"] == true;
         let r1_confirmed_completed = !online
             || (p1_init["model_status_code"].as_u64() == Some(200)
                 && p1_init["model_finish_reason"].as_str() == Some("stop"));
 
-        let ledger = RoundTwoLedger(self.jobs_root.join(format!("{id}_round_two.wal")));
-        let prior = ledger.read().map_err(|_| "第二轮日志无法读取，已暂停恢复")?;
+        let ledger = RoundTwoLedger::for_job(&self.jobs_root, &id);
+        let prior = ledger
+            .read()
+            .map_err(|_| "第二轮日志无法读取，已暂停恢复")?;
 
         if online
             && cfg.allow_repair_round_2
@@ -1583,7 +1898,7 @@ impl Inner {
                     return Err("旧任务没有第二轮回执，已暂停恢复");
                 }
                 let p2 = match prior.as_ref().and_then(|r| r["phase"].as_str()) {
-                    Some("proposed" | "verified" | "published") => {
+                    Some("proposed" | "verified" | "publication_ready" | "published") => {
                         reused_nodes.push("patch_round_2");
                         prior.as_ref().unwrap()["proposal"].clone()
                     }
@@ -1592,11 +1907,22 @@ impl Inner {
                     None => {
                         let _r2_lease = model_lease(Arc::clone(&self.model_lane), &cfg).await?;
                         cfg.remaining()?;
+                        let query2 = bound_model_context(
+                            build_round2_query(
+                                &cfg,
+                                &baseline,
+                                &p1_init,
+                                &checked,
+                                r1_failure_class,
+                            ),
+                            cfg.context_byte_budget as usize,
+                        )
+                        .map_err(|_| "第二轮工程模型上下文格式无效")?;
                         let w0 = Instant::now();
-                        ledger.write("proposal_pending", &Value::Null, None)
+                        ledger
+                            .write("proposal_pending", &Value::Null, None)
                             .map_err(|_| "无法持久化第二轮模型意图")?;
                         extra_wal_us += w0.elapsed().as_micros() as u64;
-                        let query2 = build_round2_query(&cfg, &baseline, &p1_init, &checked, r1_failure_class);
                         let p2 = tokio::task::spawn_blocking({
                             let p_fn = p_fn.clone();
                             let agent = format!("{}_patcher_agent", cfg.spec.id);
@@ -1605,7 +1931,8 @@ impl Inner {
                         .await
                         .map_err(|_| "第二轮修复异常结束")?;
                         let w1 = Instant::now();
-                        ledger.write("proposed", &p2, None)
+                        ledger
+                            .write("proposed", &p2, None)
                             .map_err(|_| "无法持久化第二轮模型回执")?;
                         extra_wal_us += w1.elapsed().as_micros() as u64;
                         if should_trigger_fault(&id, "after_patch_round_2") {
@@ -1632,12 +1959,18 @@ impl Inner {
                     } else {
                         json!({"project": cfg.spec.id, "source": p2["source"]})
                     };
-                    let w2_res = if prior.as_ref().is_some_and(|r| matches!(r["phase"].as_str(), Some("verified" | "published"))) {
+                    let w2_res = if prior.as_ref().is_some_and(|r| {
+                        matches!(
+                            r["phase"].as_str(),
+                            Some("verified" | "publication_ready" | "published")
+                        )
+                    }) {
                         reused_nodes.push("verify_round_2");
                         Ok(prior.as_ref().unwrap()["verification"].clone())
                     } else {
                         let w0 = Instant::now();
-                        ledger.write("verify_pending", &p2, None)
+                        ledger
+                            .write("verify_pending", &p2, None)
                             .map_err(|_| "无法持久化第二轮 Worker 意图")?;
                         extra_wal_us += w0.elapsed().as_micros() as u64;
                         let executed = tokio::task::spawn_blocking({
@@ -1658,7 +1991,8 @@ impl Inner {
                         .map_err(|_| "第二轮独立测试异常结束")?;
                         if let Ok(ref output) = executed {
                             let w1 = Instant::now();
-                            ledger.write("verified", &p2, Some(output))
+                            ledger
+                                .write("verified", &p2, Some(output))
                                 .map_err(|_| "无法持久化第二轮 Worker 回执")?;
                             extra_wal_us += w1.elapsed().as_micros() as u64;
                             if should_trigger_fault(&id, "after_verify_round_2") {
@@ -1670,10 +2004,12 @@ impl Inner {
                     if let Ok(v2) = w2_res {
                         checked = v2;
                         let audit = report.results.get("audit").cloned().unwrap_or_default();
-                        let review_ok = verify_checked(&baseline, &audit, &checked, cfg.spec).is_ok();
+                        let review_ok =
+                            verify_checked(&baseline, &audit, &checked, cfg.spec).is_ok();
                         job["states"]["verify_round_2"] = json!("succeeded");
                         job["states"]["patch_round_2"] = json!("succeeded");
-                        job["states"]["review"] = json!(if review_ok { "succeeded" } else { "failed" });
+                        job["states"]["review"] =
+                            json!(if review_ok { "succeeded" } else { "failed" });
                     }
                 }
             }
@@ -1727,8 +2063,9 @@ impl Inner {
             let final_failure_class = r2_failure_class.unwrap_or(r1_failure_class);
             job["model_calls"] = json!(total_calls);
             job["model_usage_reported_calls"] = json!(usage_reports);
-            job["model_usage_complete"] =
-                json!(total_calls > 0 && total_calls == usage_reports && has_complete_usage(&total_usage));
+            job["model_usage_complete"] = json!(
+                total_calls > 0 && total_calls == usage_reports && has_complete_usage(&total_usage)
+            );
             job["model_usage"] = total_usage;
             job["model_prompt_sha256"] = p1["model_prompt_sha256"].clone();
             job["model_status_code"] = last_status_code.unwrap_or(Value::Null);
@@ -1747,7 +2084,10 @@ impl Inner {
         let review_succeeded = if round2_used {
             job["states"]["review"] == "succeeded"
         } else {
-            report.states.get("review").is_some_and(|state| state == "succeeded")
+            report
+                .states
+                .get("review")
+                .is_some_and(|state| state == "succeeded")
         };
 
         let mut phases: Vec<Value> = [
@@ -1864,32 +2204,49 @@ impl Inner {
             )?;
             let reused_artifact = prior
                 .as_ref()
-                .filter(|r| r["phase"] == "published")
+                .filter(|r| matches!(r["phase"].as_str(), Some("publication_ready" | "published")))
                 .and_then(|r| r.get("artifact"))
                 .filter(|a| a.is_object())
                 .cloned();
-            let mut artifact = if let Some(saved_art) = reused_artifact {
-                let dest = self.jobs_root.join(format!("{id}_delivery.zip"));
-                if dest.is_file() {
-                    reused_nodes.push("publish_delivery");
-                    zip_publish_count = 0;
-                    saved_art
-                } else {
-                    zip_publish_count = 1;
-                    self.deliver(&id, &checked, cfg.spec, Some(&execution_evidence))?
-                }
+            let source_sha = checked["source_sha256"]
+                .as_str()
+                .ok_or("缺少已验证源码哈希")?;
+            let dest = self.jobs_root.join(format!("{id}_delivery.zip"));
+            let saved = reused_artifact
+                .map(|artifact| recover_delivery(&dest, artifact, source_sha, cfg.spec.multi_file))
+                .transpose()
+                .map_err(|_| "未能确认已发布交付包的完整性")?
+                .flatten();
+            let mut artifact = if let Some(artifact) = saved {
+                reused_nodes.push("publish_delivery");
+                artifact
             } else {
                 zip_publish_count = 1;
-                let a = self.deliver(&id, &checked, cfg.spec, Some(&execution_evidence))?;
-                if round2_used || prior.is_some() {
-                    let w_pub = Instant::now();
-                    let p2_val = round2_proposal.as_ref().unwrap_or(&Value::Null);
-                    let _ = ledger.write_full("published", p2_val, Some(&checked), Some(&a));
-                    extra_wal_us += w_pub.elapsed().as_micros() as u64;
-                }
-                a
+                self.deliver(
+                    &id,
+                    &checked,
+                    &cfg,
+                    slot,
+                    Some(&execution_evidence),
+                    |artifact| {
+                        let started = Instant::now();
+                        let proposal = round2_proposal.as_ref().unwrap_or(&Value::Null);
+                        ledger
+                            .write_full(
+                                "publication_ready",
+                                proposal,
+                                Some(&checked),
+                                Some(artifact),
+                            )
+                            .map_err(|_| "无法保存交付包发布意图")?;
+                        extra_wal_us += started.elapsed().as_micros() as u64;
+                        Ok(())
+                    },
+                )?
             };
-            let _ = self.engine.checkpoint_store().purge_workflow(&id);
+            if should_trigger_fault(&id, "after_publish_zip") {
+                return Err("注入中断点：交付打包后模拟进程中断");
+            }
             let build_us = artifact["timing"]["build_us"].as_u64().unwrap_or(0);
             let publish_us = artifact["timing"]["publish_us"].as_u64().unwrap_or(0);
             zip_publish_ms = (build_us + publish_us) as f64 / 1000.0;
@@ -1901,17 +2258,15 @@ impl Inner {
             job["engineering"]["accepted"] = json!(true);
             job["status"] = json!("succeeded");
         } else {
-            job["status"] = json!(
-                if report
-                    .states
-                    .values()
-                    .any(|state| matches!(state.as_str(), "waiting" | "interrupted"))
-                {
-                    "interrupted"
-                } else {
-                    "failed"
-                }
-            );
+            job["status"] = json!(if report
+                .states
+                .values()
+                .any(|state| matches!(state.as_str(), "waiting" | "interrupted"))
+            {
+                "interrupted"
+            } else {
+                "failed"
+            });
             let reason = last_patch_error
                 .unwrap_or_else(|| "工程结果未通过原始失败、独立测试和源码校验".to_owned());
             job["error"] = json!(reason);
@@ -1937,7 +2292,8 @@ impl Inner {
                 .map(|r| r["worker_timing"][field].as_u64().unwrap_or(0))
                 .sum()
         };
-        let worker_exec_ms = (sum_worker_us("launch_us") + sum_worker_us("execution_us")) as f64 / 1000.0;
+        let worker_exec_ms =
+            (sum_worker_us("launch_us") + sum_worker_us("execution_us")) as f64 / 1000.0;
         let worker_reclaim_ms = sum_worker_us("cleanup_us") as f64 / 1000.0;
         let wal_write_ms = (checkpoint_syncs.elapsed_us + extra_wal_us) as f64 / 1000.0;
         let total_job_ms = run_started.elapsed().as_secs_f64() * 1000.0;
@@ -1970,6 +2326,7 @@ impl Inner {
                 "worker_cpu_us": counter_total(&raw_receipts, "cpu.stat", "usage_usec"),
                 "peak_memory_bytes": peak_worker_memory(&raw_receipts),
                 "worker_resource_source": "cgroup_attempt_receipts",
+                "psi": self.pressure_sample(),
                 "provider_status_code": job["model_status_code"],
                 "avg_output_tokens": average_output_tokens(&job["model_usage"], calls_n, reported),
                 "total_output_tokens": total_out,
@@ -2045,9 +2402,18 @@ impl Inner {
             return Err("无法确认旧测试进程已退出，已暂停自动恢复");
         }
         for id_in_plan in pending {
-            let event = json!({"task": id_in_plan, "state": "waiting", "reason": "pure_phase_reconciled"});
+            let event =
+                json!({"task": id_in_plan, "state": "waiting", "reason": "pure_phase_reconciled"});
             checkpoint
-                .append_terminal(id, Some(signature), id_in_plan, TaskState::Waiting, None, None, &event)
+                .append_terminal(
+                    id,
+                    Some(signature),
+                    id_in_plan,
+                    TaskState::Waiting,
+                    None,
+                    None,
+                    &event,
+                )
                 .map_err(|_| "无法保存工程对账记录")?;
         }
         Ok(())
@@ -2057,9 +2423,12 @@ impl Inner {
         &self,
         id: &str,
         checked: &Value,
-        spec: ProjectSpec,
+        cfg: &JobExecutionConfig,
+        slot: usize,
         evidence: Option<&Value>,
+        record_artifact: impl FnOnce(&Value) -> Result<(), &'static str>,
     ) -> Result<Value, &'static str> {
+        let spec = cfg.spec;
         let files = if spec.multi_file {
             source_tree(&checked["files"]).map_err(|_| "已验证的源码集合无效")?
         } else {
@@ -2096,16 +2465,47 @@ impl Inner {
         .map_err(|_| "未能生成交付包")?;
         let build_us = build_started.elapsed().as_micros() as u64;
         let destination = self.jobs_root.join(format!("{id}_delivery.zip"));
-        let hash = metadata["zip_sha256"].as_str().ok_or("交付包缺少哈希")?;
         let publish_started = Instant::now();
-        publish_zip(&destination, &bytes, hash, source_sha256, spec.multi_file)
-            .map_err(|_| "未能确认交付包落盘完整")?;
-        verify_unpacked_zip_tests(&destination).map_err(|_| "交付压缩包解包独立测试未通过")?;
+        if bytes.len() > ZIP_LIMIT {
+            return Err("交付压缩包超过大小上限");
+        }
+        let staging_dir =
+            std::path::absolute(&self.jobs_root).map_err(|_| "未能准备交付包验证目录")?;
+        let mut staged =
+            tempfile::NamedTempFile::new_in(staging_dir).map_err(|_| "未能暂存交付压缩包")?;
+        staged.write_all(&bytes).map_err(|_| "未能暂存交付压缩包")?;
+        let reclaimed = AtomicBool::new(false);
+        let checked_zip = self
+            .worker
+            .verify_project_zip(
+                &format!("{}_tester_agent_slot_{slot}", spec.id),
+                staged.path(),
+                Some(ResourceLimits {
+                    cpu_milli: cfg.tester_cpu_milli as u32,
+                    memory_bytes: cfg.tester_memory_bytes,
+                    pids: cfg.tester_pids_max as u32,
+                }),
+                cfg.remaining()?.as_secs_f64().min(cfg.worker_timeout_s),
+                Some(&|receipt| reclaimed.store(receipt.reclaimed, Ordering::Release)),
+            )
+            .map_err(|_| "交付压缩包解包独立测试未通过")?;
+        if checked_zip["zip_unpacked_test_passed"] != true || !reclaimed.load(Ordering::Acquire) {
+            return Err("未能确认交付压缩包验证与 Worker 回收");
+        }
         metadata["zip_unpacked_test_passed"] = json!(true);
+        metadata["zip_worker_reclaimed"] = json!(true);
+        if let Some(sandbox) = checked_zip.get("sandbox") {
+            metadata["zip_sandbox"] = sandbox.clone();
+        }
         metadata["timing"] = json!({
             "build_us": build_us,
             "publish_us": publish_started.elapsed().as_micros() as u64,
         });
+        record_artifact(&metadata)?;
+        let hash = metadata["zip_sha256"].as_str().ok_or("交付包缺少哈希")?;
+        publish_zip(&destination, &bytes, hash, source_sha256, spec.multi_file)
+            .map_err(|_| "未能确认交付包落盘完整")?;
+        metadata["timing"]["publish_us"] = json!(publish_started.elapsed().as_micros() as u64);
         Ok(metadata)
     }
 }
@@ -2117,84 +2517,6 @@ fn public_test_for(spec: ProjectSpec) -> &'static str {
         "text_normalization" => TEXT_PUBLIC_TEST,
         _ => PUBLIC_TEST,
     }
-}
-
-fn verify_unpacked_zip_tests(zip_path: &Path) -> Result<(), String> {
-    let dir = tempfile::tempdir().map_err(|e| format!("无法创建解包目录: {e}"))?;
-    {
-        let file = File::open(zip_path).map_err(|e| format!("无法打开交付包: {e}"))?;
-        let mut archive = ZipArchive::new(file).map_err(|e| format!("无效的交付压缩包: {e}"))?;
-        for idx in 0..archive.len() {
-            let mut entry = archive.by_index(idx).map_err(|e| e.to_string())?;
-            let Some(rel) = entry.enclosed_name() else {
-                return Err("交付包包含不安全路径".to_owned());
-            };
-            let out_path = dir.path().join(rel);
-            if entry.is_dir() {
-                fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
-            } else {
-                if let Some(parent) = out_path.parent() {
-                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-                let mut out = File::create(&out_path).map_err(|e| e.to_string())?;
-                io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
-            }
-        }
-    }
-    let src_dir = dir.path().join("src");
-    let tests_dir = dir.path().join("tests");
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(py) = std::env::var_os("AIOS_ENGINEERING_PYTHON") {
-        candidates.push(PathBuf::from(py));
-    }
-    candidates.push(PathBuf::from(if cfg!(windows) { "python" } else { "python3" }));
-    if !cfg!(windows) {
-        candidates.push(PathBuf::from("python"));
-    }
-
-    let mut last_err = String::from("未能启动 Python 测试进程");
-    let test_file = tests_dir.join("test_public.py");
-    let use_direct_file = test_file.is_file();
-    for py in candidates {
-        let mut cmd = Command::new(&py);
-        if use_direct_file {
-            cmd.arg("-S")
-                .arg("-B")
-                .arg("-X")
-                .arg("utf8")
-                .arg(&test_file)
-                .arg("-v");
-        } else {
-            cmd.arg("-S")
-                .arg("-B")
-                .arg("-X")
-                .arg("utf8")
-                .arg("-m")
-                .arg("unittest")
-                .arg("discover")
-                .arg("-s")
-                .arg(&tests_dir)
-                .arg("-v");
-        }
-        cmd.current_dir(dir.path())
-            .env("PYTHONPATH", &src_dir)
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("LANG", "C.UTF-8")
-            .stdin(Stdio::null());
-        match cmd.output() {
-            Ok(out) => {
-                if out.status.success() {
-                    return Ok(());
-                }
-                let combined = String::from_utf8_lossy(&out.stderr);
-                return Err(format!("解包测试失败: {combined}"));
-            }
-            Err(e) => {
-                last_err = e.to_string();
-            }
-        }
-    }
-    Err(last_err)
 }
 
 fn execute(
@@ -2232,6 +2554,7 @@ fn execute(
             let baseline = upstream.get("baseline").ok_or_else(failed)?;
             if proposer.is_some() {
                 return online_query_with_budget(baseline, cfg.spec, cfg.max_output_tokens)
+                    .and_then(|query| bound_model_context(query, cfg.context_byte_budget as usize))
                     .map(|query| query_with_thinking_mode(query, cfg.thinking_mode));
             }
             Ok(json!({"project": cfg.spec.id, "multi_file": cfg.spec.multi_file}))
@@ -2258,8 +2581,7 @@ fn execute(
                     cfg.spec.multi_file,
                 ));
             }
-            serde_json::from_str(cfg.spec.offline_patch)
-                .map_err(|_| "固定补丁不可读取".to_owned())
+            serde_json::from_str(cfg.spec.offline_patch).map_err(|_| "固定补丁不可读取".to_owned())
         }
         "verify" => {
             let patch = upstream.get("patch").ok_or_else(failed)?;
@@ -2331,14 +2653,13 @@ fn run_check(
             Some(limits),
             worker_timeout_s.clamp(1.0, 60.0),
             Some(&|record| {
-                *receipt.lock().unwrap() = Some(json!(record));
+                *receipt.lock() = Some(json!(record));
             }),
             &mut timing,
         )
         .map_err(|_| "独立测试进程未完成，或未确认资源已回收".to_owned())?;
     let receipt = receipt
         .into_inner()
-        .unwrap()
         .filter(|record| record["reclaimed"] == true)
         .ok_or_else(|| "未收到 Worker 回收确认".to_owned())?;
     if !result.is_object() || !result["project"].is_string() {
@@ -2476,6 +2797,18 @@ fn online_query_with_budget(
     }
 }
 
+fn bound_model_context(mut query: Value, budget: usize) -> Result<Value, String> {
+    let prompt = query["messages"][1]["content"]
+        .as_str()
+        .ok_or_else(|| "工程模型上下文格式无效".to_owned())?;
+    if prompt.len() > budget {
+        let view = aios_proto::structural_budget_view("engineering-prompt", prompt, budget, None)
+            .map_err(str::to_owned)?;
+        query["messages"][1]["content"] = json!(view.content);
+    }
+    Ok(query)
+}
+
 fn build_round2_query(
     cfg: &JobExecutionConfig,
     baseline: &Value,
@@ -2514,24 +2847,22 @@ fn build_round2_query(
     } else {
         "上一轮补丁未通过独立验证测试，请根据失败反馈逐一修复边界条件并生成完整源码："
     };
-    query_with_thinking_mode(json!({
-        "action_type": "chat",
-        "model": null,
-        "temperature": 0,
-        "max_new_tokens": cfg.max_output_tokens,
-        "messages": [
-            {"role": "system", "content": if cfg.spec.multi_file { ONLINE_SYSTEM } else { ONLINE_SINGLE_SYSTEM }},
-            {"role": "user", "content": format!("{guidance}{payload}")},
-        ],
-    }), cfg.thinking_mode)
+    query_with_thinking_mode(
+        json!({
+            "action_type": "chat",
+            "model": null,
+            "temperature": 0,
+            "max_new_tokens": cfg.max_output_tokens,
+            "messages": [
+                {"role": "system", "content": if cfg.spec.multi_file { ONLINE_SYSTEM } else { ONLINE_SINGLE_SYSTEM }},
+                {"role": "user", "content": format!("{guidance}{payload}")},
+            ],
+        }),
+        cfg.thinking_mode,
+    )
 }
 
-fn propose_online(
-    proposer: &ProposePatch,
-    agent: &str,
-    query: &Value,
-    multi_file: bool,
-) -> Value {
+fn propose_online(proposer: &ProposePatch, agent: &str, query: &Value, multi_file: bool) -> Value {
     let prompt_bytes = query["messages"].to_string().len() as u64;
     let mut recorded = json!({
         "model_calls": 1,
@@ -2566,7 +2897,8 @@ fn propose_online(
             return recorded;
         }
     };
-    recorded["model_inflight_ms"] = json!(round_ms(inflight_started.elapsed().as_secs_f64() * 1000.0));
+    recorded["model_inflight_ms"] =
+        json!(round_ms(inflight_started.elapsed().as_secs_f64() * 1000.0));
     let text_bytes = reply["response_message"].as_str().unwrap_or("").len() as u64;
     recorded["response_utf8_bytes"] = json!(text_bytes);
     let usage = &reply["usage"];
@@ -2714,7 +3046,9 @@ fn verify_checked(
                 .any(|path| files[*path] == baseline_files[*path])
             || !["public", "heldout"].into_iter().all(|key| {
                 let run = &checked[key];
-                run["success"] == true && run["timed_out"] == false && positive(&run["passed"]).is_some()
+                run["success"] == true
+                    && run["timed_out"] == false
+                    && positive(&run["passed"]).is_some()
             })
         {
             return Err("独立公开测试、保留测试或源码完整性验证失败".to_owned());
@@ -2785,6 +3119,11 @@ fn publish_zip(
             return Err(error.error);
         }
     }
+    read_published_delivery(path, expected_zip)?;
+    sync_delivery_directory(path)
+}
+
+fn read_published_delivery(path: &Path, expected_zip: &str) -> io::Result<Vec<u8>> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -2814,11 +3153,123 @@ fn publish_zip(
     if saved.len() > ZIP_LIMIT || digest(&saved) != expected_zip {
         return Err(io::Error::other("Stored delivery hash mismatch"));
     }
-    // A matching digest confirms the on-disk bytes are the archive verified above.
+    Ok(saved)
+}
+
+fn sync_delivery_directory(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
-    File::open(parent)?.sync_all()?;
+    File::open(
+        path.parent()
+            .ok_or_else(|| io::Error::other("Missing job directory"))?,
+    )?
+    .sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
+
+fn recover_delivery(
+    path: &Path,
+    artifact: Value,
+    source_sha: &str,
+    multi_file: bool,
+) -> io::Result<Option<Value>> {
+    let expected_zip = artifact["zip_sha256"]
+        .as_str()
+        .filter(|_| {
+            artifact["source_tree_sha256"].as_str() == Some(source_sha)
+                && artifact["zip_worker_reclaimed"] == true
+                && artifact["zip_unpacked_test_passed"] == true
+        })
+        .ok_or_else(|| io::Error::other("Invalid durable delivery receipt"))?;
+    let bytes = match read_published_delivery(path, expected_zip) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    verify_delivery_zip_bytes(&bytes, source_sha, multi_file).map_err(io::Error::other)?;
+    sync_delivery_directory(path)?;
+    Ok(Some(artifact))
+}
+
+const PRICING_PUBLIC_TEST: &str = r###"import unittest
+from pricing import line_total_cents, shipping_cents, refund_cents
+
+class TestPricingPublic(unittest.TestCase):
+    def test_public_pricing_cases(self):
+        self.assertEqual(line_total_cents(199, 3, 10), 537)
+        self.assertEqual(shipping_cents(5000), 0)
+        self.assertEqual(refund_cents(100, 1, 3), 33)
+
+if __name__ == '__main__':
+    unittest.main()
+"###;
+
+const INTERVALS_PUBLIC_TEST: &str = r###"import unittest
+from intervals import overlap_seconds, bucket_floor, is_expired
+
+class TestIntervalsPublic(unittest.TestCase):
+    def test_public_intervals_cases(self):
+        self.assertEqual(overlap_seconds(0, 5, 10, 15), 0)
+        self.assertEqual(bucket_floor(125, 60), 120)
+        self.assertEqual(is_expired(100, 30, 130), True)
+
+if __name__ == '__main__':
+    unittest.main()
+"###;
+
+const TEXT_PUBLIC_TEST: &str = r###"import unittest
+from text_normalization import normalize_spaces, word_count, has_prefix_ci
+
+class TestTextNormalizationPublic(unittest.TestCase):
+    def test_public_text_cases(self):
+        self.assertEqual(normalize_spaces("  hello   world  "), "hello world")
+        self.assertEqual(word_count("   "), 0)
+        self.assertEqual(has_prefix_ci("  AIOS Kernel", "aios"), True)
+
+if __name__ == '__main__':
+    unittest.main()
+"###;
+
+const OFFLINE_PATCH: &str = r###"{"pricing.py":"def line_subtotal_cents(unit_cents, quantity, tier_discount_pct, coupon_cents):\n    if unit_cents < 0 or quantity <= 0 or tier_discount_pct < 0 or tier_discount_pct > 100 or coupon_cents < 0:\n        raise ValueError(\"invalid pricing input\")\n    gross = unit_cents * quantity\n    after_tier = (gross * (100 - tier_discount_pct)) // 100\n    return max(0, after_tier - coupon_cents)\n","refunds.py":"from pricing import line_subtotal_cents\nfrom shipping import calculate_shipping_cents\n\ndef compute_refund_cents(unit_cents, total_qty, returned_qty, tier_discount_pct, coupon_cents, weight_grams, is_remote, shipped, already_refunded_cents):\n    if returned_qty <= 0 or returned_qty > total_qty or already_refunded_cents < 0:\n        raise ValueError(\"invalid refund input\")\n    subtotal = line_subtotal_cents(unit_cents, total_qty, tier_discount_pct, coupon_cents)\n    shipping = calculate_shipping_cents(subtotal, weight_grams, is_remote)\n    total_paid = subtotal + shipping\n    if already_refunded_cents > total_paid:\n        raise ValueError(\"invalid refund input\")\n    item_refund = (subtotal * returned_qty) // total_qty\n    shipping_refund = shipping if (not shipped and returned_qty == total_qty) else 0\n    raw_refund = item_refund + shipping_refund\n    remaining = max(0, total_paid - already_refunded_cents)\n    return min(raw_refund, remaining)\n","shipping.py":"from pricing import line_subtotal_cents\n\ndef calculate_shipping_cents(subtotal_cents, weight_grams, is_remote):\n    if subtotal_cents < 0 or weight_grams <= 0:\n        raise ValueError(\"invalid shipping input\")\n    remote_fee = 300 if is_remote else 0\n    if subtotal_cents >= 5000:\n        return remote_fee\n    extra_kg = max(0, (weight_grams - 1000 + 999) // 1000)\n    base = 500 + extra_kg * 200\n    return base + remote_fee\n"}"###;
+
+const PRICING_OFFLINE_PATCH: &str = r###"{"source":"def line_total_cents(unit_cents, quantity, discount_pct):\n    if unit_cents < 0 or quantity < 0 or discount_pct < 0 or discount_pct > 100:\n        raise ValueError(\"invalid\")\n    return (unit_cents * quantity * (100 - discount_pct)) // 100\n\ndef shipping_cents(subtotal_cents):\n    if subtotal_cents < 0:\n        raise ValueError(\"invalid\")\n    if subtotal_cents >= 5000:\n        return 0\n    return 599\n\ndef refund_cents(paid_cents, returned_qty, total_qty):\n    if paid_cents < 0 or total_qty <= 0 or returned_qty < 0 or returned_qty > total_qty:\n        raise ValueError(\"invalid\")\n    return (paid_cents * returned_qty) // total_qty\n"}"###;
+
+const INTERVALS_OFFLINE_PATCH: &str = r###"{"source":"def overlap_seconds(start_a, end_a, start_b, end_b):\n    if end_a < start_a or end_b < start_b:\n        raise ValueError(\"invalid\")\n    return max(0, min(end_a, end_b) - max(start_a, start_b))\n\ndef bucket_floor(timestamp, window):\n    if timestamp < 0 or window <= 0:\n        raise ValueError(\"invalid\")\n    return (timestamp // window) * window\n\ndef is_expired(issued_at, ttl, now):\n    if ttl < 0:\n        raise ValueError(\"invalid\")\n    return now >= issued_at + ttl\n"}"###;
+
+const TEXT_OFFLINE_PATCH: &str = r###"{"source":"def normalize_spaces(text):\n    return \" \".join(text.strip().split())\n\ndef word_count(text):\n    return len(text.strip().split())\n\ndef has_prefix_ci(text, prefix):\n    return text.strip().lower().startswith(prefix.strip().lower())\n"}"###;
+
+const PUBLIC_TEST: &str = r###"import unittest
+from pricing import line_subtotal_cents
+from shipping import calculate_shipping_cents
+from refunds import compute_refund_cents
+
+class TestOrderServicePublic(unittest.TestCase):
+    def test_tier_discount_before_coupon_and_free_shipping_threshold(self):
+        # 3000 * 2 = 6000 -> 10% tier discount = 5400 -> minus 400 coupon = 5000
+        sub = line_subtotal_cents(3000, 2, 10, 400)
+        self.assertEqual(sub, 5000)
+        # Exactly 5000 qualifies for free base shipping, non-remote = 0
+        self.assertEqual(calculate_shipping_cents(sub, 1500, False), 0)
+
+    def test_remote_surcharge_and_unshipped_full_refund(self):
+        sub = line_subtotal_cents(3000, 2, 10, 400)
+        # Remote surcharge (300) still applies even when subtotal >= 5000
+        ship = calculate_shipping_cents(sub, 1500, True)
+        self.assertEqual(ship, 300)
+        # Full return before shipment refunds both subtotal (5000) and shipping (300)
+        ref = compute_refund_cents(3000, 2, 2, 10, 400, 1500, True, False, 0)
+        self.assertEqual(ref, 5300)
+
+    def test_partial_refund_proration_and_idempotent_cap(self):
+        # 100 * 3 = 300, no discount/coupon -> 1 returned = 100
+        self.assertEqual(compute_refund_cents(100, 3, 1, 0, 0, 500, False, True, 0), 100)
+        # 100 * 1 = 100 -> 10% off = 90 -> 3 items = 270; 100*3 with 33% off = 201; 2 returned = (201*2)//3 = 134
+        self.assertEqual(compute_refund_cents(100, 3, 2, 33, 0, 500, False, True, 0), 134)
+
+if __name__ == '__main__':
+    unittest.main()
+"###;
 
 #[cfg(test)]
 mod tests {
@@ -2830,7 +3281,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ledger = RoundTwoLedger(dir.path().join("job_round_two.wal"));
         assert!(ledger.read().unwrap().is_none());
-        ledger.write("proposal_pending", &Value::Null, None).unwrap();
+        ledger
+            .write("proposal_pending", &Value::Null, None)
+            .unwrap();
         assert_eq!(ledger.read().unwrap().unwrap()["phase"], "proposal_pending");
         let proposal = json!({"files": {"pricing.py": "checked"}, "model_calls": 1});
         ledger.write("proposed", &proposal, None).unwrap();
@@ -2838,7 +3291,9 @@ mod tests {
         ledger.write("verify_pending", &proposal, None).unwrap();
         assert_eq!(ledger.read().unwrap().unwrap()["phase"], "verify_pending");
         let verification = json!({"success": true});
-        ledger.write("verified", &proposal, Some(&verification)).unwrap();
+        ledger
+            .write("verified", &proposal, Some(&verification))
+            .unwrap();
         let saved = ledger.read().unwrap().unwrap();
         assert_eq!(saved["phase"], "verified");
         assert_eq!(saved["verification"], verification);
@@ -2848,7 +3303,10 @@ mod tests {
     fn zip_publication_reuses_only_the_verified_bytes() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("delivery.zip");
-        let files = SourceTree::from([("pricing.py".to_owned(), "def price(): return 1\n".to_owned())]);
+        let files = SourceTree::from([(
+            "pricing.py".to_owned(),
+            "def price(): return 1\n".to_owned(),
+        )]);
         let source_sha = digest(files["pricing.py"].as_bytes());
         let (bytes, _) = aios_web::engineering::build_delivery_zip_bytes(&DeliveryInput {
             workflow_id: "test",
@@ -2860,7 +3318,8 @@ mod tests {
             public: &json!({"success": true}),
             heldout: &json!({"success": true}),
             tests_intact: true,
-        }).unwrap();
+        })
+        .unwrap();
         let zip_sha = digest(&bytes);
         publish_zip(&path, &bytes, &zip_sha, &source_sha, false).unwrap();
         publish_zip(&path, &bytes, &zip_sha, &source_sha, false).unwrap();
@@ -2908,7 +3367,12 @@ mod tests {
                 "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30},
             }))
         });
-        let record = propose_online(&proposer, "order_patcher_agent", &json!({"messages": []}), true);
+        let record = propose_online(
+            &proposer,
+            "order_patcher_agent",
+            &json!({"messages": []}),
+            true,
+        );
         assert_eq!(invocations.load(Ordering::SeqCst), 1);
         assert!(record["error"].is_null());
         assert_eq!(record["model_usage"]["output_tokens"], 20);
@@ -2936,7 +3400,12 @@ mod tests {
                 "usage": {"total_tokens": 123},
             }))
         });
-        let rejected = propose_online(&truncated, "order_patcher_agent", &json!({"messages": []}), true);
+        let rejected = propose_online(
+            &truncated,
+            "order_patcher_agent",
+            &json!({"messages": []}),
+            true,
+        );
         assert_eq!(rejected["model_usage"]["total_tokens"], 123);
         assert_eq!(rejected["model_status_code"], 502);
         assert_eq!(rejected["model_finish_reason"], "length");
@@ -2961,7 +3430,12 @@ mod tests {
                 Ok(json!({"status_code": status, "finished": finished,
                     "finish_reason": reason, "response_message": "not a patch"}))
             });
-            let result = propose_online(&broker, "order_patcher_agent", &json!({"messages": []}), false);
+            let result = propose_online(
+                &broker,
+                "order_patcher_agent",
+                &json!({"messages": []}),
+                false,
+            );
             assert_eq!(result["model_failure_kind"], expected);
             assert_eq!(result["truncation_502"], counted);
             assert_eq!(result["model_calls"], 1);
@@ -2986,15 +3460,28 @@ mod tests {
     fn engineering_thinking_mode_is_validated_and_inherited_on_resume() {
         let off = json!("disabled");
         let on = json!("enabled");
-        assert_eq!(bind_thinking_mode(Some(&off), None, false, true), Ok("disabled"));
-        assert_eq!(bind_thinking_mode(None, Some(&off), true, true), Ok("disabled"));
-        assert_eq!(bind_thinking_mode(None, None, true, true), Ok("provider_default"));
+        assert_eq!(
+            bind_thinking_mode(Some(&off), None, false, true),
+            Ok("disabled")
+        );
+        assert_eq!(
+            bind_thinking_mode(None, Some(&off), true, true),
+            Ok("disabled")
+        );
+        assert_eq!(
+            bind_thinking_mode(None, None, true, true),
+            Ok("provider_default")
+        );
         assert!(bind_thinking_mode(Some(&on), Some(&off), true, true).is_err());
         assert!(bind_thinking_mode(Some(&off), None, false, false).is_err());
         assert!(bind_thinking_mode(Some(&json!(false)), None, false, true).is_err());
-        assert!(query_with_thinking_mode(json!({}), "provider_default").get("thinking_mode").is_none());
-        assert_eq!(query_with_thinking_mode(json!({"max_new_tokens": 2048}), "disabled"),
-                   json!({"max_new_tokens": 2048, "thinking_mode": "disabled"}));
+        assert!(query_with_thinking_mode(json!({}), "provider_default")
+            .get("thinking_mode")
+            .is_none());
+        assert_eq!(
+            query_with_thinking_mode(json!({"max_new_tokens": 2048}), "disabled"),
+            json!({"max_new_tokens": 2048, "thinking_mode": "disabled"})
+        );
     }
 
     #[test]
@@ -3031,12 +3518,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ledger = RoundTwoLedger(dir.path().join("job_round_two.wal"));
         let art = json!({"zip_sha256": "abc123", "zip_unpacked_test_passed": true});
-        ledger.write_full("published", &json!({"model_calls": 1}), Some(&json!({"success": true})), Some(&art)).unwrap();
+        ledger
+            .write_full(
+                "published",
+                &json!({"model_calls": 1}),
+                Some(&json!({"success": true})),
+                Some(&art),
+            )
+            .unwrap();
         let saved = ledger.read().unwrap().unwrap();
         assert_eq!(saved["phase"], "published");
         assert_eq!(saved["artifact"], art);
 
-        assert_eq!(classify_proposal_failure(&json!({"error": "x", "model_failure_kind": "output_truncated"})), "model_truncated");
+        assert_eq!(
+            classify_proposal_failure(
+                &json!({"error": "x", "model_failure_kind": "output_truncated"})
+            ),
+            "model_truncated"
+        );
         assert!(!is_retryable_failure_class("model_truncated"));
         assert!(!is_retryable_failure_class("model_uncertain"));
         assert!(is_retryable_failure_class("patch_format_error"));
@@ -3050,7 +3549,11 @@ mod tests {
         assert!(!valid_admission_id("bad/slash"));
 
         let dir = tempfile::tempdir().unwrap();
-        let store = JobStore::open(&dir.path().join("jobs"), aios_storage::job_store::JobLayout::Console).unwrap();
+        let store = JobStore::open(
+            &dir.path().join("jobs"),
+            aios_storage::job_store::JobLayout::Console,
+        )
+        .unwrap();
         let worker = ProcessService::new(aios_worker::ProcessServiceConfig::new(
             dir.path().join("workers"),
             aios_worker::ExecutorConfig {
@@ -3109,9 +3612,11 @@ mod tests {
     #[test]
     fn min_dispatch_budget_expires_queued_job_early() {
         let dir = tempfile::tempdir().unwrap();
-        let store =
-            JobStore::open(&dir.path().join("jobs"), aios_storage::job_store::JobLayout::Console)
-                .unwrap();
+        let store = JobStore::open(
+            &dir.path().join("jobs"),
+            aios_storage::job_store::JobLayout::Console,
+        )
+        .unwrap();
         let worker = ProcessService::new(aios_worker::ProcessServiceConfig::new(
             dir.path().join("workers"),
             aios_worker::ExecutorConfig {
@@ -3217,8 +3722,14 @@ mod tests {
 
         timing.model_wait_us.store(12_500, Ordering::Relaxed);
         timing.model_call_us.store(81_250, Ordering::Relaxed);
-        assert_eq!(timing.model_wait_us.load(Ordering::Relaxed) as f64 / 1000.0, 12.5);
-        assert_eq!(timing.model_call_us.load(Ordering::Relaxed) as f64 / 1000.0, 81.25);
+        assert_eq!(
+            timing.model_wait_us.load(Ordering::Relaxed) as f64 / 1000.0,
+            12.5
+        );
+        assert_eq!(
+            timing.model_call_us.load(Ordering::Relaxed) as f64 / 1000.0,
+            81.25
+        );
     }
 
     #[test]
@@ -3236,82 +3747,3 @@ mod tests {
         assert_eq!(uncertain["model_calls"], 1);
     }
 }
-
-const PRICING_PUBLIC_TEST: &str = r###"import unittest
-from pricing import line_total_cents, shipping_cents, refund_cents
-
-class TestPricingPublic(unittest.TestCase):
-    def test_public_pricing_cases(self):
-        self.assertEqual(line_total_cents(199, 3, 10), 537)
-        self.assertEqual(shipping_cents(5000), 0)
-        self.assertEqual(refund_cents(100, 1, 3), 33)
-
-if __name__ == '__main__':
-    unittest.main()
-"###;
-
-const INTERVALS_PUBLIC_TEST: &str = r###"import unittest
-from intervals import overlap_seconds, bucket_floor, is_expired
-
-class TestIntervalsPublic(unittest.TestCase):
-    def test_public_intervals_cases(self):
-        self.assertEqual(overlap_seconds(0, 5, 10, 15), 0)
-        self.assertEqual(bucket_floor(125, 60), 120)
-        self.assertEqual(is_expired(100, 30, 130), True)
-
-if __name__ == '__main__':
-    unittest.main()
-"###;
-
-const TEXT_PUBLIC_TEST: &str = r###"import unittest
-from text_normalization import normalize_spaces, word_count, has_prefix_ci
-
-class TestTextNormalizationPublic(unittest.TestCase):
-    def test_public_text_cases(self):
-        self.assertEqual(normalize_spaces("  hello   world  "), "hello world")
-        self.assertEqual(word_count("   "), 0)
-        self.assertEqual(has_prefix_ci("  AIOS Kernel", "aios"), True)
-
-if __name__ == '__main__':
-    unittest.main()
-"###;
-
-const OFFLINE_PATCH: &str = r###"{"pricing.py":"def line_subtotal_cents(unit_cents, quantity, tier_discount_pct, coupon_cents):\n    if unit_cents < 0 or quantity <= 0 or tier_discount_pct < 0 or tier_discount_pct > 100 or coupon_cents < 0:\n        raise ValueError(\"invalid pricing input\")\n    gross = unit_cents * quantity\n    after_tier = (gross * (100 - tier_discount_pct)) // 100\n    return max(0, after_tier - coupon_cents)\n","refunds.py":"from pricing import line_subtotal_cents\nfrom shipping import calculate_shipping_cents\n\ndef compute_refund_cents(unit_cents, total_qty, returned_qty, tier_discount_pct, coupon_cents, weight_grams, is_remote, shipped, already_refunded_cents):\n    if returned_qty <= 0 or returned_qty > total_qty or already_refunded_cents < 0:\n        raise ValueError(\"invalid refund input\")\n    subtotal = line_subtotal_cents(unit_cents, total_qty, tier_discount_pct, coupon_cents)\n    shipping = calculate_shipping_cents(subtotal, weight_grams, is_remote)\n    total_paid = subtotal + shipping\n    if already_refunded_cents > total_paid:\n        raise ValueError(\"invalid refund input\")\n    item_refund = (subtotal * returned_qty) // total_qty\n    shipping_refund = shipping if (not shipped and returned_qty == total_qty) else 0\n    raw_refund = item_refund + shipping_refund\n    remaining = max(0, total_paid - already_refunded_cents)\n    return min(raw_refund, remaining)\n","shipping.py":"from pricing import line_subtotal_cents\n\ndef calculate_shipping_cents(subtotal_cents, weight_grams, is_remote):\n    if subtotal_cents < 0 or weight_grams <= 0:\n        raise ValueError(\"invalid shipping input\")\n    remote_fee = 300 if is_remote else 0\n    if subtotal_cents >= 5000:\n        return remote_fee\n    extra_kg = max(0, (weight_grams - 1000 + 999) // 1000)\n    base = 500 + extra_kg * 200\n    return base + remote_fee\n"}"###;
-
-const PRICING_OFFLINE_PATCH: &str = r###"{"source":"def line_total_cents(unit_cents, quantity, discount_pct):\n    if unit_cents < 0 or quantity < 0 or discount_pct < 0 or discount_pct > 100:\n        raise ValueError(\"invalid\")\n    return (unit_cents * quantity * (100 - discount_pct)) // 100\n\ndef shipping_cents(subtotal_cents):\n    if subtotal_cents < 0:\n        raise ValueError(\"invalid\")\n    if subtotal_cents >= 5000:\n        return 0\n    return 599\n\ndef refund_cents(paid_cents, returned_qty, total_qty):\n    if paid_cents < 0 or total_qty <= 0 or returned_qty < 0 or returned_qty > total_qty:\n        raise ValueError(\"invalid\")\n    return (paid_cents * returned_qty) // total_qty\n"}"###;
-
-const INTERVALS_OFFLINE_PATCH: &str = r###"{"source":"def overlap_seconds(start_a, end_a, start_b, end_b):\n    if end_a < start_a or end_b < start_b:\n        raise ValueError(\"invalid\")\n    return max(0, min(end_a, end_b) - max(start_a, start_b))\n\ndef bucket_floor(timestamp, window):\n    if timestamp < 0 or window <= 0:\n        raise ValueError(\"invalid\")\n    return (timestamp // window) * window\n\ndef is_expired(issued_at, ttl, now):\n    if ttl < 0:\n        raise ValueError(\"invalid\")\n    return now >= issued_at + ttl\n"}"###;
-
-const TEXT_OFFLINE_PATCH: &str = r###"{"source":"def normalize_spaces(text):\n    return \" \".join(text.strip().split())\n\ndef word_count(text):\n    return len(text.strip().split())\n\ndef has_prefix_ci(text, prefix):\n    return text.strip().lower().startswith(prefix.strip().lower())\n"}"###;
-
-const PUBLIC_TEST: &str = r###"import unittest
-from pricing import line_subtotal_cents
-from shipping import calculate_shipping_cents
-from refunds import compute_refund_cents
-
-class TestOrderServicePublic(unittest.TestCase):
-    def test_tier_discount_before_coupon_and_free_shipping_threshold(self):
-        # 3000 * 2 = 6000 -> 10% tier discount = 5400 -> minus 400 coupon = 5000
-        sub = line_subtotal_cents(3000, 2, 10, 400)
-        self.assertEqual(sub, 5000)
-        # Exactly 5000 qualifies for free base shipping, non-remote = 0
-        self.assertEqual(calculate_shipping_cents(sub, 1500, False), 0)
-
-    def test_remote_surcharge_and_unshipped_full_refund(self):
-        sub = line_subtotal_cents(3000, 2, 10, 400)
-        # Remote surcharge (300) still applies even when subtotal >= 5000
-        ship = calculate_shipping_cents(sub, 1500, True)
-        self.assertEqual(ship, 300)
-        # Full return before shipment refunds both subtotal (5000) and shipping (300)
-        ref = compute_refund_cents(3000, 2, 2, 10, 400, 1500, True, False, 0)
-        self.assertEqual(ref, 5300)
-
-    def test_partial_refund_proration_and_idempotent_cap(self):
-        # 100 * 3 = 300, no discount/coupon -> 1 returned = 100
-        self.assertEqual(compute_refund_cents(100, 3, 1, 0, 0, 500, False, True, 0), 100)
-        # 100 * 1 = 100 -> 10% off = 90 -> 3 items = 270; 100*3 with 33% off = 201; 2 returned = (201*2)//3 = 134
-        self.assertEqual(compute_refund_cents(100, 3, 2, 33, 0, 500, False, True, 0), 134)
-
-if __name__ == '__main__':
-    unittest.main()
-"###;

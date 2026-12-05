@@ -12,19 +12,20 @@
 //! `kill()` may be repeated, `remove()` may be retried, counters are captured
 //! *before* the rmdir so receipts carry real kernel numbers.
 
+use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use aios_proto::{ResourceLimits, ResourceUsage};
+use aios_proto::{FreezeState, FreezeTransition, ResourceLimits, ResourceUsage};
 
 use crate::error::{CgroupError, CgroupResult};
 use crate::linux::inotify;
 use crate::manager::{
-    agent_dir_name, apply_limits, sanitize_component, verify_member, write_control, SpawnSpec,
-    SpawnedProcess,
+    agent_dir_name, apply_limits, child_cgroups, sanitize_component, verify_member, write_control,
+    SpawnSpec, SpawnedProcess,
 };
 
 /// How long [`LinuxAttempt::remove`] waits for `populated 0` before failing.
@@ -43,9 +44,16 @@ pub const USAGE_FILES: [&str; 5] = [
 #[derive(Debug)]
 pub struct LinuxManager {
     root: PathBuf,
-    agents: Mutex<BTreeMap<String, PathBuf>>,
+    agents: Mutex<BTreeMap<String, AgentCgroupSlot>>,
     next_attempt: Mutex<HashMap<(String, String), u64>>,
     closed: AtomicBool,
+}
+
+#[derive(Debug)]
+struct AgentCgroupSlot {
+    path: PathBuf,
+    explicit_quota: Option<ResourceLimits>,
+    freeze: Arc<Mutex<()>>,
 }
 
 impl LinuxManager {
@@ -78,30 +86,52 @@ impl LinuxManager {
     /// Create (or reuse) `agent_<sha256(agent)[:24]>`, enable the controllers
     /// for its children and write the agent-level caps.
     pub fn ensure_agent(&self, agent: &str, limits: ResourceLimits) -> CgroupResult<PathBuf> {
+        let mut agents = self.agents.lock();
         self.ensure_open()?;
-        let name = agent_dir_name(agent);
-        let path = self.root.join(&name);
-        {
-            let mut agents = self
-                .agents
-                .lock()
-                .map_err(|_| CgroupError::delegation("agent registry poisoned"))?;
-            agents.insert(name, path.clone());
+        let slot = self.ensure_agent_slot(&mut agents, agent_dir_name(agent))?;
+        if slot.explicit_quota != Some(limits) {
+            slot.explicit_quota = None;
+            apply_limits(&slot.path, &limits, false)?;
+            slot.explicit_quota = Some(limits);
         }
-        std::fs::create_dir_all(&path).map_err(|error| CgroupError::io(&path, error))?;
-        // The agent group only holds child groups, so it is legal (and
-        // required by the no-internal-process rule) to enable controllers.
-        write_control(&path.join("cgroup.subtree_control"), "+cpu +memory +pids\n")?;
-        apply_limits(&path, &limits, false)?;
-        Ok(path)
+        Ok(slot.path.clone())
+    }
+
+    fn ensure_agent_slot<'a>(
+        &self,
+        agents: &'a mut BTreeMap<String, AgentCgroupSlot>,
+        name: String,
+    ) -> CgroupResult<&'a mut AgentCgroupSlot> {
+        use std::collections::btree_map::Entry;
+        match agents.entry(name) {
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Vacant(entry) => {
+                let path = self.root.join(entry.key());
+                std::fs::create_dir(&path).map_err(|error| CgroupError::io(&path, error))?;
+                // Agent groups hold only child groups. Enable controllers once
+                // and leave aggregate limits at the inherited defaults.
+                if let Err(error) =
+                    write_control(&path.join("cgroup.subtree_control"), "+cpu +memory +pids\n")
+                {
+                    let _ = std::fs::remove_dir(&path);
+                    return Err(error);
+                }
+                Ok(entry.insert(AgentCgroupSlot {
+                    path,
+                    explicit_quota: None,
+                    freeze: Arc::new(Mutex::new(())),
+                }))
+            }
+        }
     }
 
     /// Known agent roots, sorted for deterministic reporting.
     pub fn agent_roots(&self) -> Vec<PathBuf> {
-        match self.agents.lock() {
-            Ok(agents) => agents.values().cloned().collect(),
-            Err(_) => Vec::new(),
-        }
+        self.agents
+            .lock()
+            .values()
+            .map(|slot| slot.path.clone())
+            .collect()
     }
 
     /// Create the second-level attempt group `<attempt>-attempt-<n>`.
@@ -111,22 +141,19 @@ impl LinuxManager {
         attempt: &str,
         limits: ResourceLimits,
     ) -> CgroupResult<LinuxAttempt> {
+        let mut agents = self.agents.lock();
         self.ensure_open()?;
-        let agent_path = self.ensure_agent(agent, limits)?;
+        let name = agent_dir_name(agent);
+        let slot = self.ensure_agent_slot(&mut agents, name.clone())?;
         let key = sanitize_component(attempt);
         let sequence = {
-            let mut counters = self
-                .next_attempt
-                .lock()
-                .map_err(|_| CgroupError::delegation("attempt registry poisoned"))?;
-            let counter = counters
-                .entry((agent_dir_name(agent), key.clone()))
-                .or_insert(0);
+            let mut counters = self.next_attempt.lock();
+            let counter = counters.entry((name, key.clone())).or_insert(0);
             *counter += 1;
             *counter
         };
         let name = format!("{key}-attempt-{sequence}");
-        let path = agent_path.join(&name);
+        let path = slot.path.join(&name);
         std::fs::create_dir(&path).map_err(|error| CgroupError::io(&path, error))?;
         if let Err(error) = apply_limits(&path, &limits, true) {
             // Never leave a half-configured attempt group behind.
@@ -136,22 +163,91 @@ impl LinuxManager {
         Ok(LinuxAttempt { path })
     }
 
+    pub fn set_frozen(
+        &self,
+        agent: &str,
+        frozen: bool,
+        timeout: Duration,
+    ) -> CgroupResult<FreezeTransition> {
+        let (path, freeze) = {
+            let mut agents = self.agents.lock();
+            self.ensure_open()?;
+            let slot = self.ensure_agent_slot(&mut agents, agent_dir_name(agent))?;
+            (slot.path.clone(), Arc::clone(&slot.freeze))
+        };
+        let _transition = freeze.lock();
+        let control = path.join("cgroup.freeze");
+        let events = path.join("cgroup.events");
+        let before = read_freeze_request(&control)?;
+        if inotify::read_event_flag(&events, "frozen")
+            .map_err(|error| CgroupError::io(&events, error))?
+            .is_none()
+        {
+            return Err(CgroupError::Unsupported(format!(
+                "{} has no frozen event",
+                events.display()
+            )));
+        }
+
+        let started = Instant::now();
+        if before != frozen {
+            write_control(&control, if frozen { "1" } else { "0" })?;
+        }
+        if let Err(error) = inotify::wait_event_flag(&path, "frozen", frozen, timeout) {
+            if before != frozen {
+                if let Err(rollback) = write_control(&control, if before { "1" } else { "0" }) {
+                    tracing::warn!(agent, %rollback, "could not restore original cgroup.freeze request");
+                }
+            }
+            return Err(error);
+        }
+        Ok(FreezeTransition {
+            agent: agent.to_owned(),
+            state: if frozen {
+                FreezeState::Frozen
+            } else {
+                FreezeState::Thawed
+            },
+            latency_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            cgroup_path: Some(path.display().to_string()),
+        })
+    }
+
+    pub fn freeze_state(&self, agent: &str) -> CgroupResult<FreezeState> {
+        let path = self
+            .agents
+            .lock()
+            .get(&agent_dir_name(agent))
+            .map(|slot| slot.path.clone())
+            .ok_or_else(|| CgroupError::Unsupported(format!("agent {agent} has no cgroup")))?;
+        let request = read_freeze_request(&path.join("cgroup.freeze"))?;
+        let events = path.join("cgroup.events");
+        match inotify::read_event_flag(&events, "frozen")
+            .map_err(|error| CgroupError::io(&events, error))?
+        {
+            Some(true) => Ok(FreezeState::Frozen),
+            Some(false) if request => Ok(FreezeState::Freezing),
+            Some(false) => Ok(FreezeState::Thawed),
+            None => Err(CgroupError::Unsupported(format!(
+                "{} has no frozen event",
+                events.display()
+            ))),
+        }
+    }
+
     /// Best-effort cleanup followed by the strict post-condition check: the
     /// delegated root must have no child cgroup and an empty `cgroup.procs`.
     pub fn close(&self) -> CgroupResult<()> {
+        let agents = self.agents.lock();
         self.closed.store(true, Ordering::SeqCst);
 
-        let agents: Vec<PathBuf> = self
-            .agents
-            .lock()
-            .map(|agents| agents.values().cloned().collect())
-            .unwrap_or_default();
-        for agent_path in agents {
+        for slot in agents.values() {
+            let agent_path = &slot.path;
             if !agent_path.exists() {
                 continue;
             }
             let _ = write_control(&agent_path.join("cgroup.kill"), "1");
-            if let Ok(entries) = std::fs::read_dir(&agent_path) {
+            if let Ok(entries) = std::fs::read_dir(agent_path) {
                 for entry in entries.flatten() {
                     let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
                     if !is_dir {
@@ -163,7 +259,7 @@ impl LinuxManager {
                     let _ = std::fs::remove_dir(&attempt_path);
                 }
             }
-            let _ = std::fs::remove_dir(&agent_path);
+            let _ = std::fs::remove_dir(agent_path);
         }
 
         let mut leftovers = Vec::new();
@@ -195,6 +291,60 @@ impl LinuxManager {
             )))
         }
     }
+}
+
+fn read_freeze_request(path: &Path) -> CgroupResult<bool> {
+    let value = std::fs::read_to_string(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            CgroupError::Unsupported(format!("{} is unavailable", path.display()))
+        } else {
+            CgroupError::io(path, error)
+        }
+    })?;
+    match value.trim() {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(CgroupError::io(
+            path,
+            std::io::ErrorKind::InvalidData.into(),
+        )),
+    }
+}
+
+/// Recover only AIOS-owned groups, after checking the complete root for foreign groups.
+pub(crate) fn reap_aios_orphans(root: &Path) -> CgroupResult<()> {
+    let groups = child_cgroups(root)?;
+    for group in &groups {
+        let owned = group
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("agent_"))
+            .is_some_and(|id| {
+                id.len() == 24
+                    && id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            });
+        if !owned {
+            return Err(CgroupError::delegation(format!(
+                "refusing to reap unrecognized cgroup {}",
+                group.display()
+            )));
+        }
+    }
+    for group in groups {
+        write_control(&group.join("cgroup.kill"), "1")?;
+        inotify::wait_populated_zero(&group, DEFAULT_RECLAIM_TIMEOUT)?;
+        remove_empty_subtree(&group)?;
+    }
+    Ok(())
+}
+
+fn remove_empty_subtree(group: &Path) -> CgroupResult<()> {
+    for child in child_cgroups(group)? {
+        remove_empty_subtree(&child)?;
+    }
+    std::fs::remove_dir(group).map_err(|error| CgroupError::io(group, error))
 }
 
 /// One attempt group (leaf) inside an agent group.

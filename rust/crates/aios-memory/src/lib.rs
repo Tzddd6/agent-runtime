@@ -5,6 +5,7 @@
 mod barrier;
 mod eviction;
 mod notes;
+mod search_index;
 pub use barrier::WriteBarrier;
 pub use notes::{salient_terms, Changes, MemoryStore, Note, NoteEdit};
 

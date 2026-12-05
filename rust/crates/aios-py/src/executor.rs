@@ -102,6 +102,25 @@ impl NativeExecutor {
         self.shared.executor.mode().enforcement()
     }
 
+    /// Create the first-level group and apply the aggregate admission quota.
+    fn ensure_agent(
+        &self,
+        py: Python<'_>,
+        agent: &str,
+        cpu_milli: u32,
+        memory_bytes: u64,
+        pids: u32,
+    ) -> PyResult<PathBuf> {
+        let limits = ResourceLimits {
+            cpu_milli,
+            memory_bytes,
+            pids,
+        };
+        let manager = self.shared.executor.cgroup_manager();
+        py.detach(move || manager.ensure_agent(agent, limits))
+            .map_err(|error| crate::error::runtime_error(error.to_string()))
+    }
+
     /// Start one isolated attempt and return its handle.
     fn launch(
         &self,

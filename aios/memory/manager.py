@@ -1,6 +1,7 @@
 from collections import OrderedDict
 import threading
 import time
+from weakref import ref
 from typing import Any, Dict, List, Optional, Set
 
 from cerebrum.memory.apis import MemoryQuery, MemoryResponse
@@ -306,6 +307,77 @@ class MemoryManager:
 
 
 if native_extension is not None:
+    def _record_edit(method):
+        def edited(container, *args, **kwargs):
+            try:
+                return method(container, *args, **kwargs)
+            finally:
+                container.on_change()
+        return edited
+
+
+    class _TrackedList(list):
+        def __init__(self, value, on_change):
+            super().__init__(value)
+            self.on_change = on_change
+
+        __delitem__ = _record_edit(list.__delitem__)
+        __iadd__ = _record_edit(list.__iadd__)
+        __imul__ = _record_edit(list.__imul__)
+        __setitem__ = _record_edit(list.__setitem__)
+        append = _record_edit(list.append)
+        clear = _record_edit(list.clear)
+        extend = _record_edit(list.extend)
+        insert = _record_edit(list.insert)
+        pop = _record_edit(list.pop)
+        remove = _record_edit(list.remove)
+        reverse = _record_edit(list.reverse)
+        sort = _record_edit(list.sort)
+
+
+    class _TrackedDict(dict):
+        def __init__(self, value, on_change):
+            super().__init__(value)
+            self.on_change = on_change
+
+        __delitem__ = _record_edit(dict.__delitem__)
+        __ior__ = _record_edit(dict.__ior__)
+        __setitem__ = _record_edit(dict.__setitem__)
+        clear = _record_edit(dict.clear)
+        pop = _record_edit(dict.pop)
+        popitem = _record_edit(dict.popitem)
+        setdefault = _record_edit(dict.setdefault)
+        update = _record_edit(dict.update)
+
+
+    class _TrackedNote(MemoryNote):
+        _collections = {
+            "keywords": _TrackedList,
+            "tags": _TrackedList,
+            "links": _TrackedList,
+            "access_history": _TrackedList,
+            "metadata": _TrackedDict,
+        }
+        _fields = set(_collections) | {
+            "user_id", "agent_id", "content", "context_summary", "updated_at", "evolution_count",
+        }
+
+        def attach(self, on_change):
+            self._on_change = on_change
+            for name, container in self._collections.items():
+                super().__setattr__(name, container(getattr(self, name), on_change))
+
+        def __setattr__(self, name, value):
+            on_change = getattr(self, "_on_change", None)
+            if on_change is not None and name in self._collections:
+                container = self._collections[name]
+                if not isinstance(value, container) or value.on_change is not on_change:
+                    value = container(value, on_change)
+            super().__setattr__(name, value)
+            if on_change is not None and name in self._fields:
+                on_change()
+
+
     class NativeMemoryManager(MemoryManager):
         """Keep live Python note handles and arbitrary metadata for SDK callers."""
 
@@ -313,6 +385,7 @@ if native_extension is not None:
             super().__init__(memory_limit, eviction_k, log_mode, provider)
             self._native = native_extension.MemoryIndex(max(0, self.memory_limit), max(1, self.eviction_k))
             self._observed = {}
+            self._dirty_ids = set()
 
         @property
         def known_user_ids(self):
@@ -327,10 +400,13 @@ if native_extension is not None:
             for mid in removed:
                 self._notes.pop(mid, None)
                 self._observed.pop(mid, None)
+                self._dirty_ids.discard(mid)
             for mid in changed:
                 note = self._notes[mid]
-                vars(note).update(self._native.state(mid))
+                for name, value in self._native.state(mid).items():
+                    setattr(note, name, value)
                 self._observed[mid] = self._fields(note)
+                self._dirty_ids.discard(mid)
             self._used_bytes = self._native.used_bytes()
             return len(removed)
 
@@ -341,28 +417,27 @@ if native_extension is not None:
                     (note.updated_at, tuple(note.access_history), tuple(note.links), note.evolution_count))
 
         def _refresh_handles(self, ids=None):
-            # Existing SDK callers can edit live MemoryNote fields. Only changed
-            # handles cross the bridge and only changed text needs retokenizing.
-            edits = []
-            for mid in self._notes if ids is None else ids:
+            dirty = self._dirty_ids if ids is None else self._dirty_ids.intersection(ids)
+            for mid in tuple(dirty):
+                if mid not in self._dirty_ids or mid not in self._notes:
+                    continue
                 fields = self._fields(self._notes[mid])
-                if fields != self._observed[mid]:
-                    edits.append((mid, fields))
-            for mid, fields in edits:
-                if mid in self._notes:
-                    try:
-                        changes = self._native.edit_handle(mid, *fields)
-                    except ValueError:
-                        indexed = self._observed[mid]
-                        self._sync(([], [mid]))
-                        # Restoring an invalid text edit must not mark a simultaneous
-                        # change to the Python-owned policy dict as already applied.
-                        self._observed[mid] = indexed
-                        raise
-                    self._sync(changes)
+                if fields == self._observed[mid]:
+                    self._dirty_ids.discard(mid)
+                    continue
+                try:
+                    changes = self._native.edit_handle(mid, *fields)
+                except ValueError:
+                    indexed = self._observed[mid]
+                    self._sync(([], [mid]))
+                    # Policy metadata belongs to Python and may still differ after rollback.
+                    self._observed[mid] = indexed
+                    self._dirty_ids.add(mid)
+                    raise
+                self._sync(changes)
 
         def add_memory(self, content, user_id="default", agent_id="global", keywords=None, tags=None, metadata=None):
-            note = MemoryNote(content=str(content), user_id=user_id or "default", agent_id=agent_id or "global",
+            note = _TrackedNote(content=str(content), user_id=user_id or "default", agent_id=agent_id or "global",
                               keywords=list(keywords or []), tags=list(tags or []), metadata=dict(metadata or {}))
             with self._lock:
                 if note.size_bytes > self.memory_limit:
@@ -372,7 +447,18 @@ if native_extension is not None:
                 changes = self._native.add(note.memory_id, note.content, *scope, note.keywords, note.tags,
                                            note.updated_at, time.monotonic_ns(), self.amem.similarity_threshold,
                                            self.amem.max_links_per_note)
-                self._notes[note.memory_id] = note
+                mid = note.memory_id
+                manager = ref(self)
+
+                def on_change():
+                    owner = manager()
+                    if owner is not None:
+                        with owner._lock:
+                            if mid in owner._notes:
+                                owner._dirty_ids.add(mid)
+
+                self._notes[mid] = note
+                note.attach(on_change)
                 self._sync(changes)
             return note
 
@@ -385,6 +471,7 @@ if native_extension is not None:
                     note = self._notes[memory_id]
                     note.access_history = self._native.history(memory_id)
                     self._observed[memory_id] = self._fields(note)
+                    self._dirty_ids.discard(memory_id)
                     return note
                 return None
 
@@ -411,6 +498,7 @@ if native_extension is not None:
                 for mid in ids:
                     self._notes[mid].access_history = self._native.history(mid)
                     self._observed[mid] = self._fields(self._notes[mid])
+                    self._dirty_ids.discard(mid)
                 return [self._notes[mid].to_dict() for mid in ids]
 
         def list_notes(self, user_id=None):

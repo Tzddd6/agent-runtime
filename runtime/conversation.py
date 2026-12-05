@@ -179,8 +179,8 @@ class Conversations:
                     return {
                         **checked,
                         'spawn_tasks': [
-                            {'id': 'patch_round_2', 'agent': role_agents['patcher'], 'resources': {'cpu_milli': 0, 'memory_bytes': 0, 'pids': 0}, 'handler': patch_round_2},
-                            {'id': 'verify_round_2', 'agent': role_agents['tester'], 'depends_on': ['patch_round_2'], 'wire_into': ['review'], 'resources': {'cpu_milli': 0, 'memory_bytes': 0, 'pids': 0},
+                            {'id': 'patch_round_2', 'agent': role_agents['patcher'], 'resources': dict(vars(ResourceVector())), 'handler': patch_round_2},
+                            {'id': 'verify_round_2', 'agent': role_agents['tester'], 'depends_on': ['patch_round_2'], 'wire_into': ['review'], 'resources': dict(vars(ResourceVector())),
                              'handler': lambda t, up, att: tool(
                                  'project.patch_check',
                                  {'project': project, 'source': up['patch_round_2']['source'], **({'files': up['patch_round_2']['files']} if is_multi and 'files' in up['patch_round_2'] else {})},
@@ -269,8 +269,6 @@ class Conversations:
                         'depends_on': ['inspect'],
                         'handler': optional_audit_branch,
                     })
-            for task in tasks:
-                task['resources'] = {'cpu_milli': 0, 'memory_bytes': 0, 'pids': 0}
             drf_before = {
                 ag_id: {
                     'model_calls_used': info.get('model_calls_used', 0),

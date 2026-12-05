@@ -5,31 +5,36 @@
 mod assets;
 pub mod engineering;
 
+use aios_model_service::client::CancelHandle;
 use arc_swap::ArcSwap;
 use axum::{
     body::{to_bytes, Body, Bytes},
     extract::{Request, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
     response::{sse::Event, Response, Sse},
+    serve::ListenerExt,
     Router,
 };
+use parking_lot::{Condvar, Mutex};
 use serde_json::{json, Value};
 use std::{
     convert::Infallible,
     future::IntoFuture,
     io,
-    net::{Ipv4Addr, TcpListener},
-    sync::{Arc, Condvar, Mutex},
+    net::Ipv4Addr,
+    sync::Arc,
     thread::{self, JoinHandle},
     time::Duration,
 };
 use subtle::ConstantTimeEq;
-use tokio::sync::{mpsc, watch, Notify};
+use tokio::sync::{broadcast, mpsc, watch, Notify};
 use tokio_stream::wrappers::ReceiverStream;
 
 const JSON: &str = "application/json; charset=utf-8";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+const LISTEN_BACKLOG: u32 = 1024;
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(250);
+const JOB_EVENTS_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Mode {
@@ -90,12 +95,32 @@ pub type EventSink = Arc<dyn Fn(&str, Value) + Send + Sync>;
 pub trait Backend: Send + Sync + 'static {
     fn dispatch(&self, method: &str, target: &str, body: Value) -> Reply;
 
+    /// Subscribe to job IDs whose persisted state has changed.
+    fn subscribe_job_changes(&self) -> Option<broadcast::Receiver<String>> {
+        None
+    }
+
     #[allow(clippy::result_unit_err)]
     fn stream(&self, body: Value, emit: EventSink) -> Result<Value, ()>;
 
     #[allow(clippy::result_unit_err)]
-    fn stream_cancellable(&self, body: Value, emit: EventSink, _closed: &dyn Fn() -> bool) -> Result<Value, ()> {
+    fn stream_cancellable(
+        &self,
+        body: Value,
+        emit: EventSink,
+        _closed: &dyn Fn() -> bool,
+    ) -> Result<Value, ()> {
         self.stream(body, emit)
+    }
+
+    #[allow(clippy::result_unit_err)]
+    fn stream_with_cancel(
+        &self,
+        body: Value,
+        emit: EventSink,
+        closed: &CancelHandle,
+    ) -> Result<Value, ()> {
+        self.stream_cancellable(body, emit, &|| closed.is_cancelled())
     }
 }
 
@@ -114,7 +139,7 @@ impl Snapshots {
 }
 
 struct HttpState {
-    port: u16,
+    port_text: String,
     mode: Mode,
     csrf: String,
     backend: Arc<dyn Backend>,
@@ -136,9 +161,6 @@ impl Server {
         csrf: String,
         backend: Arc<dyn Backend>,
     ) -> Result<Self, io::Error> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
-        listener.set_nonblocking(true)?;
-        let port = listener.local_addr()?.port();
         let default_workers = std::thread::available_parallelism()
             .map(|n| n.get().clamp(4, 16))
             .unwrap_or(4);
@@ -153,14 +175,22 @@ impl Server {
             .build()?;
         let listener = {
             let _runtime = runtime.enter();
-            tokio::net::TcpListener::from_std(listener)?
+            let socket = tokio::net::TcpSocket::new_v4()?;
+            #[cfg(unix)]
+            socket.set_reuseaddr(true)?;
+            socket.bind((Ipv4Addr::LOCALHOST, port).into())?;
+            socket.listen(LISTEN_BACKLOG)?
         };
+        let port = listener.local_addr()?.port();
+        let listener = listener.tap_io(|stream| {
+            let _ = stream.set_nodelay(true);
+        });
         let snapshots = ArcSwap::from_pointee(Snapshots::collect(backend.as_ref(), mode));
         if mode == Mode::Console {
             assets::preload();
         }
         let state = Arc::new(HttpState {
-            port,
+            port_text: port.to_string(),
             mode,
             csrf,
             backend,
@@ -192,7 +222,7 @@ impl Server {
                 });
                 runtime.shutdown_timeout(HTTP_TIMEOUT);
                 let (lock, ready) = &*finished;
-                *lock.lock().unwrap() = true;
+                *lock.lock() = true;
                 ready.notify_all();
             })?;
         Ok(Self {
@@ -213,17 +243,15 @@ impl Server {
 
     pub fn wait_timeout(&self, timeout: Duration) -> bool {
         let (lock, ready) = &*self.completion;
-        let (done, _) = ready
-            .wait_timeout_while(lock.lock().unwrap(), timeout, |done| !*done)
-            .unwrap();
+        let mut done = lock.lock();
+        ready.wait_while_for(&mut done, |done| !*done, timeout);
         *done
     }
 
     pub fn wait(&self) {
-        if let Ok(mut thread) = self.thread.lock() {
-            if let Some(thread) = thread.take() {
-                let _ = thread.join();
-            }
+        let thread = self.thread.lock().take();
+        if let Some(thread) = thread {
+            let _ = thread.join();
         }
     }
 }
@@ -270,11 +298,10 @@ async fn handle(State(state): State<Arc<HttpState>>, request: Request) -> Respon
     response
 }
 
-fn local_host(headers: &HeaderMap, port: u16) -> Option<&str> {
+fn local_host<'a>(headers: &'a HeaderMap, port: &str) -> Option<&'a str> {
     let host = headers.get(header::HOST)?.to_str().ok()?;
     let (addr, value) = host.rsplit_once(':')?;
-    if (addr == "127.0.0.1" || addr.eq_ignore_ascii_case("localhost")) && value == port.to_string()
-    {
+    if (addr == "127.0.0.1" || addr.eq_ignore_ascii_case("localhost")) && value == port {
         Some(host)
     } else {
         None
@@ -291,7 +318,7 @@ fn same_origin(origin: &HeaderValue, host: &str) -> bool {
 
 async fn route(state: Arc<HttpState>, request: Request) -> Response {
     let route_started = std::time::Instant::now();
-    let Some(host) = local_host(request.headers(), state.port) else {
+    let Some(host) = local_host(request.headers(), &state.port_text) else {
         return error(403, "仅接受本机地址");
     };
     let origin = request.headers().get(header::ORIGIN);
@@ -337,7 +364,7 @@ async fn route(state: Arc<HttpState>, request: Request) -> Response {
             .to_str()
             .ok()
             .and_then(|value| value.parse::<usize>().ok());
-        if !size.is_some_and(|size| size <= limit) {
+        if size.is_none_or(|size| size > limit) {
             return invalid_input(state.mode);
         }
     }
@@ -393,10 +420,16 @@ async fn route(state: Arc<HttpState>, request: Request) -> Response {
             let mut resp = reply.response();
             let headers = resp.headers_mut();
             if let Ok(v) = HeaderValue::from_str(&format!("{http_admission_ms:.3}")) {
-                headers.insert(header::HeaderName::from_static("x-aios-http-admission-ms"), v);
+                headers.insert(
+                    header::HeaderName::from_static("x-aios-http-admission-ms"),
+                    v,
+                );
             }
             if let Ok(v) = HeaderValue::from_str(&format!("{blocking_queue_ms:.3}")) {
-                headers.insert(header::HeaderName::from_static("x-aios-blocking-queue-ms"), v);
+                headers.insert(
+                    header::HeaderName::from_static("x-aios-blocking-queue-ms"),
+                    v,
+                );
             }
             resp
         }
@@ -484,6 +517,25 @@ fn is_terminal_job_status(status: Option<&str>) -> bool {
     )
 }
 
+async fn wait_for_job_update(
+    changes: Option<&mut broadcast::Receiver<String>>,
+    job_id: &str,
+) -> bool {
+    let Some(changes) = changes else {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        return true;
+    };
+    loop {
+        match changes.recv().await {
+            Ok(changed_id) if changed_id == job_id => return true,
+            Ok(_) => {}
+            // Each snapshot contains the full event history, including missed updates.
+            Err(broadcast::error::RecvError::Lagged(_)) => return true,
+            Err(broadcast::error::RecvError::Closed) => return false,
+        }
+    }
+}
+
 async fn job_events_sse(
     state: Arc<HttpState>,
     job_id: String,
@@ -491,6 +543,8 @@ async fn job_events_sse(
 ) -> Response {
     let target = format!("/api/jobs/{job_id}");
     let backend = state.backend.clone();
+    // Subscribe before loading the snapshot so a concurrent save cannot be missed.
+    let mut changes = backend.subscribe_job_changes();
     let initial_target = target.clone();
     let Ok(initial_reply) =
         tokio::task::spawn_blocking(move || backend.dispatch("GET", &initial_target, Value::Null))
@@ -501,13 +555,15 @@ async fn job_events_sse(
     if initial_reply.status_code() != 200 {
         return initial_reply.response();
     }
-    let initial_job = serde_json::from_slice::<Value>(initial_reply.body_bytes()).unwrap_or_else(|_| json!({}));
+    let initial_job =
+        serde_json::from_slice::<Value>(initial_reply.body_bytes()).unwrap_or_else(|_| json!({}));
 
     let (emit, events) = mpsc::channel::<Result<Event, Infallible>>(64);
     tokio::spawn(async move {
         let mut sent = last_event_id.unwrap_or(0);
         let mut current = initial_job;
-        for tick in 0..2400 {
+        let deadline = tokio::time::Instant::now() + JOB_EVENTS_TIMEOUT;
+        loop {
             if emit.is_closed() {
                 return;
             }
@@ -543,14 +599,18 @@ async fn job_events_sse(
                     .await;
                 return;
             }
-            if tick + 1 == 2400 {
-                break;
+            let refresh = tokio::select! {
+                _ = emit.closed() => false,
+                _ = tokio::time::sleep_until(deadline) => false,
+                updated = wait_for_job_update(changes.as_mut(), &job_id) => updated,
+            };
+            if !refresh {
+                return;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
             let backend = state.backend.clone();
-            let poll_target = target.clone();
+            let update_target = target.clone();
             match tokio::task::spawn_blocking(move || {
-                backend.dispatch("GET", &poll_target, Value::Null)
+                backend.dispatch("GET", &update_target, Value::Null)
             })
             .await
             {
@@ -575,29 +635,42 @@ async fn job_events_sse(
 
 fn streaming(state: Arc<HttpState>, value: Value) -> Response {
     let (emit, events) = mpsc::channel::<Result<Event, Infallible>>(32);
+    let closed = CancelHandle::default();
+    let disconnect = tokio::spawn({
+        let emit = emit.clone();
+        let closed = closed.clone();
+        async move {
+            emit.closed().await;
+            closed.cancel();
+        }
+    });
     tokio::task::spawn_blocking(move || {
         let producer = Arc::new(Mutex::new(Some(emit.clone())));
         let observer_channel = producer.clone();
         let observer: EventSink = Arc::new(move |event, value| {
             if matches!(event, "delta" | "snapshot" | "started" | "rejected") {
-                if let Some(channel) = observer_channel.lock().unwrap().as_ref() {
+                if let Some(channel) = observer_channel.lock().as_ref() {
                     let name = match event {
                         "started" => "started",
                         "rejected" => "rejected",
                         _ => "delta",
                     };
                     let frame = Ok(Event::default().event(name).data(value.to_string()));
-                    if event == "snapshot" { let _ = channel.try_send(frame); }
-                    else { let _ = channel.blocking_send(frame); }
+                    if event == "snapshot" {
+                        let _ = channel.try_send(frame);
+                    } else {
+                        let _ = channel.blocking_send(frame);
+                    }
                 }
             }
         });
-        let (kind, data) = match state.backend.stream_cancellable(value, observer, &|| emit.is_closed()) {
+        let (kind, data) = match state.backend.stream_with_cancel(value, observer, &closed) {
             Ok(result) => ("complete", result),
             Err(()) => ("failed", json!({"error":"请求未完成，未自动重试"})),
         };
-        producer.lock().unwrap().take();
+        producer.lock().take();
         let _ = emit.blocking_send(Ok(Event::default().event(kind).data(data.to_string())));
+        disconnect.abort();
         state.refresh.notify_one();
     });
     let mut response =
@@ -614,6 +687,7 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpStream;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     struct StubBackend;
 
@@ -642,13 +716,83 @@ mod tests {
         }
     }
 
+    struct BroadcastBackend {
+        changes: broadcast::Sender<String>,
+        snapshot_read: AtomicBool,
+    }
+
+    impl Backend for BroadcastBackend {
+        fn dispatch(&self, _method: &str, target: &str, _body: Value) -> Reply {
+            if target != "/api/jobs/job_push" {
+                return Reply::json(200, json!({"ok": true}));
+            }
+            if !self.snapshot_read.swap(true, Ordering::Relaxed) {
+                self.changes.send("job_other".to_owned()).unwrap();
+                self.changes.send("job_push".to_owned()).unwrap();
+                return Reply::json(200, json!({"status": "running", "events": ["queued"]}));
+            }
+            Reply::json(
+                200,
+                json!({"status": "succeeded", "events": ["queued", "verified"]}),
+            )
+        }
+
+        fn subscribe_job_changes(&self) -> Option<broadcast::Receiver<String>> {
+            Some(self.changes.subscribe())
+        }
+
+        fn stream(&self, _body: Value, _emit: EventSink) -> Result<Value, ()> {
+            Ok(json!({}))
+        }
+    }
+
+    #[test]
+    fn job_events_sse_keeps_notification_sent_during_initial_snapshot() {
+        let backend = BroadcastBackend {
+            changes: broadcast::Sender::new(16),
+            snapshot_read: AtomicBool::new(false),
+        };
+        let server = Server::start(0, Mode::Console, "csrf123".into(), Arc::new(backend)).unwrap();
+        let addr = format!("127.0.0.1:{}", server.port());
+        let mut socket = TcpStream::connect(&addr).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        write!(
+            socket,
+            "GET /api/jobs/job_push/events HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(response.contains("200 OK"), "{response}");
+        assert_eq!(
+            response.matches("data: \"queued\"").count(),
+            1,
+            "{response}"
+        );
+        assert_eq!(
+            response.matches("data: \"verified\"").count(),
+            1,
+            "{response}"
+        );
+        assert_eq!(response.matches("event: complete").count(), 1, "{response}");
+
+        server.shutdown();
+        server.wait();
+    }
+
     #[test]
     fn job_events_sse_supports_last_event_id_resume() {
-        let server = Server::start(0, Mode::Console, "csrf123".into(), Arc::new(StubBackend)).unwrap();
+        let server =
+            Server::start(0, Mode::Console, "csrf123".into(), Arc::new(StubBackend)).unwrap();
         let addr = format!("127.0.0.1:{}", server.port());
 
         let mut stream1 = TcpStream::connect(&addr).unwrap();
-        stream1.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream1
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
         write!(
             stream1,
             "GET /api/jobs/job_test_1/events HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
@@ -662,7 +806,9 @@ mod tests {
         assert!(raw1.contains("event: complete"));
 
         let mut stream2 = TcpStream::connect(&addr).unwrap();
-        stream2.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream2
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
         write!(
             stream2,
             "GET /api/jobs/job_test_1/events HTTP/1.1\r\nHost: {addr}\r\nLast-Event-ID: 1\r\nConnection: close\r\n\r\n"
@@ -671,7 +817,10 @@ mod tests {
         let mut raw2 = String::new();
         stream2.read_to_string(&mut raw2).unwrap();
         assert!(raw2.contains("200 OK"), "raw2={raw2}");
-        assert!(!raw2.contains("\"baseline\""), "should skip already acked event 1: {raw2}");
+        assert!(
+            !raw2.contains("\"baseline\""),
+            "should skip already acked event 1: {raw2}"
+        );
         assert!(raw2.contains("\"verify\""));
         assert!(raw2.contains("id: 2"));
         assert!(raw2.contains("event: complete"));

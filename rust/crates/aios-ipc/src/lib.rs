@@ -2,15 +2,24 @@
 
 #![deny(unsafe_code)]
 
+#[cfg(target_os = "linux")]
+pub mod unix_fd;
+
 use bytes::Bytes;
-use dashmap::{mapref::entry::Entry, DashMap};
+use dashmap::DashMap;
+use parking_lot::{Condvar, Mutex};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::thread::{self, ThreadId};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use subtle::ConstantTimeEq;
+use tokio::sync::Notify;
 use uuid::Uuid;
+
+const MAX_REQUESTS: usize = 8192;
+const ACK_RETENTION: Duration = Duration::from_secs(300);
 
 pub struct Envelope {
     pub sender: String,
@@ -73,69 +82,48 @@ impl Receipt {
     }
 }
 
-struct Node {
+struct PendingMessage {
     receipt: Arc<Receipt>,
     data: Arc<Bytes>,
-    prev: Option<usize>,
-    next: Option<usize>,
 }
 
 #[derive(Default)]
 struct Inbox {
     total: usize,
     reservations: usize,
-    head: Option<usize>,
-    tail: Option<usize>,
-    by_id: HashMap<String, usize>,
-    nodes: HashMap<usize, Node>,
-    /// Keep a small receipt history per mailbox without retaining ACKed payloads.
-    history: VecDeque<Arc<Receipt>>,
+    order: VecDeque<String>,
+    pending: HashMap<String, PendingMessage>,
 }
 
 impl Inbox {
     fn push(&mut self, receipt: Arc<Receipt>, data: Arc<Bytes>) {
-        let index = self.total;
-        self.total += 1;
-        if let Some(tail) = self.tail {
-            self.nodes.get_mut(&tail).unwrap().next = Some(index);
-        } else {
-            self.head = Some(index);
-        }
-        self.by_id.insert(receipt.message_id.clone(), index);
-        self.nodes.insert(
-            index,
-            Node {
-                receipt,
-                data,
-                prev: self.tail,
-                next: None,
-            },
-        );
-        self.tail = Some(index);
+        self.total = self.total.saturating_add(1);
+        self.order.push_back(receipt.message_id.clone());
+        self.pending
+            .insert(receipt.message_id.clone(), PendingMessage { receipt, data });
     }
 
-    fn ack(&mut self, id: &str) -> bool {
-        let Some(index) = self.by_id.remove(id) else {
-            return false;
-        };
-        let node = self.nodes.remove(&index).unwrap();
-        if let Some(prev) = node.prev {
-            self.nodes.get_mut(&prev).unwrap().next = node.next;
-        } else {
-            self.head = node.next;
+    fn ack(&mut self, id: &str) -> Option<Arc<Receipt>> {
+        let message = self.pending.remove(id)?;
+        while self
+            .order
+            .front()
+            .is_some_and(|head| !self.pending.contains_key(head))
+        {
+            self.order.pop_front();
         }
-        if let Some(next) = node.next {
-            self.nodes.get_mut(&next).unwrap().prev = node.prev;
-        } else {
-            self.tail = node.prev;
+        if self.order.len() > self.pending.len().saturating_mul(2).saturating_add(32) {
+            self.order.retain(|id| self.pending.contains_key(id));
         }
-        node.receipt.acked.store(true, Ordering::Release);
-        if self.history.len() >= 128 {
-            self.history.pop_front();
-        }
-        self.history.push_back(node.receipt);
-        true
+        message.receipt.acked.store(true, Ordering::Release);
+        Some(message.receipt)
     }
+}
+
+#[derive(Default)]
+struct Mailbox {
+    state: Mutex<Inbox>,
+    ready: Notify,
 }
 
 enum State {
@@ -154,7 +142,7 @@ struct Reservation<'a> {
     manager: &'a Mailboxes,
     request_id: String,
     slot: Arc<RequestSlot>,
-    inbox: Arc<Mutex<Inbox>>,
+    inbox: Arc<Mailbox>,
     has_capacity: bool,
     committed: bool,
 }
@@ -163,17 +151,17 @@ impl Drop for Reservation<'_> {
     fn drop(&mut self) {
         if !self.committed {
             if self.has_capacity {
-                self.inbox.lock().unwrap().reservations -= 1;
+                self.inbox.state.lock().reservations -= 1;
             }
-            self.manager.requests.remove(&self.request_id);
-            *self.slot.state.lock().unwrap() = State::Failed;
+            self.manager.ledger.lock().requests.remove(&self.request_id);
+            *self.slot.state.lock() = State::Failed;
             self.slot.ready.notify_all();
         }
     }
 }
 
 enum Credentials {
-    Issued(String),
+    Issued([u8; 32]),
     Revoked,
 }
 
@@ -186,22 +174,72 @@ pub enum Error<E = ()> {
 }
 
 #[derive(Default)]
+struct Ledger {
+    requests: HashMap<String, Arc<RequestSlot>>,
+    receipts: HashMap<String, Arc<Receipt>>,
+    acknowledged: HashMap<String, Instant>,
+    recency: BTreeSet<(Instant, String)>,
+}
+
+impl Ledger {
+    fn touch_acknowledged(&mut self, receipt: &Receipt, now: Instant) {
+        if !self.receipts.contains_key(&receipt.message_id) {
+            return;
+        }
+        let id = receipt.message_id.clone();
+        if let Some(previous) = self.acknowledged.insert(id.clone(), now) {
+            self.recency.remove(&(previous, id.clone()));
+        }
+        self.recency.insert((now, id));
+    }
+
+    fn prune(&mut self, now: Instant, need_room: bool) {
+        while let Some((last, _)) = self.recency.first() {
+            if now.saturating_duration_since(*last) < ACK_RETENTION
+                && (!need_room || self.requests.len() < MAX_REQUESTS)
+            {
+                break;
+            }
+            if let Some((_, id)) = self.recency.pop_first() {
+                self.acknowledged.remove(&id);
+                if let Some(receipt) = self.receipts.remove(&id) {
+                    self.requests.remove(&receipt.request_id);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
 pub struct Mailboxes {
     credentials: DashMap<String, Credentials>,
-    inboxes: DashMap<String, Arc<Mutex<Inbox>>>,
-    requests: DashMap<String, Arc<RequestSlot>>,
-    // Small receipts support idempotency and repeated ACK even after mailbox history rotates.
-    receipts: DashMap<String, Arc<Receipt>>,
+    inboxes: DashMap<String, Arc<Mailbox>>,
+    ledger: Mutex<Ledger>,
+    fail_closed: bool,
 }
 
 impl Mailboxes {
-    pub fn issue(&self, agent: &str, token: String) {
-        self.credentials
-            .insert(agent.into(), Credentials::Issued(token));
+    pub fn new(fail_closed: bool) -> Self {
+        Self {
+            fail_closed,
+            ..Self::default()
+        }
     }
+
+    pub fn issue(&self, agent: &str, token: String) {
+        self.credentials.insert(
+            agent.into(),
+            Credentials::Issued(Sha256::digest(token.as_bytes()).into()),
+        );
+    }
+
     pub fn revoke(&self, agent: &str) {
         self.credentials.insert(agent.into(), Credentials::Revoked);
+        if let Some(mailbox) = self.inboxes.get(agent) {
+            mailbox.ready.notify_waiters();
+        }
     }
+
     pub fn verify(&self, agent: &str, token: Option<&str>) -> Result<(), String> {
         let credential = self.credentials.get(agent);
         match (credential.as_deref(), token) {
@@ -211,8 +249,16 @@ impl Mailboxes {
             (Some(Credentials::Issued(_)), None) => {
                 Err(format!("Missing IPC token for agent '{agent}'"))
             }
-            (Some(Credentials::Issued(expected)), Some(actual)) if expected == actual => Ok(()),
-            (None, None) => Ok(()),
+            (Some(Credentials::Issued(expected)), Some(actual))
+                if bool::from(
+                    expected
+                        .as_slice()
+                        .ct_eq(Sha256::digest(actual.as_bytes()).as_ref()),
+                ) =>
+            {
+                Ok(())
+            }
+            (None, None) if !self.fail_closed => Ok(()),
             _ => Err(format!("Invalid or revoked IPC token for agent '{agent}'")),
         }
     }
@@ -228,27 +274,39 @@ impl Mailboxes {
         let slot = loop {
             self.verify(&input.sender, token)
                 .map_err(Error::Permission)?;
-            let slot = match self.requests.entry(input.request_id.clone()) {
-                Entry::Vacant(entry) => {
+            let slot = {
+                let mut ledger = self.ledger.lock();
+                let now = Instant::now();
+                ledger.prune(now, false);
+                if let Some(existing) = ledger.requests.get(&input.request_id) {
+                    existing.clone()
+                } else {
+                    ledger.prune(now, true);
+                    if ledger.requests.len() >= MAX_REQUESTS {
+                        return Err(Error::Full("IPC request ledger is full".into()));
+                    }
                     let fresh = Arc::new(RequestSlot {
                         state: Mutex::new(State::Reserving(thread::current().id())),
                         ready: Condvar::new(),
                     });
-                    entry.insert(fresh.clone());
+                    ledger
+                        .requests
+                        .insert(input.request_id.clone(), fresh.clone());
                     break fresh;
                 }
-                Entry::Occupied(entry) => entry.get().clone(),
             };
-            let mut state = slot.state.lock().unwrap();
+            let mut state = slot.state.lock();
             while let State::Reserving(owner) = *state {
                 if owner == thread::current().id() {
                     return Err(Error::Conflict(
                         "recursive send of in-flight request_id".into(),
                     ));
                 }
-                state = slot.ready.wait(state).unwrap();
+                slot.ready.wait(&mut state);
             }
             if let State::Sent(receipt) = &*state {
+                let receipt = receipt.clone();
+                drop(state);
                 self.verify(&input.sender, token)
                     .map_err(Error::Permission)?;
                 if receipt.fingerprint != fingerprint {
@@ -257,9 +315,14 @@ impl Mailboxes {
                         input.request_id
                     )));
                 }
+                if receipt.acked.load(Ordering::Acquire) {
+                    self.ledger
+                        .lock()
+                        .touch_acknowledged(&receipt, Instant::now());
+                }
                 return Ok(receipt.view(Arc::new(input.payload)));
             }
-            // A failed delegation released its reservation. A retry may now acquire it.
+            // A failed delegation released its reservation. A retry may acquire it.
         };
         let inbox = self
             .inboxes
@@ -275,8 +338,8 @@ impl Mailboxes {
             committed: false,
         };
         {
-            let mut queue = inbox.lock().unwrap();
-            if queue.nodes.len() + queue.reservations >= capacity {
+            let mut queue = inbox.state.lock();
+            if queue.pending.len() + queue.reservations >= capacity {
                 return Err(Error::Full(format!(
                     "Mailbox full for recipient agent '{}'",
                     input.recipient
@@ -287,16 +350,17 @@ impl Mailboxes {
         }
         // No mailbox, token, or ledger locks span the external ContextStore transaction.
         delegate().map_err(Error::Delegate)?;
-        let mut queue = inbox.lock().unwrap();
-        let receipt_entry = loop {
+        let mut queue = inbox.state.lock();
+        let mut ledger = self.ledger.lock();
+        let message_id = loop {
             let id = format!("msg_{}", &Uuid::new_v4().simple().to_string()[..12]);
-            if let Entry::Vacant(entry) = self.receipts.entry(id) {
-                break entry;
+            if !ledger.receipts.contains_key(&id) {
+                break id;
             }
         };
         let receipt = Arc::new(Receipt {
             fingerprint,
-            message_id: receipt_entry.key().clone(),
+            message_id,
             request_id: input.request_id,
             sender: input.sender,
             recipient: input.recipient,
@@ -313,11 +377,16 @@ impl Mailboxes {
         queue.reservations -= 1;
         reservation.has_capacity = false;
         queue.push(receipt.clone(), data.clone());
+        ledger
+            .receipts
+            .insert(receipt.message_id.clone(), receipt.clone());
         let message = receipt.view(data);
-        receipt_entry.insert(receipt.clone());
-        *reservation.slot.state.lock().unwrap() = State::Sent(receipt);
+        *reservation.slot.state.lock() = State::Sent(receipt);
         reservation.committed = true;
         reservation.slot.ready.notify_all();
+        drop(ledger);
+        drop(queue);
+        inbox.ready.notify_waiters();
         Ok(message)
     }
 
@@ -329,46 +398,110 @@ impl Mailboxes {
         token: Option<&str>,
     ) -> Result<Vec<Message>, String> {
         self.verify(recipient, token)?;
-        let mut result = Vec::new();
-        if let Some(entry) = self.inboxes.get(recipient) {
-            let queue = entry.lock().unwrap();
-            let mut current = queue.head;
-            while let Some(node) = current.and_then(|index| queue.nodes.get(&index)) {
-                current = node.next;
-                if !include_unacked && node.receipt.attempts.load(Ordering::Acquire) > 0 {
-                    continue;
-                }
-                node.receipt.attempts.fetch_add(1, Ordering::AcqRel);
-                result.push(node.receipt.view(node.data.clone()));
-                if result.len() >= limit.max(1) {
-                    break;
-                }
+        let Some(mailbox) = self.inboxes.get(recipient) else {
+            return Ok(Vec::new());
+        };
+        let queue = mailbox.state.lock();
+        let messages = queue
+            .order
+            .iter()
+            .filter_map(|id| queue.pending.get(id))
+            .filter(|message| {
+                include_unacked || message.receipt.attempts.load(Ordering::Acquire) == 0
+            })
+            .take(limit.max(1))
+            .map(|message| {
+                message.receipt.attempts.fetch_add(1, Ordering::AcqRel);
+                message.receipt.view(message.data.clone())
+            })
+            .collect();
+        Ok(messages)
+    }
+
+    pub fn receive_reference(
+        &self,
+        recipient: &str,
+        reference: &str,
+        token: Option<&str>,
+    ) -> Result<Option<Message>, String> {
+        self.verify(recipient, token)?;
+        let Some(mailbox) = self.inboxes.get(recipient) else {
+            return Ok(None);
+        };
+        let queue = mailbox.state.lock();
+        let message = queue
+            .order
+            .iter()
+            .filter_map(|id| queue.pending.get(id))
+            .find(|message| message.receipt.refs.iter().any(|value| value == reference));
+        Ok(message.map(|message| {
+            message.receipt.attempts.fetch_add(1, Ordering::AcqRel);
+            message.receipt.view(message.data.clone())
+        }))
+    }
+
+    pub async fn receive_wait(
+        &self,
+        recipient: &str,
+        limit: usize,
+        include_unacked: bool,
+        token: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Vec<Message>, String> {
+        self.verify(recipient, token)?;
+        let mailbox = self
+            .inboxes
+            .entry(recipient.to_owned())
+            .or_default()
+            .clone();
+        let deadline = tokio::time::Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| "Invalid IPC receive deadline".to_owned())?;
+        loop {
+            let notified = mailbox.ready.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let messages = self.receive(recipient, limit, include_unacked, token)?;
+            if !messages.is_empty() {
+                return Ok(messages);
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return Ok(Vec::new());
             }
         }
-        Ok(result)
     }
 
     pub fn ack(&self, recipient: &str, id: &str, token: Option<&str>) -> Result<bool, String> {
         self.verify(recipient, token)?;
-        if self
+        let acknowledged = self
             .inboxes
             .get(recipient)
-            .is_some_and(|q| q.lock().unwrap().ack(id))
-        {
+            .and_then(|mailbox| mailbox.state.lock().ack(id));
+        let now = Instant::now();
+        let mut ledger = self.ledger.lock();
+        ledger.prune(now, false);
+        let receipt = acknowledged.or_else(|| {
+            ledger
+                .receipts
+                .get(id)
+                .filter(|receipt| {
+                    receipt.recipient == recipient && receipt.acked.load(Ordering::Acquire)
+                })
+                .cloned()
+        });
+        if let Some(receipt) = receipt {
+            ledger.touch_acknowledged(&receipt, now);
             return Ok(true);
         }
-        Ok(self
-            .receipts
-            .get(id)
-            .is_some_and(|r| r.recipient == recipient && r.acked.load(Ordering::Acquire)))
+        Ok(false)
     }
 
     pub fn snapshot(&self) -> HashMap<String, (usize, usize)> {
         self.inboxes
             .iter()
             .map(|entry| {
-                let q = entry.lock().unwrap();
-                (entry.key().clone(), (q.total, q.nodes.len()))
+                let queue = entry.state.lock();
+                (entry.key().clone(), (queue.total, queue.pending.len()))
             })
             .collect()
     }

@@ -13,7 +13,6 @@
 //! * The recent-receipt ring keeps [`RECEIPT_RING_CAPACITY`] entries.
 //! * Default isolation limits are 250 milli-CPU, 64 MiB and 4 pids.
 
-
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -95,6 +94,9 @@ pub enum Operation {
     /// (`project.patch_check`).
     #[serde(rename = "project.patch_check")]
     ProjectPatchCheck,
+    /// Verify an unpacked delivery ZIP inside an isolated worker (`project.zip_verify`).
+    #[serde(rename = "project.zip_verify")]
+    ProjectZipVerify,
     /// Deterministic CPU/memory load generator (`runtime.load`).
     #[serde(rename = "runtime.load")]
     RuntimeLoad,
@@ -105,11 +107,12 @@ pub enum Operation {
 
 impl Operation {
     /// Every allowed operation, in stable reporting order.
-    pub const ALL: [Operation; 6] = [
+    pub const ALL: [Operation; 7] = [
         Operation::TextStats,
         Operation::MathCalculate,
         Operation::ProjectTest,
         Operation::ProjectPatchCheck,
+        Operation::ProjectZipVerify,
         Operation::RuntimeLoad,
         Operation::WebFetch,
     ];
@@ -122,6 +125,7 @@ impl Operation {
             Operation::MathCalculate => "math.calculate",
             Operation::ProjectTest => "project.test",
             Operation::ProjectPatchCheck => "project.patch_check",
+            Operation::ProjectZipVerify => crate::OP_PROJECT_ZIP_VERIFY,
             Operation::RuntimeLoad => "runtime.load",
             Operation::WebFetch => "web.fetch",
         }
@@ -135,6 +139,7 @@ impl Operation {
             "math.calculate" => Operation::MathCalculate,
             "project.test" => Operation::ProjectTest,
             "project.patch_check" => Operation::ProjectPatchCheck,
+            "project.zip_verify" => Operation::ProjectZipVerify,
             "runtime.load" => Operation::RuntimeLoad,
             "web.fetch" => Operation::WebFetch,
             _ => return None,
@@ -530,6 +535,9 @@ pub struct ResidentResponse {
     /// Restart counter after the restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restarts: Option<u32>,
+    /// Honest kernel sandbox enforcement report when returned by a worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<crate::SandboxReport>,
 }
 
 impl ResidentResponse {
@@ -574,6 +582,13 @@ impl ResidentResponse {
             bye: Some(true),
             ..Self::default()
         }
+    }
+
+    /// Attach a sandbox enforcement report to this response.
+    #[must_use]
+    pub fn with_sandbox(mut self, sandbox: Option<crate::SandboxReport>) -> Self {
+        self.sandbox = sandbox;
+        self
     }
 
     /// Restart acknowledgement used by the supervisor.
@@ -625,6 +640,15 @@ mod tests {
         assert_eq!(Operation::parse("rm -rf"), None);
         assert!(Operation::MathCalculate.is_native());
         assert!(!Operation::ProjectTest.is_native());
+        assert!(!Operation::ProjectZipVerify.is_native());
+        assert_eq!(
+            Operation::parse(crate::OP_PROJECT_ZIP_VERIFY),
+            Some(Operation::ProjectZipVerify)
+        );
+        assert_eq!(
+            serde_json::to_string(&Operation::ProjectZipVerify).unwrap(),
+            "\"project.zip_verify\""
+        );
     }
 
     #[test]

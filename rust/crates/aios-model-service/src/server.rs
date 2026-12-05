@@ -1,11 +1,18 @@
 //! Multiplexed IPC server loop for the standalone `aios-model-service` binary.
 
 use crate::engine::Engine;
+#[cfg(target_os = "linux")]
+use crate::protocol::{decode_frame, encode_frame, frame_length};
 use crate::protocol::{read_frame, write_frame, ClientFrame, HelloPayload, ServerFrame};
-use std::io::{self, BufWriter, Read, Write};
-use std::sync::mpsc::{self, SyncSender};
+use std::io::{self, BufWriter};
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(target_os = "linux")]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(target_os = "linux")]
+use tokio::net::unix::OwnedReadHalf;
+use tokio::sync::mpsc;
+use tokio::task::{JoinHandle, JoinSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TransportMode {
@@ -14,42 +21,33 @@ enum TransportMode {
     StdioPipe,
 }
 
-enum ServerReader {
+enum Transport {
     #[cfg(target_os = "linux")]
     Unix(std::os::unix::net::UnixStream),
     Stdio(std::fs::File),
 }
 
-impl Read for ServerReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            #[cfg(target_os = "linux")]
-            Self::Unix(inner) => inner.read(buf),
-            Self::Stdio(inner) => inner.read(buf),
-        }
-    }
-}
-
-enum ServerWriter {
+enum ServerReader {
     #[cfg(target_os = "linux")]
-    Unix(BufWriter<std::os::unix::net::UnixStream>),
-    Stdio(BufWriter<io::Stdout>),
+    Socket(OwnedReadHalf),
+    Pipe(mpsc::Receiver<ClientFrame>),
 }
 
-impl Write for ServerWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+impl ServerReader {
+    async fn next_frame(&mut self) -> io::Result<Option<ClientFrame>> {
         match self {
             #[cfg(target_os = "linux")]
-            Self::Unix(inner) => inner.write(buf),
-            Self::Stdio(inner) => inner.write(buf),
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        match self {
-            #[cfg(target_os = "linux")]
-            Self::Unix(inner) => inner.flush(),
-            Self::Stdio(inner) => inner.flush(),
+            Self::Socket(reader) => {
+                let mut header = [0; 4];
+                if reader.read(&mut header[..1]).await? == 0 {
+                    return Ok(None);
+                }
+                reader.read_exact(&mut header[1..]).await?;
+                let mut payload = zeroize::Zeroizing::new(vec![0; frame_length(header)?]);
+                reader.read_exact(&mut payload).await?;
+                decode_frame(&payload).map(Some)
+            }
+            Self::Pipe(receiver) => Ok(receiver.recv().await),
         }
     }
 }
@@ -92,21 +90,15 @@ fn parse_args() -> Result<TransportMode, ()> {
 }
 
 #[cfg(target_os = "linux")]
-fn open_unix_stdin() -> Result<(ServerReader, ServerWriter, &'static str), ()> {
+fn open_unix_stdin() -> io::Result<Transport> {
     use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
 
-    let owned_fd = io::stdin().as_fd().try_clone_to_owned().map_err(|_| ())?;
+    let owned_fd = io::stdin().as_fd().try_clone_to_owned()?;
     let stream = UnixStream::from(owned_fd);
-    if stream.local_addr().is_err() {
-        return Err(());
-    }
-    let writer_stream = stream.try_clone().map_err(|_| ())?;
-    Ok((
-        ServerReader::Unix(stream),
-        ServerWriter::Unix(BufWriter::new(writer_stream)),
-        "unix-socketpair",
-    ))
+    stream.local_addr()?;
+    stream.set_nonblocking(true)?;
+    Ok(Transport::Unix(stream))
 }
 
 // Read key-bearing request frames directly into their wiping payload buffer.
@@ -128,39 +120,57 @@ fn stdin_file() -> io::Result<std::fs::File> {
     }
 }
 
-fn open_transport(mode: TransportMode) -> Result<(ServerReader, ServerWriter, &'static str), ()> {
+fn open_transport(mode: TransportMode) -> io::Result<(Transport, &'static str)> {
     match mode {
         #[cfg(target_os = "linux")]
-        TransportMode::UnixStdin => open_unix_stdin(),
-        TransportMode::StdioPipe => Ok((
-            ServerReader::Stdio(stdin_file().map_err(|_| ())?),
-            ServerWriter::Stdio(BufWriter::new(io::stdout())),
-            "anon-pipe",
-        )),
+        TransportMode::UnixStdin => Ok((open_unix_stdin()?, "unix-socketpair")),
+        TransportMode::StdioPipe => Ok((Transport::Stdio(stdin_file()?), "anon-pipe")),
     }
 }
 
-fn spawn_writer_thread(
-    mut writer: ServerWriter,
-    rx: mpsc::Receiver<ServerFrame>,
-) -> std::thread::JoinHandle<()> {
-    std::thread::Builder::new()
-        .name("aios-ms-writer".to_string())
-        .spawn(move || {
-            for frame in rx {
-                if write_frame(&mut writer, &frame).is_err() {
-                    break;
+fn start_transport(
+    transport: Transport,
+    mut responses: mpsc::Receiver<ServerFrame>,
+) -> io::Result<(ServerReader, JoinHandle<()>)> {
+    match transport {
+        #[cfg(target_os = "linux")]
+        Transport::Unix(stream) => {
+            let (reader, mut writer) = tokio::net::UnixStream::from_std(stream)?.into_split();
+            let writer = tokio::spawn(async move {
+                while let Some(frame) = responses.recv().await {
+                    let Ok(bytes) = encode_frame(&frame) else {
+                        break;
+                    };
+                    if writer.write_all(&bytes).await.is_err() {
+                        break;
+                    }
                 }
-            }
-        })
-        .unwrap_or_else(|_| {
-            eprintln!("aios-model-service: failed to spawn writer thread");
-            std::process::exit(71);
-        })
-}
-
-fn send_frame_blocking(tx: &SyncSender<ServerFrame>, frame: ServerFrame) -> bool {
-    tokio::task::block_in_place(|| tx.send(frame)).is_ok()
+                let _ = writer.shutdown().await;
+            });
+            Ok((ServerReader::Socket(reader), writer))
+        }
+        Transport::Stdio(mut reader) => {
+            let (requests, receiver) = mpsc::channel(8);
+            std::thread::Builder::new()
+                .name("aios-ms-stdin".into())
+                .spawn(move || {
+                    while let Ok(Some(frame)) = read_frame::<_, ClientFrame>(&mut reader) {
+                        if requests.blocking_send(frame).is_err() {
+                            break;
+                        }
+                    }
+                })?;
+            let writer = tokio::task::spawn_blocking(move || {
+                let mut writer = BufWriter::new(io::stdout());
+                while let Some(frame) = responses.blocking_recv() {
+                    if write_frame(&mut writer, &frame).is_err() {
+                        break;
+                    }
+                }
+            });
+            Ok((ServerReader::Pipe(receiver), writer))
+        }
+    }
 }
 
 pub fn run_cli() {
@@ -180,9 +190,9 @@ pub fn run_cli() {
         }
     };
 
-    let (mut reader, writer, transport_name) = match open_transport(mode) {
+    let (transport, transport_name) = match open_transport(mode) {
         Ok(parts) => parts,
-        Err(()) => {
+        Err(_) => {
             eprintln!("aios-model-service: failed to initialize transport");
             std::process::exit(71);
         }
@@ -199,72 +209,84 @@ pub fn run_cli() {
         }
     };
 
-    let engine = Arc::new(Engine::new());
-    let (writer_tx, writer_rx) = mpsc::sync_channel::<ServerFrame>(1024);
-    let writer_thread = spawn_writer_thread(writer, writer_rx);
-
     let hello = ServerFrame::hello(&HelloPayload {
         protocol: 1,
         pid: std::process::id(),
         dumpable,
-        transport: transport_name.to_string(),
+        transport: transport_name.to_owned(),
     });
-    if writer_tx.send(hello).is_err() {
-        rt.shutdown_timeout(Duration::from_millis(500));
-        engine.clear();
-        drop(writer_tx);
-        let _ = writer_thread.join();
-        std::process::exit(0);
+    let exit = rt.block_on(async {
+        let (responses, receiver) = mpsc::channel(1024);
+        let (reader, writer) = match start_transport(transport, receiver) {
+            Ok(parts) => parts,
+            Err(_) => {
+                eprintln!("aios-model-service: failed to initialize transport");
+                return 71;
+            }
+        };
+        serve(reader, responses, hello).await;
+        let _ = tokio::time::timeout(Duration::from_millis(500), writer).await;
+        0
+    });
+    rt.shutdown_timeout(Duration::from_millis(500));
+    std::process::exit(exit);
+}
+
+async fn serve(mut reader: ServerReader, responses: mpsc::Sender<ServerFrame>, hello: ServerFrame) {
+    let engine = Arc::new(Engine::new());
+    if responses.send(hello).await.is_err() {
+        return;
     }
 
-    while let Ok(Some(frame)) = read_frame::<_, ClientFrame>(&mut reader) {
+    let mut requests = JoinSet::new();
+    while let Ok(Some(frame)) = reader.next_frame().await {
+        while requests.try_join_next().is_some() {}
         if frame.op == "close" {
-            let _ = writer_tx.send(ServerFrame::result(
-                frame.id,
-                serde_json::json!({ "closed": true }),
-            ));
+            let _ = responses
+                .send(ServerFrame::result(
+                    frame.id,
+                    serde_json::json!({"closed": true}),
+                ))
+                .await;
             break;
         }
-        let frame_id = frame.id;
         if frame.op != "complete" {
-            if writer_tx.send(engine.control(frame)).is_err() {
+            if responses.send(engine.control(frame)).await.is_err() {
                 break;
             }
             continue;
         }
 
-        // Admit, bind the selected profile, and register cancellation before
-        // reading another command from this ordered pipe or socket.
+        // Admission and cancellation registration follow the ordered wire.
+        let frame_id = frame.id;
         let completion = match engine.admit(frame) {
             Ok(completion) => completion,
             Err(response) => {
-                if writer_tx.send(response).is_err() {
+                if responses.send(response).await.is_err() {
                     break;
                 }
                 continue;
             }
         };
         let engine_ref = Arc::clone(&engine);
-        let writer_tx_task = writer_tx.clone();
-        rt.spawn(async move {
-            let (delta_tx, mut delta_rx) = tokio::sync::mpsc::channel::<String>(256);
-            let writer_tx_deltas = writer_tx_task.clone();
-            let forward_fut = async move {
-                while let Some(delta) = delta_rx.recv().await {
-                    if !send_frame_blocking(&writer_tx_deltas, ServerFrame::delta(frame_id, &delta))
+        let responses = responses.clone();
+        requests.spawn(async move {
+            let (delta_tx, mut deltas) = mpsc::channel::<String>(256);
+            let forward = async {
+                while let Some(delta) = deltas.recv().await {
+                    if responses
+                        .send(ServerFrame::delta(frame_id, &delta))
+                        .await
+                        .is_err()
                     {
                         break;
                     }
                 }
             };
-            let ((), final_frame) = tokio::join!(forward_fut, engine_ref.run(completion, delta_tx));
-            let _ = send_frame_blocking(&writer_tx_task, final_frame);
+            let ((), final_frame) = tokio::join!(forward, engine_ref.run(completion, delta_tx));
+            let _ = responses.send(final_frame).await;
         });
     }
-
     engine.clear();
-    rt.shutdown_timeout(Duration::from_millis(500));
-    drop(writer_tx);
-    let _ = writer_thread.join();
-    std::process::exit(0);
+    requests.shutdown().await;
 }

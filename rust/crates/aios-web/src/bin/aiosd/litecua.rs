@@ -2,13 +2,16 @@
 
 #![deny(unsafe_code)]
 
+use parking_lot::Mutex;
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{HashMap, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const WIDTH: i64 = 1920;
 const HEIGHT: i64 = 1080;
+const MAX_ACTIONS: usize = 256;
+const MAX_SNAPSHOTS: usize = 16;
+const MAX_ELEMENT_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
 struct UiElement {
@@ -40,7 +43,7 @@ struct VmState {
     cursor_y: i64,
     clipboard: String,
     a11y_tree: Vec<UiElement>,
-    action_log: Vec<Value>,
+    action_log: VecDeque<Value>,
 }
 
 impl VmState {
@@ -76,8 +79,15 @@ impl VmState {
                     value: "# AIOS Kernel Main Entry\n".into(),
                 },
             ],
-            action_log: Vec::new(),
+            action_log: VecDeque::new(),
         }
+    }
+
+    fn record(&mut self, action: &Value) {
+        if self.action_log.len() == MAX_ACTIONS {
+            self.action_log.pop_front();
+        }
+        self.action_log.push_back(action.clone());
     }
 
     fn observe_json(&self) -> Value {
@@ -114,13 +124,15 @@ impl LiteCuaSandbox {
             .and_then(Value::as_str)
             .unwrap_or("observe");
 
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock();
         let (state, snapshots) = &mut *guard;
         let ts = now_secs();
 
         let result = match action {
             "observe" => state.observe_json(),
-            "click_search" => Self::click_locked(state, Some("input_search_bar"), None, None, "left", ts)?,
+            "click_search" => {
+                Self::click_locked(state, Some("input_search_bar"), None, None, "left", ts)?
+            }
             "click" => {
                 let elem = body.get("element_id").and_then(Value::as_str);
                 let x = body.get("x").and_then(Value::as_i64);
@@ -129,7 +141,10 @@ impl LiteCuaSandbox {
                 Self::click_locked(state, elem, x, y, btn, ts)?
             }
             "type_query" => {
-                let text = body.get("text").and_then(Value::as_str).unwrap_or("AIOS syscall");
+                let text = body
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("AIOS syscall");
                 if text.len() > 500 {
                     return Err("输入文本长度无效".into());
                 }
@@ -162,7 +177,10 @@ impl LiteCuaSandbox {
                 Self::hotkey_locked(state, &refs, ts)
             }
             "snapshot" => {
-                let sub = body.get("snapshot_action").and_then(Value::as_str).unwrap_or("save");
+                let sub = body
+                    .get("snapshot_action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("save");
                 let name = body
                     .get("name")
                     .and_then(Value::as_str)
@@ -171,6 +189,9 @@ impl LiteCuaSandbox {
                 if sub == "restore" || sub == "rollback" {
                     Self::restore_locked(state, snapshots, name)?
                 } else {
+                    if snapshots.len() == MAX_SNAPSHOTS && !snapshots.contains_key(name) {
+                        return Err("Snapshot capacity reached".into());
+                    }
                     snapshots.insert(name.into(), state.clone());
                     json!({"op": "snapshot", "snapshot": name, "saved": true})
                 }
@@ -243,7 +264,7 @@ impl LiteCuaSandbox {
             "cursor": {"x": state.cursor_x, "y": state.cursor_y},
             "timestamp": ts,
         });
-        state.action_log.push(record.clone());
+        state.record(&record);
         Ok(record)
     }
 
@@ -262,6 +283,10 @@ impl LiteCuaSandbox {
         let Some(target) = target else {
             return Err("No focused or specified UI element available for typing".into());
         };
+        let existing = if append { target.value.len() } else { 0 };
+        if existing.saturating_add(text.len()) > MAX_ELEMENT_BYTES {
+            return Err("Element text capacity reached".into());
+        }
         if append {
             target.value.push_str(text);
         } else {
@@ -273,14 +298,14 @@ impl LiteCuaSandbox {
             "value": target.value,
             "timestamp": ts,
         });
-        state.action_log.push(record.clone());
+        state.record(&record);
         Ok(record)
     }
 
     fn hotkey_locked(state: &mut VmState, keys: &[&str], ts: f64) -> Value {
         let combo = keys.join("+");
         let record = json!({"op": "hotkey", "combo": combo, "timestamp": ts});
-        state.action_log.push(record.clone());
+        state.record(&record);
         record
     }
 

@@ -66,12 +66,10 @@ pub fn execute(operation: Operation, parameters: &Value) -> Result<Value, ToolEr
         Operation::TextStats => text_stats(parameters),
         Operation::RuntimeLoad => runtime_load(parameters),
         Operation::WebFetch => web_fetch(parameters),
-        Operation::ProjectTest | Operation::ProjectPatchCheck => {
-            Err(ToolError::Unsupported(format!(
-                "{} is executed by the Python engineering runner, not the native worker",
-                operation.as_str()
-            )))
-        }
+        _ => Err(ToolError::Unsupported(format!(
+            "{} requires its designated isolated execution path",
+            operation.as_str()
+        ))),
     }
 }
 

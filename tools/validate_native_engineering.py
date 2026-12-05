@@ -29,12 +29,16 @@ PRESET = {
     "deterministic_stub": True,
 }
 EXPECTED_CODE = {"src/pricing.py", "src/refunds.py", "src/shipping.py"}
+EXECUTION_EVIDENCE = "execution_evidence.json"
+CHECKSUMS = "SHA256SUMS.txt"
+TREE_CHECKSUM = "__SOURCE_TREE_SHA256__"
 EXPECTED_ZIP = EXPECTED_CODE | {
     "tests/test_public.py",
     "README.md",
     "patch.diff",
     "test_verification_log.json",
-    "SHA256SUMS.txt",
+    EXECUTION_EVIDENCE,
+    CHECKSUMS,
 }
 FAILED_STATES = {"failed", "interrupted", "cancelled"}
 
@@ -55,11 +59,12 @@ class Standalone:
             # aiosd only reports generic failures in this offline test.
             print(self.log.read_text(encoding="utf-8"), file=sys.stderr)
 
-    def start(self, *, configured=True, online=False):
+    def start(self, *, configured=True, online=False, fault_point=None):
         env = os.environ.copy()
         for key in list(env):
             if (key.endswith(("_API_KEY", "_API_TOKEN"))
-                    or key in {"AIOS_ENGINEERING_ROOT", "AIOS_ENGINEERING_PYTHON", "AIOS_ENGINEERING_ONLINE"}):
+                    or key in {"AIOS_ENGINEERING_ROOT", "AIOS_ENGINEERING_PYTHON", "AIOS_ENGINEERING_ONLINE",
+                               "AIOS_TEST_FAULT_POINT", "AIOS_TEST_FAULT_ONCE_DIR"}):
                 env.pop(key)
         if configured:
             env.update(
@@ -68,6 +73,8 @@ class Standalone:
             )
         if online:
             env["AIOS_ENGINEERING_ONLINE"] = "1"
+        if fault_point:
+            env["AIOS_TEST_FAULT_POINT"] = fault_point
         command = [str(self.args.binary), "--port", "0", "--data-dir", str(self.data)]
         if self.args.cgroup_root:
             command += ["--cgroup-root", str(self.args.cgroup_root)]
@@ -125,11 +132,11 @@ class Standalone:
     def post(self, data, **kwargs):
         return json.loads(self.request("/api/jobs", data, **kwargs))
 
-    def wait(self, job_id):
+    def wait(self, job_id, *, status="succeeded"):
         deadline = time.monotonic() + 35
         while time.monotonic() < deadline:
             job = self.get(f"/api/jobs/{job_id}")
-            if job["status"] == "succeeded":
+            if job["status"] == status:
                 return job
             assert job["status"] not in FAILED_STATES, (
                 job["status"], job.get("error"), job.get("states"), job.get("events"),
@@ -142,14 +149,32 @@ def independent_test(raw, dest, python):
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         names = archive.namelist()
         assert set(names) == EXPECTED_ZIP and len(set(names)) == len(names), names
-        for line in archive.read("SHA256SUMS.txt").decode().splitlines():
+        checksums = {}
+        for line in archive.read(CHECKSUMS).decode().splitlines():
             digest, name = line.split("  ", 1)
-            if name in EXPECTED_ZIP:
-                assert hashlib.sha256(archive.read(name)).hexdigest() == digest, name
-        archive.extractall(dest)
+            assert name not in checksums, name
+            checksums[name] = digest
+        assert checksums.keys() == (EXPECTED_ZIP - {CHECKSUMS}) | {TREE_CHECKSUM}, checksums.keys()
+        for name in EXPECTED_ZIP - {CHECKSUMS}:
+            assert hashlib.sha256(archive.read(name)).hexdigest() == checksums[name], name
+
+        source_tree = hashlib.sha256()
+        for name in sorted(EXPECTED_CODE):
+            source = archive.read(name)
+            source_tree.update(f"{name.removeprefix('src/')}:{len(source)}\n".encode())
+            source_tree.update(source)
+            source_tree.update(b"\n")
+        source_sha256 = source_tree.hexdigest()
         report = json.loads(archive.read("test_verification_log.json"))
+        evidence = json.loads(archive.read(EXECUTION_EVIDENCE))
+        assert evidence["schema_version"] == 1
+        assert evidence["workflow_id"] == report["workflow_id"]
+        assert evidence["project"] == report["project"] == PRESET["project"]
+        assert evidence["candidate_sha256"] == evidence["verified_source_sha256"] == source_sha256
+        assert report["verified_source_sha256"] == checksums[TREE_CHECKSUM] == source_sha256
         assert report["public"]["passed"] == 3
         assert report["heldout"]["passed"] == 2
+        archive.extractall(dest)
     result = subprocess.run(
         [str(python), "-B", "-m", "unittest", "discover", "-s", "tests", "-v"],
         cwd=dest, env={**os.environ, "PYTHONPATH": str(dest / "src")},
@@ -244,49 +269,42 @@ def run(args):
             server.post(PRESET, expected=503)
             server.stop()
 
-            server.start()
+            server.start(fault_point="after_publish_zip")
             server.post(PRESET, expected=403, csrf=False)
             server.post({**PRESET, "project": "../anything"}, expected=400)
             server.post({**PRESET, "deterministic_stub": False}, expected=400)
             server.post({**PRESET, "workers": 0}, expected=400)
             job_id = server.post(PRESET)["id"]
-            job = server.wait(job_id)
+            job = server.wait(job_id, status="interrupted")
+            assert job["error"] == "注入中断点：交付打包后模拟进程中断"
             assert job["model_calls"] == 0
             assert job["results"]["baseline"]["failed"] > 0
             assert job["results"]["tests_intact"] is True
             assert all(state == "succeeded" for state in job["states"].values())
             assert len(job["states"]) == 6
-            assert job["engineering"]["accepted"] is True
             assert len(job["agent_telemetry"]) == 2
             for receipt in job["agent_telemetry"]:
                 assert receipt["last_pid"] > 0 and receipt["state"] == "reclaimed"
                 if args.cgroup_root:
                     assert receipt["enforcement"] == "cgroup_v2" and receipt["cgroup_path"]
-            raw = server.request(f"/api/jobs/{job_id}/download")
-            assert hashlib.sha256(raw).hexdigest() == job["engineering"]["artifact"]["zip_sha256"]
-            report = independent_test(raw, temp / "download", args.python)
-            assert report["verified_source_sha256"] == job["engineering"]["source_sha256"]
-
             archive = server.data / "jobs" / f"{job_id}_delivery.zip"
+            raw = archive.read_bytes()
             original_mtime = archive.stat().st_mtime_ns
-            ledger = server.data / "jobs" / f"{job_id}.json"
+            report = independent_test(raw, temp / "download", args.python)
+            assert report["workflow_id"] == job_id
             server.stop()
-            # Simulate only the durable record left if the process exits after
-            # publishing the ZIP and compacting the WAL, before job finalization.
-            # This replay test does not simulate or redefine the worker-death contract.
-            intent = {key: job[key] for key in (
-                "id", "preset", "project", "policy", "created", "workers",
-                "native_offline_engineering", "model_calls",
-            )}
-            intent["status"] = "running"
-            ledger.write_text(json.dumps(intent), encoding="utf-8")
             server.start()
             assert server.get(f"/api/jobs/{job_id}")["status"] == "interrupted"
             server.request(f"/api/jobs/{job_id}/download", expected=409)
             assert server.post({**PRESET, "resume_job_id": job_id})["id"] == job_id
             recovered = server.wait(job_id)
+            assert recovered["engineering"]["accepted"] is True
+            assert report["verified_source_sha256"] == recovered["engineering"]["source_sha256"]
+            assert hashlib.sha256(raw).hexdigest() == recovered["engineering"]["artifact"]["zip_sha256"]
             assert recovered["agent_telemetry"] == job["agent_telemetry"]
-            assert recovered["attempts"]["baseline"] == recovered["attempts"]["verify"] == 0
+            assert recovered["attempts"] == job["attempts"]
+            assert recovered["wal_recovery"]["zip_publish_count"] == 0
+            assert "publish_delivery" in recovered["wal_recovery"]["reused_nodes"]
             assert archive.stat().st_mtime_ns == original_mtime
             assert server.request(f"/api/jobs/{job_id}/download") == raw
             server.post({**PRESET, "resume_job_id": job_id}, expected=409)
@@ -295,8 +313,8 @@ def run(args):
             print(json.dumps({
                 "status": "passed",
                 "job": job_id,
-                "source_sha256": job["engineering"]["source_sha256"],
-                "zip_sha256": hashlib.sha256(raw).hexdigest(),
+                "source_sha256": recovered["engineering"]["source_sha256"],
+                "zip_sha256": recovered["engineering"]["artifact"]["zip_sha256"],
                 "baseline_failures": job["results"]["baseline"]["failed"],
                 "independent_public": report["public"]["passed"],
                 "heldout": report["heldout"]["passed"],

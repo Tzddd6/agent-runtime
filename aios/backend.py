@@ -5,6 +5,7 @@ Python. An explicit choice of 'rust' requires a working extension.
 """
 
 import os
+import warnings
 from importlib import import_module
 from types import ModuleType
 
@@ -12,6 +13,11 @@ from types import ModuleType
 def _load_native_extension() -> ModuleType | None:
     requested = os.environ.get("AIOS_BACKEND")
     if requested == "python":
+        warnings.warn(
+            "The Python AIOS backend is a frozen compatibility layer.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         return None
     if requested not in (None, "rust"):
         raise ValueError("AIOS_BACKEND must be 'rust' or 'python'")

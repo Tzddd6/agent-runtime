@@ -1,9 +1,169 @@
 //! Sequential and load-aware model routers with RAII in-flight tracking.
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const MAX_ROUTE_STATES: usize = 64;
+const MAX_LOAD_SKEW: usize = 1;
+const DEFAULT_TTFT_MS: f64 = 100.0;
+
+#[derive(Default)]
+struct PrefixRouteState {
+    in_flight: usize,
+    ttft_ms: Option<f64>,
+    cooldown_until: Option<Instant>,
+    touched: u64,
+}
+
+#[derive(Default)]
+struct PrefixRoutingState {
+    profiles: HashMap<String, PrefixRouteState>,
+    sequence: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct PrefixLatencyRouter(Arc<Mutex<PrefixRoutingState>>);
+
+pub(crate) struct PrefixLease {
+    state: Arc<Mutex<PrefixRoutingState>>,
+    pub(crate) profile: String,
+}
+
+impl PrefixLatencyRouter {
+    pub(crate) fn reserve(&self, profiles: &[String], prefix: Option<&str>) -> Option<PrefixLease> {
+        let now = Instant::now();
+        let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let eligible = |name: &str| {
+            state.profiles.get(name).is_none_or(|profile| {
+                profile
+                    .cooldown_until
+                    .is_none_or(|deadline| deadline <= now)
+            })
+        };
+        let load = |name: &str| {
+            state
+                .profiles
+                .get(name)
+                .map_or(0, |profile| profile.in_flight)
+        };
+        let score = |name: &str| {
+            let ttft = state
+                .profiles
+                .get(name)
+                .and_then(|profile| profile.ttft_ms)
+                .unwrap_or(DEFAULT_TTFT_MS);
+            ttft * (load(name) + 1) as f64
+        };
+        let fewest = profiles
+            .iter()
+            .filter(|name| eligible(name))
+            .map(|name| load(name))
+            .min()?;
+        let available = || {
+            profiles
+                .iter()
+                .filter(|name| eligible(name) && load(name) <= fewest.saturating_add(MAX_LOAD_SKEW))
+        };
+        let fastest = available().min_by(|a, b| score(a).total_cmp(&score(b)))?;
+        let profile = prefix
+            .and_then(|prefix| {
+                // Rendezvous affinity stays stable as candidates enter or leave.
+                // It can only override the fastest estimate inside a bounded window.
+                available()
+                    .filter(|name| score(name) <= score(fastest) * 1.25)
+                    .max_by_key(|name| affinity(prefix, name))
+            })
+            .unwrap_or(fastest)
+            .clone();
+
+        if !state.profiles.contains_key(&profile) && state.profiles.len() >= MAX_ROUTE_STATES {
+            let victim = state
+                .profiles
+                .iter()
+                .filter(|(_, value)| value.in_flight == 0)
+                .min_by_key(|(_, value)| value.touched)
+                .map(|(key, _)| key.clone())?;
+            state.profiles.remove(&victim);
+        }
+        state.sequence = state.sequence.saturating_add(1);
+        let sequence = state.sequence;
+        let selected = state.profiles.entry(profile.clone()).or_default();
+        selected.in_flight += 1;
+        selected.touched = sequence;
+        Some(PrefixLease {
+            state: Arc::clone(&self.0),
+            profile,
+        })
+    }
+}
+
+impl PrefixLease {
+    pub(crate) fn observe(
+        &self,
+        first_token: Option<Duration>,
+        status: u16,
+        retry_after: Option<u64>,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(profile) = state.profiles.get_mut(&self.profile) {
+            if let Some(first_token) = first_token {
+                let sample = (first_token.as_secs_f64() * 1000.0).clamp(0.01, 120_000.0);
+                profile.ttft_ms = Some(
+                    profile
+                        .ttft_ms
+                        .map_or(sample, |old| old * 0.8 + sample * 0.2),
+                );
+            }
+            if matches!(status, 429 | 503) {
+                let seconds = retry_after.unwrap_or(2).clamp(1, 300);
+                let next = Instant::now() + Duration::from_secs(seconds);
+                profile.cooldown_until =
+                    Some(profile.cooldown_until.map_or(next, |old| old.max(next)));
+            }
+        }
+    }
+}
+
+impl Drop for PrefixLease {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(profile) = state.profiles.get_mut(&self.profile) {
+            profile.in_flight = profile.in_flight.saturating_sub(1);
+        }
+    }
+}
+
+pub(crate) fn prefix_key(query: &Value) -> Option<String> {
+    let messages = query.get("messages").and_then(Value::as_array);
+    let prelude: Vec<_> = messages
+        .into_iter()
+        .flatten()
+        .take_while(|message| matches!(message["role"].as_str(), Some("system" | "developer")))
+        .collect();
+    let repository = query.get("repository_prefix").and_then(Value::as_str);
+    if prelude.is_empty() && repository.is_none() {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    let encoded = serde_json::to_vec(&prelude).ok()?;
+    hash.update((encoded.len() as u64).to_be_bytes());
+    hash.update(encoded);
+    if let Some(repository) = repository {
+        hash.update(repository.as_bytes());
+    }
+    Some(format!("{:x}", hash.finalize()))
+}
+
+fn affinity(prefix: &str, profile: &str) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(prefix.as_bytes());
+    hash.update(profile.as_bytes());
+    hash.finalize().into()
+}
 
 pub struct SequentialRouting {
     models: Vec<Value>,
@@ -165,6 +325,26 @@ impl SmartRouting {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stable_prefix_honors_inflight_bound_and_cooldown() {
+        let router = PrefixLatencyRouter::default();
+        let profiles = vec!["a".to_owned(), "b".to_owned()];
+        let first = router.reserve(&profiles, Some("stable")).unwrap();
+        let preferred = first.profile.clone();
+        drop(first);
+        let active = router.reserve(&profiles, Some("stable")).unwrap();
+        assert_eq!(active.profile, preferred);
+        let peer = router.reserve(&profiles, Some("stable")).unwrap();
+        assert_ne!(peer.profile, preferred);
+        active.observe(Some(Duration::from_millis(10)), 429, Some(60));
+        drop(active);
+        drop(peer);
+        assert_ne!(
+            router.reserve(&profiles, Some("stable")).unwrap().profile,
+            preferred
+        );
+    }
 
     #[test]
     fn smart_routing_explicit_selection_tracks_and_releases_in_flight() {

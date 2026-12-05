@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+from hashlib import sha256
 from pathlib import Path
 
 from aios.backend import selected_backend
@@ -138,6 +139,19 @@ class Executor:
             return result
 
     # ------------------------------------------------------------------ public
+    def ensure_agent(self, agent, quota):
+        if self._native is not None:
+            group = self._native.ensure_agent(agent, quota.cpu_milli, quota.memory_bytes, quota.pids)
+        else:
+            group = self.root / ('agent_' + sha256(agent.encode()).hexdigest()[:24])
+            group.mkdir(exist_ok=True)
+            for name, value in {'cpu.max': f'{quota.cpu_milli * 100} 100000',
+                                'memory.max': quota.memory_bytes, 'memory.swap.max': 0,
+                                'pids.max': quota.pids}.items():
+                (group / name).write_text(str(value))
+            (group / 'cgroup.subtree_control').write_text('+cpu +memory +pids')
+        self.agent_roots[agent] = group
+
     def launch(self, payload, directory, limits):
         if self._native is not None:
             return self._launch_native(payload, directory, limits)
@@ -218,7 +232,11 @@ class Executor:
     def close(self):
         if self._native is not None:
             self._native.close()
+            self.agent_roots.clear()
             return
+        for group in self.agent_roots.values():
+            group.rmdir()
+        self.agent_roots.clear()
         if self._session_leased:
             self.worker_session.release();self._session_leased=False
         if self.preloader is not None:self.preloader.close();self.preloader=None

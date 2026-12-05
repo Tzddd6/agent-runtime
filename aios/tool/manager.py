@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import os
 import subprocess
 import sys
@@ -19,8 +20,8 @@ class ToolManager:
 
     def __init__(self, log_mode: str = "console", autostart_mcp: bool = False):
         self.log_mode = log_mode
-        self.tool_conflict_map: Dict[str, int] = {}
-        self.tool_conflict_map_lock = Lock()
+        self._conflicts = {}
+        self._conflicts_lock = Lock()
         self.mcp_server_process = None
         register_builtin_tools(AutoTool)
         if autostart_mcp:
@@ -60,6 +61,64 @@ class ToolManager:
     def load_tool_instance(self, tool_org_and_name: str):
         return AutoTool.from_preloaded(tool_org_and_name)
 
+    @contextmanager
+    def _conflict_guard(self, key):
+        if key is None:
+            yield
+            return
+        with self._conflicts_lock:
+            lock, users = self._conflicts.get(key, (None, 0))
+            if lock is None:
+                lock = Lock()
+            self._conflicts[key] = (lock, users + 1)
+        try:
+            with lock:
+                yield
+        finally:
+            with self._conflicts_lock:
+                _, users = self._conflicts[key]
+                if users == 1:
+                    del self._conflicts[key]
+                else:
+                    self._conflicts[key] = (lock, users - 1)
+
+    def _execute(self, syscall, name, params):
+        from aios.tool.bindings import BOUND_TOOLS, execute
+
+        service = getattr(self, "process_service", None)
+        if name in BOUND_TOOLS and hasattr(self, "kernel"):
+            if name in ("file.write", "artifact.write"):
+                key = ("global", "file-write")
+            elif name in ("memory.remember", "memory.forget"):
+                key = ("agent", syscall.agent_name, "memory-write")
+            else:
+                key = None
+            with self._conflict_guard(key):
+                return execute(self.kernel, syscall, name, params)
+
+        if service is not None and name in service.OPERATIONS:
+            return service.run(
+                syscall.agent_name,
+                name,
+                params,
+                resources=getattr(syscall.query, "resources", None),
+                timeout=getattr(syscall.query, "execution_timeout", 10),
+                receipt_observer=lambda receipt: setattr(syscall, "execution", receipt),
+            )
+
+        tool = self.load_tool_instance(name)
+        scope = getattr(tool, "conflict_scope", "none")
+        if scope == "agent":
+            key = ("agent", syscall.agent_name, name)
+        elif scope == "global":
+            key = ("global", name)
+        elif scope == "none":
+            key = None
+        else:
+            raise ValueError("Invalid tool conflict scope")
+        with self._conflict_guard(key):
+            return tool.run(params=params)
+
     def address_request(self, syscall: Any) -> ToolResponse:
         tool_calls: List[Dict[str, Any]] = getattr(syscall.query, "tool_calls", None) or []
         if not tool_calls:
@@ -74,35 +133,8 @@ class ToolManager:
             for tool_call in tool_calls:
                 tool_name = tool_call["name"]
                 tool_params = tool_call.get("parameters", {})
-                service = getattr(self, 'process_service', None)
-                independent = service is not None and tool_name in service.OPERATIONS
-                with self.tool_conflict_map_lock:
-                    if not independent and tool_name in self.tool_conflict_map:
-                        return ToolResponse(
-                            response_message=f"Tool conflict detected for '{tool_name}'",
-                            finished=False,
-                            status_code=409,
-                        )
-                    if not independent:
-                        self.tool_conflict_map[tool_name] = 1
-                try:
-                    from aios.tool.bindings import execute, BOUND_TOOLS
-                    service = getattr(self, 'process_service', None)
-                    if tool_name in BOUND_TOOLS and hasattr(self, 'kernel'):
-                        res = execute(self.kernel, syscall, tool_name, tool_params)
-                    elif service is not None and tool_name in service.OPERATIONS:
-                        res = service.run(syscall.agent_name, tool_name, tool_params,
-                                          resources=getattr(syscall.query, 'resources', None),
-                                          timeout=getattr(syscall.query, 'execution_timeout', 10),
-                                          receipt_observer=lambda value: setattr(syscall, 'execution', value))
-                    else:
-                        tool = self.load_tool_instance(tool_name)
-                        res = tool.run(params=tool_params)
-                    results.append({"tool": tool_name, "result": res})
-                finally:
-                    with self.tool_conflict_map_lock:
-                        if not independent:
-                            self.tool_conflict_map.pop(tool_name, None)
+                res = self._execute(syscall, tool_name, tool_params)
+                results.append({"tool": tool_name, "result": res})
 
             output = results[0]["result"] if len(results) == 1 else results
             return ToolResponse(response_message=output, finished=True, status_code=200)

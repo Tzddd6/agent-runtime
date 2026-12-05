@@ -15,7 +15,6 @@ monkeypatch/iteration/slice-assignment seams.
 """
 from contextlib import contextmanager
 from copy import deepcopy
-from hashlib import sha256
 import json
 from pathlib import Path
 from threading import RLock
@@ -72,15 +71,8 @@ class ProcessService:
                 if self.closed or agent in self.terminated or agent in self.quarantined_agents:
                     raise RuntimeError('Worker admission is closed')
             if self.executor.root and agent not in self.executor.agent_roots:
-                group = self.executor.root / ('agent_' + sha256(agent.encode()).hexdigest()[:24])
-                group.mkdir(exist_ok=True)
                 quota = self.admission.get_or_create_agent(agent).resource_limit
-                for name, value in {'cpu.max': f'{quota.cpu_milli * 100} 100000',
-                                    'memory.max': quota.memory_bytes, 'memory.swap.max': 0,
-                                    'pids.max': quota.pids}.items():
-                    (group / name).write_text(str(value))
-                (group / 'cgroup.subtree_control').write_text('+cpu +memory +pids')
-                self.executor.agent_roots[agent] = group
+                self.executor.ensure_agent(agent, quota)
             handle = self.executor.launch({'id': identity, 'agent': agent, 'operation': operation,
                                            'parameters': parameters, 'timeout': timeout}, directory, limits)
             with self.lock:
@@ -155,8 +147,4 @@ class ProcessService:
                 self.executor._signal(handle)
             if self.active:
                 raise RuntimeError('Workers must drain before closing process service')
-            for group in list(self.executor.agent_roots.values()):
-                if isinstance(group, Path):
-                    group.rmdir()
-            self.executor.agent_roots.clear()
             self.executor.close()

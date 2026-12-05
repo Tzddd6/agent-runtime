@@ -2,6 +2,9 @@
 
 #![deny(unsafe_code)]
 
+#[cfg(target_os = "linux")]
+pub mod shared_arena;
+
 pub mod attachments;
 pub mod chat_store;
 pub mod context_store;

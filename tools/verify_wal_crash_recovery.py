@@ -141,6 +141,8 @@ def start_aiosd(
         "AIOS_WORKER_BIN": str(worker_bin),
         "AIOS_MODEL_SERVICE_BIN": str(model_bin),
     }
+    if os.environ.get("AIOS_PROJECT_ZIP_ALLOW_LANDLOCK_ENOSYS") == "1":
+        env["AIOS_PROJECT_ZIP_ALLOW_LANDLOCK_ENOSYS"] = "1"
     if fault_point:
         env["AIOS_TEST_FAULT_POINT"] = fault_point
     if fault_dir:

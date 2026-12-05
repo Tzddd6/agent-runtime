@@ -9,8 +9,8 @@ use aios_workflow::dag::{
     validate_workflow_id, DagNodeSpec, TaskResourceSpec, TaskState, WorkflowDag,
 };
 use aios_workflow::engine::{
-    compute_plan_signature, GraphStore, NativeWorkflowEngine, TaskFuture, WorkflowContextHook,
-    WorkflowRunOptions, WorkflowTaskExecutor,
+    compute_plan_signature, GraphStore, NativeWorkflowEngine, SchedulingStrategy, TaskFuture,
+    WorkflowContextHook, WorkflowRunOptions, WorkflowTaskExecutor,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -387,6 +387,62 @@ async fn fault_isolation_retries_and_audit_branch_isolation() {
         Some("succeeded")
     );
     assert_eq!(flaky_runs.load(Ordering::SeqCst), before);
+}
+
+#[tokio::test]
+async fn retry_backoff_leaves_the_workflow_slot_free_for_a_sibling() {
+    let engine =
+        NativeWorkflowEngine::new(make_drf(), Arc::new(AtomicBool::new(true)), None).unwrap();
+    let mut flaky = DagNodeSpec::new("flaky");
+    flaky.max_retries = 2;
+    let report = engine
+        .run_workflow(
+            "wf_retry_backoff",
+            vec![flaky, DagNodeSpec::new("healthy")],
+            WorkflowRunOptions {
+                max_workers: 1,
+                strategy: SchedulingStrategy::Fifo,
+                ..WorkflowRunOptions::default()
+            },
+            fn_exec(|task, _, attempt| {
+                Box::pin(async move {
+                    if task.id == "flaky" && attempt <= 2 {
+                        Err("retryable error".to_owned())
+                    } else {
+                        Ok(json!({}))
+                    }
+                })
+            }),
+        )
+        .await
+        .unwrap();
+
+    let order: Vec<_> = report
+        .events
+        .iter()
+        .filter(|event| event["state"] == "running")
+        .map(|event| {
+            (
+                event["task_id"].as_str().unwrap(),
+                event["attempt"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [("flaky", 1), ("healthy", 1), ("flaky", 2), ("flaky", 3)]
+    );
+    let backoffs: Vec<_> = report
+        .events
+        .iter()
+        .filter(|event| event["state"] == "retrying")
+        .map(|event| {
+            let delay =
+                event["retry_not_before"].as_f64().unwrap() - event["time"].as_f64().unwrap();
+            (delay * 1000.0).round() as u64
+        })
+        .collect();
+    assert_eq!(backoffs, [50, 100]);
 }
 
 #[test]
@@ -1312,7 +1368,12 @@ async fn workflow_context_refs_populated_and_purge_cleans_checkpoint() {
             self.0.lock().insert(id.clone(), data.clone());
             Ok(id)
         }
-        fn build_budget_view(&self, id: &str, _reader: &str, _budget: usize) -> Result<Value, String> {
+        fn build_budget_view(
+            &self,
+            id: &str,
+            _reader: &str,
+            _budget: usize,
+        ) -> Result<Value, String> {
             Ok(json!({"ctx_id": id, "data": self.0.lock().get(id).cloned().unwrap_or(Value::Null)}))
         }
         fn grant_access(&self, _id: &str, _owner: &str, _target: &str) -> Result<(), String> {
@@ -1330,20 +1391,25 @@ async fn workflow_context_refs_populated_and_purge_cleans_checkpoint() {
     let mut leaf = DagNodeSpec::new("leaf");
     leaf.depends_on = vec!["root".to_owned()];
     let tasks = vec![DagNodeSpec::new("root"), leaf];
-    let exec = Arc::new(|task: DagNodeSpec, up: std::collections::BTreeMap<String, Value>, _att| -> TaskFuture {
-        Box::pin(async move {
-            if task.id == "leaf" {
-                assert!(up.get("root").and_then(|v| v.get("ctx_id")).is_some());
-            }
-            Ok(json!({"ok": true}))
-        })
-    });
+    let exec = Arc::new(
+        |task: DagNodeSpec, up: std::collections::BTreeMap<String, Value>, _att| -> TaskFuture {
+            Box::pin(async move {
+                if task.id == "leaf" {
+                    assert!(up.get("root").and_then(|v| v.get("ctx_id")).is_some());
+                }
+                Ok(json!({"ok": true}))
+            })
+        },
+    );
     let report = engine
         .run_workflow("ctx-purge", tasks, WorkflowRunOptions::default(), exec)
         .await
         .unwrap();
     assert_eq!(report.context_refs.len(), 2);
     assert!(tmp.path().join("ctx-purge_checkpoint.json").is_file());
-    assert!(engine.checkpoint_store().purge_workflow("ctx-purge").unwrap());
+    assert!(engine
+        .checkpoint_store()
+        .purge_workflow("ctx-purge")
+        .unwrap());
     assert!(!tmp.path().join("ctx-purge_checkpoint.json").exists());
 }

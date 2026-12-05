@@ -8,5 +8,11 @@ publish.workspace = true
 [dependencies]
 bytes.workspace = true
 dashmap.workspace = true
+parking_lot.workspace = true
+subtle = "2"
+tokio.workspace = true
 sha2.workspace = true
 uuid.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true

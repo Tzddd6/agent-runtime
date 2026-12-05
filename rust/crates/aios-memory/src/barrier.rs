@@ -1,6 +1,7 @@
 use dashmap::DashMap;
+use parking_lot::{Condvar, Mutex};
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Default)]
@@ -28,7 +29,7 @@ impl WriteBarrier {
 
     pub fn register(&self, user: &str, token: String) -> u64 {
         let entry = self.users.entry(user.to_owned()).or_default().clone();
-        let mut writes = entry.writes.lock().unwrap();
+        let mut writes = entry.writes.lock();
         writes.sequence += 1;
         let seq = writes.sequence;
         writes.by_token.insert(token, seq);
@@ -38,7 +39,7 @@ impl WriteBarrier {
 
     pub fn complete(&self, user: &str, token: &str) {
         if let Some(entry) = self.user(user) {
-            let mut writes = entry.writes.lock().unwrap();
+            let mut writes = entry.writes.lock();
             if let Some(seq) = writes.by_token.remove(token) {
                 writes.pending.remove(&seq);
                 entry.completed.notify_all();
@@ -48,19 +49,19 @@ impl WriteBarrier {
 
     pub fn sequence(&self, user: &str) -> u64 {
         self.user(user)
-            .map_or(0, |entry| entry.writes.lock().unwrap().sequence)
+            .map_or(0, |entry| entry.writes.lock().sequence)
     }
 
     pub fn wait(&self, user: &str, target: u64, timeout: Duration) -> bool {
         let Some(entry) = self.user(user) else {
             return true;
         };
-        let (writes, _) = entry
-            .completed
-            .wait_timeout_while(entry.writes.lock().unwrap(), timeout, |state| {
-                state.pending.first().is_some_and(|seq| *seq <= target)
-            })
-            .unwrap();
+        let mut writes = entry.writes.lock();
+        entry.completed.wait_while_for(
+            &mut writes,
+            |state| state.pending.first().is_some_and(|seq| *seq <= target),
+            timeout,
+        );
         writes.pending.first().is_none_or(|seq| *seq > target)
     }
 }

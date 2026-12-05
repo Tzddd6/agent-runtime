@@ -164,7 +164,12 @@ impl PyNativeWorkflowEngine {
         }
     }
 
+    /// Only pass IDs of deterministic tasks without external side effects.
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        workflow_id, specs, plan_signature, resume, byte_budget_per_dep,
+        max_workers, admission_timeout, adapter, with_context, replayable_tasks=None
+    ))]
     fn run(
         &self,
         py: Python<'_>,
@@ -177,6 +182,7 @@ impl PyNativeWorkflowEngine {
         admission_timeout: f64,
         adapter: Py<PyAny>,
         with_context: bool,
+        replayable_tasks: Option<Vec<String>>,
     ) -> PyResult<String> {
         let tasks: Vec<DagNodeSpec> =
             serde_json::from_str(specs).map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -199,9 +205,16 @@ impl PyNativeWorkflowEngine {
             engine = engine.with_context_hook(callbacks.clone());
         }
         let exec = Arc::new(PythonExecutor(callbacks.clone()));
+        let replayable_tasks = replayable_tasks.unwrap_or_default().into_iter().collect();
         py.detach(|| {
             self.runtime
-                .block_on(engine.run_workflow(workflow_id, tasks, opts, exec))
+                .block_on(engine.run_workflow_with_replayable_tasks(
+                    workflow_id,
+                    tasks,
+                    opts,
+                    exec,
+                    replayable_tasks,
+                ))
                 .and_then(|report| serde_json::to_string(&report).map_err(|e| e.to_string()))
         })
         .map_err(|msg| {

@@ -20,7 +20,7 @@ use crate::resource::ResourceVector;
 const DEFAULT_ADMISSION_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_TRACKER_CAPACITY: usize = 8192;
-const TOOL_MAX_PARALLEL: usize = 4;
+const MAX_WORKER_THREADS: usize = 32;
 const MAX_PERSISTENT_CLOUD_WORKERS: usize = 64;
 
 /// Target subsystem for a kernel syscall.
@@ -58,7 +58,7 @@ pub enum SchedulerPolicy {
 impl Default for SchedulerPolicy {
     fn default() -> Self {
         Self::Fifo {
-            batch_interval: Duration::from_millis(20),
+            batch_interval: Duration::ZERO,
             cloud_concurrency: 8,
         }
     }
@@ -83,6 +83,19 @@ impl SyscallOutcome {
             payload,
             error: None,
             finished: true,
+            waiting_time_s: 0.0,
+            turnaround_time_s: 0.0,
+        }
+    }
+
+    /// Request a cooperative requeue under RR. The executor keeps the
+    /// continuation in its context store and receives the same syscall ID.
+    pub fn yield_slice() -> Self {
+        Self {
+            status_code: 202,
+            payload: serde_json::Value::Null,
+            error: None,
+            finished: false,
             waiting_time_s: 0.0,
             turnaround_time_s: 0.0,
         }
@@ -387,6 +400,8 @@ struct EngineInner {
     lifecycle_lock: Mutex<()>,
     shutdown_notify: Notify,
     cloud_slot_notify: Notify,
+    deferred: SharedDeferredPool,
+    tool_max_parallel: usize,
 
     active_workers: Arc<AtomicUsize>,
     in_flight_tasks: Arc<AtomicUsize>,
@@ -411,6 +426,17 @@ struct EngineInner {
     quarantined_agents: RwLock<HashSet<String>>,
 
     runtime: Option<Runtime>,
+}
+
+impl EngineInner {
+    fn sender(&self, target: SyscallTarget) -> &flume::Sender<SyscallEnvelope> {
+        match target {
+            SyscallTarget::Llm => &self.llm_tx,
+            SyscallTarget::Memory => &self.memory_tx,
+            SyscallTarget::Storage => &self.storage_tx,
+            SyscallTarget::Tool => &self.tool_tx,
+        }
+    }
 }
 
 impl Drop for EngineInner {
@@ -507,8 +533,8 @@ impl NativeSchedulerEngine {
 
         let worker_threads = std::thread::available_parallelism()
             .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(2, 4);
+            .unwrap_or(1)
+            .min(MAX_WORKER_THREADS);
 
         let runtime = Builder::new_multi_thread()
             .worker_threads(worker_threads)
@@ -531,6 +557,8 @@ impl NativeSchedulerEngine {
                 lifecycle_lock: Mutex::new(()),
                 shutdown_notify: Notify::new(),
                 cloud_slot_notify: Notify::new(),
+                deferred: SharedDeferredPool::default(),
+                tool_max_parallel: worker_threads,
                 active_workers: Arc::new(AtomicUsize::new(0)),
                 in_flight_tasks: Arc::new(AtomicUsize::new(0)),
                 stop_mu: Arc::new(Mutex::new(())),
@@ -602,7 +630,7 @@ impl NativeSchedulerEngine {
             run_serial_dispatcher(sto_inner.clone(), sto_inner.storage_rx.clone()).await;
         });
 
-        for _ in 0..TOOL_MAX_PARALLEL {
+        for _ in 0..self.inner.tool_max_parallel {
             let tool_inner = Arc::clone(&self.inner);
             let tool_guard = WorkerGuard::new(
                 &tool_inner.active_workers,
@@ -644,6 +672,7 @@ impl NativeSchedulerEngine {
         self.inner.cloud_gate.stop();
         self.inner.drf.notify_waiters();
         self.inner.shutdown_notify.notify_waiters();
+        self.inner.deferred.cancel_all();
 
         drain_all_channels(&self.inner);
         // Wait for dispatchers and in-flight spawned tasks to wind down cleanly.
@@ -705,12 +734,7 @@ impl NativeSchedulerEngine {
             reply: tx,
         };
 
-        let sender = match target {
-            SyscallTarget::Llm => &self.inner.llm_tx,
-            SyscallTarget::Memory => &self.inner.memory_tx,
-            SyscallTarget::Storage => &self.inner.storage_tx,
-            SyscallTarget::Tool => &self.inner.tool_tx,
-        };
+        let sender = self.inner.sender(target);
 
         sender
             .send(envelope)
@@ -895,12 +919,11 @@ async fn run_llm_dispatcher(inner: Arc<EngineInner>) {
             let mut heap: DrfFairHeap<SyscallEnvelope> = DrfFairHeap::with_capacity(64);
             let mut shares: Vec<f64> = Vec::with_capacity(64);
 
-            let mut deferred = DeferredAdmissions::default();
             let mut next_local = None;
             loop {
                 let first = match next_local.take() {
                     Some(sc) => sc,
-                    None => match deferred.next(&inner, &inner.llm_rx).await {
+                    None => match recv_or_shutdown(&inner, &inner.llm_rx).await {
                         Some(sc) => sc,
                         None => break,
                     },
@@ -935,9 +958,9 @@ async fn run_llm_dispatcher(inner: Arc<EngineInner>) {
                             biased;
                             _ = &mut notified => break,
                             _ = tokio::time::sleep_until(deadline) => break,
-                            arrival = deferred.next(&inner, &inner.llm_rx) => {
+                            arrival = recv_or_shutdown(&inner, &inner.llm_rx) => {
                                 match arrival {
-                                    Some(sc) if sc.is_cloud => dispatch_fifo_llm_item(&inner, sc, &mut deferred).await,
+                                    Some(sc) if sc.is_cloud => dispatch_fifo_llm_item(&inner, sc).await,
                                     Some(sc) => batch.push(sc),
                                     None => break,
                                 }
@@ -953,7 +976,7 @@ async fn run_llm_dispatcher(inner: Arc<EngineInner>) {
                     break;
                 }
 
-                execute_llm_batch(&inner, &mut batch, &mut heap, &mut shares, &mut deferred).await;
+                execute_llm_batch(&inner, &mut batch, &mut heap, &mut shares).await;
             }
         }
         SchedulerPolicy::Rr { .. } => {
@@ -967,11 +990,10 @@ async fn execute_llm_batch(
     batch: &mut Vec<SyscallEnvelope>,
     heap: &mut DrfFairHeap<SyscallEnvelope>,
     shares: &mut Vec<f64>,
-    deferred: &mut DeferredAdmissions,
 ) {
     if batch.len() == 1 {
         let sc = batch.pop().expect("len == 1");
-        dispatch_fifo_llm_item(inner, sc, deferred).await;
+        dispatch_fifo_llm_item(inner, sc).await;
         return;
     }
 
@@ -980,7 +1002,7 @@ async fn execute_llm_batch(
     let mut seq_before = inner.drf.mutation_seq();
     inner
         .drf
-        .fill_dominant_shares(batch.iter().map(|sc| sc.agent_name.as_str()), shares);
+        .fill_scheduling_scores(batch.iter().map(|sc| sc.agent_name.as_str()), shares);
     let now = Instant::now();
 
     for (sc, share) in batch.drain(..).zip(shares.iter().copied()) {
@@ -989,7 +1011,8 @@ async fn execute_llm_batch(
             .created_at
             .saturating_duration_since(inner.epoch)
             .as_nanos();
-        heap.push(sc, share, created_ns, aged);
+        let deadline_ns = submission_deadline_ns(&sc, inner.epoch);
+        heap.push_with_deadline(sc, share, created_ns, aged, deadline_ns);
     }
 
     let mut rekeys = 0usize;
@@ -1007,26 +1030,31 @@ async fn execute_llm_batch(
         let cur_seq = inner.drf.mutation_seq();
         if !heap.is_empty() && rekeys < max_rekeys && cur_seq != seq_before {
             seq_before = cur_seq;
-            let cur_share = inner.drf.dominant_share_of(&sc.agent_name);
+            let cur_share = inner.drf.scheduling_score(&sc.agent_name);
             let cur_aged = Instant::now().saturating_duration_since(sc.created_at) >= aging_dur;
             if (cur_share - pushed_share).abs() > 1e-12 || cur_aged != pushed_aged {
-                heap.push(sc, cur_share, created_ns, cur_aged);
+                let deadline_ns = submission_deadline_ns(&sc, inner.epoch);
+                heap.push_with_deadline(sc, cur_share, created_ns, cur_aged, deadline_ns);
                 rekeys += 1;
                 continue;
             }
         }
 
-        dispatch_fifo_llm_item(inner, sc, deferred).await;
+        dispatch_fifo_llm_item(inner, sc).await;
     }
 }
 
-async fn dispatch_fifo_llm_item(
-    inner: &Arc<EngineInner>,
-    sc: SyscallEnvelope,
-    deferred: &mut DeferredAdmissions,
-) {
+fn submission_deadline_ns(sc: &SyscallEnvelope, epoch: Instant) -> u128 {
+    sc.time_limit
+        .and_then(|limit| sc.created_at.checked_add(limit))
+        .map_or(u128::MAX, |deadline| {
+            deadline.saturating_duration_since(epoch).as_nanos()
+        })
+}
+
+async fn dispatch_fifo_llm_item(inner: &Arc<EngineInner>, sc: SyscallEnvelope) {
     if !sc.is_cloud {
-        if let Some((sc, held)) = deferred.admit(inner, sc) {
+        if let Some((sc, held)) = inner.deferred.admit(inner, sc) {
             execute_admitted(inner, sc, held).await;
         }
         return;
@@ -1111,7 +1139,7 @@ async fn dispatch_fifo_llm_item(
         return;
     }
 
-    let Some((sc, held)) = deferred.admit(inner, sc) else {
+    let Some((sc, held)) = inner.deferred.admit(inner, sc) else {
         return;
     };
     let task_inner = Arc::clone(inner);
@@ -1127,37 +1155,18 @@ async fn dispatch_fifo_llm_item(
     });
 }
 
+/// Scheduler-owned pending requests. Once a request can be reconsidered,
+/// it goes back to its target queue so any available dispatcher can run it.
 #[derive(Default)]
-struct DeferredAdmissions {
-    parked: HashMap<tokio::task::Id, SyscallEnvelope>,
-    waiters: tokio::task::JoinSet<()>,
+struct SharedDeferredPool {
+    tickets: AtomicU64,
+    parked: Mutex<HashMap<u64, SyscallEnvelope>>,
 }
 
-impl DeferredAdmissions {
-    async fn next(
-        &mut self,
-        inner: &EngineInner,
-        rx: &flume::Receiver<SyscallEnvelope>,
-    ) -> Option<SyscallEnvelope> {
-        if self.parked.is_empty() {
-            return recv_or_shutdown(inner, rx).await;
-        }
-        if !inner.active.load(Ordering::Acquire) {
-            return None;
-        }
-        tokio::select! {
-            biased;
-            resumed = self.waiters.join_next_with_id() => {
-                let id = match resumed? { Ok((id, ())) => id, Err(error) => error.id() };
-                self.parked.remove(&id)
-            }
-            arrival = recv_or_shutdown(inner, rx) => arrival,
-        }
-    }
-
+impl SharedDeferredPool {
     /// A paused request owns neither DRF resources nor an execution slot while it waits.
     fn admit(
-        &mut self,
+        &self,
         inner: &Arc<EngineInner>,
         sc: SyscallEnvelope,
     ) -> Option<(SyscallEnvelope, ResourceVector)> {
@@ -1193,31 +1202,48 @@ impl DeferredAdmissions {
             finish_unexecuted(sc, 504, SchedulerError::AdmissionTimeout.to_string());
             return None;
         }
-        let waiter = inner.clone();
+        let ticket = self.tickets.fetch_add(1, Ordering::Relaxed);
         let agent = sc.agent_name.clone();
         let resources = sc.resources;
-        let task = self.waiters.spawn(async move {
+        let guard = {
+            let mut pending = self.parked.lock();
+            if !inner.active.load(Ordering::Acquire) {
+                cancel_envelope(sc);
+                return None;
+            }
+            pending.insert(ticket, sc);
+            WorkerGuard::new(&inner.in_flight_tasks, &inner.stop_mu, &inner.stop_cv)
+        };
+        let waiter = Arc::clone(inner);
+        tokio::spawn(async move {
+            let _guard = guard;
             waiter
                 .drf
                 .wait_until_admissible(&agent, resources, deadline, &waiter.active)
                 .await;
+            let mut pending = waiter.deferred.parked.lock();
+            if let Some(sc) = pending.remove(&ticket) {
+                if !waiter.active.load(Ordering::Acquire) {
+                    cancel_envelope(sc);
+                } else if Instant::now() >= deadline {
+                    finish_unexecuted(sc, 504, SchedulerError::AdmissionTimeout.to_string());
+                } else if let Err(error) = waiter.sender(sc.target).send(sc) {
+                    cancel_envelope(error.0);
+                }
+            }
         });
-        self.parked.insert(task.id(), sc);
         None
     }
-}
 
-impl Drop for DeferredAdmissions {
-    fn drop(&mut self) {
-        for (_, sc) in self.parked.drain() {
-            cancel_envelope(sc);
+    fn cancel_all(&self) {
+        for (_, envelope) in self.parked.lock().drain() {
+            cancel_envelope(envelope);
         }
     }
 }
 
 async fn run_serial_dispatcher(inner: Arc<EngineInner>, rx: flume::Receiver<SyscallEnvelope>) {
-    let mut deferred = DeferredAdmissions::default();
-    while let Some(mut sc) = deferred.next(&inner, &rx).await {
+    while let Some(mut sc) = recv_or_shutdown(&inner, &rx).await {
         if sc.target == SyscallTarget::Llm {
             match inner.policy {
                 SchedulerPolicy::Fifo { .. } if sc.is_cloud => inner.cloud_slot_notify.notify_one(),
@@ -1227,7 +1253,7 @@ async fn run_serial_dispatcher(inner: Arc<EngineInner>, rx: flume::Receiver<Sysc
                 _ => {}
             }
         }
-        if let Some((sc, held)) = deferred.admit(&inner, sc) {
+        if let Some((sc, held)) = inner.deferred.admit(&inner, sc) {
             execute_admitted(&inner, sc, held).await;
         }
     }
@@ -1261,8 +1287,8 @@ async fn execute_admitted(inner: &EngineInner, sc: SyscallEnvelope, req_vec: Res
                 resources: req_vec,
                 time_limit: sc.time_limit,
             };
-            if sc.is_cloud || sc.target == SyscallTarget::Tool {
-                // Cloud LLM calls and external tool syscalls may block on HTTP/IPC; offload from the async runtime workers.
+            if sc.is_cloud || sc.target != SyscallTarget::Llm {
+                // Blocking subsystem calls must not stall the async dispatchers.
                 let f = Arc::clone(f);
                 match tokio::task::spawn_blocking(move || f(info)).await {
                     Ok(out) => out,
@@ -1301,6 +1327,27 @@ async fn execute_admitted(inner: &EngineInner, sc: SyscallEnvelope, req_vec: Res
         req_vec,
         is_agent_quarantined(inner, &sc.agent_name),
     );
+
+    if matches!(inner.policy, SchedulerPolicy::Rr { .. })
+        && sc.target == SyscallTarget::Llm
+        && !sc.is_cloud
+        && outcome.status_code == 202
+        && !outcome.finished
+        && outcome.error.is_none()
+    {
+        // The reservation was released above. Use the tail of the same
+        // queue so a resumable call cannot monopolize the dispatcher.
+        if !inner.active.load(Ordering::Acquire) {
+            cancel_envelope(sc);
+        } else if sc.created_at.elapsed() >= inner.admission_timeout {
+            finish_unexecuted(sc, 504, SchedulerError::AdmissionTimeout.to_string());
+        } else if let Err(error) = inner.llm_tx.send(sc) {
+            cancel_envelope(error.0);
+        } else if !inner.active.load(Ordering::Acquire) {
+            drain_channel(&inner.llm_rx);
+        }
+        return;
+    }
 
     let status_code = outcome.status_code;
     let finished = outcome.finished;

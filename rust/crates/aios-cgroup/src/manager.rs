@@ -58,6 +58,9 @@ pub struct SpawnSpec {
     pub cwd: Option<PathBuf>,
     /// Whether stdin is piped back to the caller (the `Go`-gate byte).
     pub stdin_pipe: bool,
+    /// Kill the worker when the Linux launching thread exits. Enable only
+    /// when that thread is guaranteed to outlive the worker.
+    pub pdeathsig: bool,
     /// Append stdout to this log file (`None` = inherit).
     pub stdout_log: Option<PathBuf>,
     /// Append stderr to this log file (`None` with a stdout log = merged).
@@ -150,6 +153,16 @@ enum ManagerInner {
     Degraded(DegradedManager),
 }
 
+/// Startup policy for residual cgroups under a dedicated delegated root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OrphanPolicy {
+    /// Reject any pre-existing child cgroup.
+    #[default]
+    FailClosed,
+    /// Reap only child subtrees named `agent_<24 lowercase hexadecimal digits>`.
+    ReapAiosOrphans,
+}
+
 /// Unified agent/attempt resource-isolation manager.
 #[derive(Debug)]
 pub struct CgroupManager {
@@ -173,26 +186,55 @@ impl CgroupManager {
     /// [`CgroupError::DelegationInvalid`] when strict validation fails or an
     /// explicit root is passed on a non-Linux host.
     pub fn new(root: Option<PathBuf>, strict: bool) -> CgroupResult<Self> {
+        Self::new_with_policy(root, strict, OrphanPolicy::FailClosed)
+    }
+
+    /// Build a manager, optionally reaping AIOS-owned Linux cgroup subtrees.
+    ///
+    /// # Errors
+    /// See [`Self::new`]. A failed orphan cleanup is a validation failure.
+    pub fn new_with_policy(
+        root: Option<PathBuf>,
+        strict: bool,
+        orphan_policy: OrphanPolicy,
+    ) -> CgroupResult<Self> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = orphan_policy;
         #[cfg(target_os = "linux")]
         {
             match root {
-                Some(root) => match validate_delegated_root(&root, Path::new(LINUX_CGROUP_ROOT)) {
-                    Ok(canonical) => Ok(Self {
-                        inner: ManagerInner::Linux(LinuxManager::new(canonical)),
-                        strict,
-                    }),
-                    Err(message) if !strict => {
-                        tracing::warn!(%message, "delegated cgroup root rejected, degrading to process_group");
-                        Ok(Self {
-                            inner: ManagerInner::Degraded(DegradedManager::new(
-                                IsolationMode::ProcessGroup,
-                                Some(message),
-                            )),
+                Some(root) => {
+                    let prefix = Path::new(LINUX_CGROUP_ROOT);
+                    let validation = match orphan_policy {
+                        OrphanPolicy::FailClosed => {
+                            validate_delegated_root(&root, prefix).map_err(CgroupError::delegation)
+                        }
+                        OrphanPolicy::ReapAiosOrphans => {
+                            let canonical = validate_root_controls(&root, prefix)
+                                .map_err(CgroupError::delegation)?;
+                            crate::linux::cgroup_v2::reap_aios_orphans(&canonical)?;
+                            validate_delegated_root(&canonical, prefix)
+                                .map_err(CgroupError::delegation)
+                        }
+                    };
+                    match validation {
+                        Ok(canonical) => Ok(Self {
+                            inner: ManagerInner::Linux(LinuxManager::new(canonical)),
                             strict,
-                        })
+                        }),
+                        Err(error) if !strict => {
+                            tracing::warn!(%error, "delegated cgroup root rejected, degrading to process_group");
+                            Ok(Self {
+                                inner: ManagerInner::Degraded(DegradedManager::new(
+                                    IsolationMode::ProcessGroup,
+                                    Some(error.to_string()),
+                                )),
+                                strict,
+                            })
+                        }
+                        Err(error) => Err(error),
                     }
-                    Err(message) => Err(CgroupError::delegation(message)),
-                },
+                }
                 None if strict => Err(CgroupError::delegation(
                     "strict mode requires an explicit delegated cgroup root",
                 )),
@@ -769,6 +811,59 @@ impl DegradedManager {
     }
 }
 
+impl aios_proto::AgentFreezeHook for CgroupManager {
+    fn freeze_agent(
+        &self,
+        agent: &str,
+        timeout_ms: u64,
+    ) -> Result<aios_proto::FreezeTransition, String> {
+        self.set_agent_frozen(agent, true, timeout_ms)
+            .map_err(|error| error.to_string())
+    }
+
+    fn thaw_agent(
+        &self,
+        agent: &str,
+        timeout_ms: u64,
+    ) -> Result<aios_proto::FreezeTransition, String> {
+        self.set_agent_frozen(agent, false, timeout_ms)
+            .map_err(|error| error.to_string())
+    }
+
+    fn freeze_state(&self, agent: &str) -> aios_proto::FreezeState {
+        #[cfg(target_os = "linux")]
+        if let ManagerInner::Linux(manager) = &self.inner {
+            return manager.freeze_state(agent).unwrap_or_else(|error| {
+                aios_proto::FreezeState::Unsupported {
+                    reason: error.to_string(),
+                }
+            });
+        }
+        let _ = agent;
+        aios_proto::FreezeState::Unsupported {
+            reason: "no delegated cgroup v2 freezer is configured".to_owned(),
+        }
+    }
+}
+
+impl CgroupManager {
+    fn set_agent_frozen(
+        &self,
+        agent: &str,
+        frozen: bool,
+        timeout_ms: u64,
+    ) -> CgroupResult<aios_proto::FreezeTransition> {
+        #[cfg(target_os = "linux")]
+        if let ManagerInner::Linux(manager) = &self.inner {
+            return manager.set_frozen(agent, frozen, Duration::from_millis(timeout_ms));
+        }
+        let _ = (agent, frozen, timeout_ms);
+        Err(CgroupError::Unsupported(
+            "no delegated cgroup v2 freezer is configured".to_owned(),
+        ))
+    }
+}
+
 /// Validate a delegated cgroup v2 root (fail-closed) and return its canonical form.
 ///
 /// Checks, in order:
@@ -786,6 +881,27 @@ impl DegradedManager {
 /// Returns the human readable reason when the root is unusable.
 #[doc(hidden)]
 pub fn validate_delegated_root(root: &Path, required_prefix: &Path) -> Result<PathBuf, String> {
+    let canonical = validate_root_controls(root, required_prefix)?;
+    let mut residual: Vec<_> = child_cgroups(&canonical)
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .filter_map(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .collect();
+    if !residual.is_empty() {
+        residual.sort();
+        return Err(format!(
+            "{} has residual child cgroups from a previous run: {}",
+            canonical.display(),
+            residual.join(",")
+        ));
+    }
+    Ok(canonical)
+}
+
+fn validate_root_controls(root: &Path, required_prefix: &Path) -> Result<PathBuf, String> {
     let canonical = std::fs::canonicalize(root)
         .map_err(|error| format!("{} cannot be resolved: {error}", root.display()))?;
     let canonical_prefix = std::fs::canonicalize(required_prefix).map_err(|error| {
@@ -838,23 +954,23 @@ pub fn validate_delegated_root(root: &Path, required_prefix: &Path) -> Result<Pa
         ));
     }
 
-    let mut residual = Vec::new();
-    let entries = std::fs::read_dir(&canonical)
-        .map_err(|error| format!("{} cannot be listed: {error}", canonical.display()))?;
-    for entry in entries.flatten() {
-        if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
-            residual.push(entry.file_name().to_string_lossy().into_owned());
+    Ok(canonical)
+}
+
+pub(crate) fn child_cgroups(parent: &Path) -> CgroupResult<Vec<PathBuf>> {
+    let entries = std::fs::read_dir(parent).map_err(|error| CgroupError::io(parent, error))?;
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| CgroupError::io(parent, error))?;
+        let path = entry.path();
+        let kind = entry
+            .file_type()
+            .map_err(|error| CgroupError::io(&path, error))?;
+        if kind.is_dir() {
+            paths.push(path);
         }
     }
-    if !residual.is_empty() {
-        residual.sort();
-        return Err(format!(
-            "{} has residual child cgroups from a previous run: {}",
-            canonical.display(),
-            residual.join(",")
-        ));
-    }
-    Ok(canonical)
+    Ok(paths)
 }
 
 /// First-level agent directory name: `agent_<sha256(agent)[:24]>`.

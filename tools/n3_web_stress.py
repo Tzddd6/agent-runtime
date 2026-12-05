@@ -11,6 +11,7 @@ import json
 import math
 import os
 from pathlib import Path
+import socket
 import sys
 from threading import Lock
 import time
@@ -80,6 +81,8 @@ async def synchronized_requests(base_url, route, count, scans, *, payload=None, 
     wire = headers.encode("ascii") + b"\r\n" + body
     ready = asyncio.Event()
     launch_gate = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    address = (url.hostname, url.port)
     arrived = attempts = peak_attempts = sent = peak_sent = 0
     batch_start = 0.0
 
@@ -92,18 +95,22 @@ async def synchronized_requests(base_url, route, count, scans, *, payload=None, 
         start = time.perf_counter()
         attempts += 1
         peak_attempts = max(peak_attempts, attempts)
-        writer = None
+        connection = None
         error = sent_at = None
         raw = b""
         try:
             async with asyncio.timeout(TIMEOUT):
-                reader, writer = await asyncio.open_connection(url.hostname, url.port)
-                writer.write(wire)
+                connection = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                connection.setblocking(False)
+                await loop.sock_connect(connection, address)
+                await loop.sock_sendall(connection, wire)
                 sent_at = time.perf_counter()
                 sent += 1
                 peak_sent = max(peak_sent, sent)
-                await writer.drain()
-                raw = await reader.read()
+                chunks = []
+                while chunk := await loop.sock_recv(connection, 65_536):
+                    chunks.append(chunk)
+                raw = b"".join(chunks)
         except OSError as exc:
             error = type(exc).__name__
         finally:
@@ -111,8 +118,8 @@ async def synchronized_requests(base_url, route, count, scans, *, payload=None, 
             attempts -= 1
             if sent_at is not None:
                 sent -= 1
-            if writer is not None:
-                writer.close()
+            if connection is not None:
+                connection.close()
 
         return {
             "index": index, "status": None, "error": error,
@@ -140,7 +147,7 @@ async def synchronized_requests(base_url, route, count, scans, *, payload=None, 
             body_bytes = response.read()
             row["response_bytes"] = len(body_bytes)
             scans.check("responses", body_bytes)
-            if method == "POST" and response.status == 202:
+            if method == "POST" and response.status in (200, 202):
                 parsed = json.loads(body_bytes)
                 if not isinstance(parsed, dict):
                     raise ValueError("job admission response was not a JSON object")
@@ -149,7 +156,15 @@ async def synchronized_requests(base_url, route, count, scans, *, payload=None, 
                     row["job_id"] = identity
         except (OSError, ValueError, http.client.HTTPException) as exc:
             row["error"] = type(exc).__name__
-    successes = sorted(row["elapsed_ms"] for row in rows if row["status"] == 200 and row["error"] is None)
+    successes = [row for row in rows if row["status"] == 200 and row["error"] is None]
+
+    def percentiles(values):
+        ordered = sorted(values)
+        return {
+            label: ordered[math.ceil(p * len(ordered)) - 1] if ordered else None
+            for label, p in (("p50", 0.50), ("p95", 0.95), ("p99", 0.99))
+        }
+
     return {
         "method": method, "route": route, "sample_count": len(rows),
         "concurrency_requested": count, "peak_http_attempts": peak_attempts,
@@ -160,9 +175,12 @@ async def synchronized_requests(base_url, route, count, scans, *, payload=None, 
         "timeout_count": sum(row["timeout"] for row in rows),
         "error_count": sum(row["error"] is not None for row in rows),
         "percentile_method": "nearest rank ceil(p*n), HTTP 200 elapsed_ms from before TCP connect through response EOF",
-        "latency_http_200_ms": {
-            label: successes[math.ceil(p * len(successes)) - 1] if successes else None
-            for label, p in (("p50", 0.50), ("p95", 0.95), ("p99", 0.99))
+        "latency_http_200_ms": percentiles(row["elapsed_ms"] for row in successes),
+        "client_timing_breakdown_ms": {
+            "connect_through_write": percentiles(
+                row["elapsed_ms"] - row["after_write_ms"] for row in successes
+            ),
+            "after_write_through_eof": percentiles(row["after_write_ms"] for row in successes),
         },
         "samples": rows,
     }
@@ -233,6 +251,8 @@ def run_stress(target, args, result):
                     "prompt": "Phase 5 Track 4 synthetic order_service repair",
                     "model_budget": {"calls": 1, "output_tokens": 4096},
                 }
+                if args.target == "aiosd":
+                    payload["deterministic_stub"] = False
                 submissions = asyncio.run(
                     synchronized_requests(base_url, "/api/jobs", 10, scans, payload=payload, csrf=csrf)
                 )
@@ -241,7 +261,10 @@ def run_stress(target, args, result):
             finally:
                 fixture.release.set()
 
-            accepted = [row.get("job_id") for row in submissions["samples"] if row["status"] == 202]
+            admitted_status = 200 if args.target == "aiosd" else 202
+            accepted = [
+                row.get("job_id") for row in submissions["samples"] if row["status"] == admitted_status
+            ]
             if len(accepted) == 1 and accepted[0]:
                 job_path = "/api/jobs/" + accepted[0]
 
@@ -294,7 +317,10 @@ def run_stress(target, args, result):
                     receipt["idle_select_status"] = profile("select", {"id": after_id})[0]
 
                     def is_visible():
-                        return status().get("model") == after_id
+                        model = status().get("model")
+                        if args.target == "aiosd":
+                            return isinstance(model, dict) and model.get("profile_id") == after_id
+                        return model == after_id
 
                     receipt["status_visible"] = bool(wait_for(is_visible, seconds=2))
                     receipt["visibility_ms"] = elapsed_ms(start)
@@ -323,6 +349,7 @@ def evaluate(result, target):
     actual = result.get("synthetic_marker_leaks", {})
     switches = result["profile_switches"]
     submits = result.get("submit_batch", {})
+    expected_submit_statuses = {"200": 1, "409": 9} if target == "aiosd" else {"202": 1, "400": 9}
     gates = {
         "read_160_all_200": first.get("http_200") == 160,
         "read_1000_recorded": len(reads) == 2 and reads[1]["sample_count"] == 1000,
@@ -330,8 +357,8 @@ def evaluate(result, target):
             batch["peak_http_attempts"] == batch["concurrency_requested"] for batch in reads
         ),
         "rust_read_160_p95_at_most_5ms": None if target == "python" else p95 is not None and p95 <= READ_LIMIT_MS,
-        "submit_exactly_one_202_nine_400": (
-            submits.get("status_counts") == {"202": 1, "400": 9}
+        "submit_exactly_one_admitted_nine_rejected": (
+            submits.get("status_counts") == expected_submit_statuses
             and submits.get("error_count") == 0
             and submits.get("peak_http_attempts") == 10
             and result.get("submit_fixture_entered") is True
@@ -363,6 +390,16 @@ def main():
     # The independent scorer of a standalone Rust process only needs the
     # Python reference verifier; the Facade arm must load the native extension.
     os.environ["AIOS_BACKEND"] = "rust" if args.target == "facade" else "python"
+    if args.target == "aiosd":
+        if args.cgroup_root is None:
+            parser.error("standalone engineering stress requires --cgroup-root")
+        # Exercise exactly one live job against a local, bounded model fixture.
+        os.environ.update(
+            AIOS_ENGINEERING_ROOT=str(PROJECT_ROOT),
+            AIOS_ENGINEERING_PYTHON=sys.executable,
+            AIOS_ENGINEERING_ONLINE="1",
+            AIOS_MAX_CONCURRENT_JOBS="1",
+        )
     out = (args.out or PROJECT_ROOT / "reports" / f"n3_web_stress-{args.target}").resolve()
     out.mkdir(parents=True, exist_ok=True)
     report = out / "n3_web_stress.json"
@@ -372,7 +409,7 @@ def main():
     result = {
         "target_requested": args.target,
         "scope": "python-reference" if args.target == "python" else "native-candidate",
-        "model_source": "loopback-synthetic-chat-completions-sse",
+        "model_source": "loopback-synthetic-chat-completions",
         "paid_calls": 0,
         "read_batches": [], "profile_switches": [], "request_timeout_seconds": TIMEOUT,
         "read_p95_limit_ms": READ_LIMIT_MS,

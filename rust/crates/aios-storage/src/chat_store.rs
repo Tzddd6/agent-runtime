@@ -93,7 +93,7 @@ impl ChatStore {
         if chat["id"] != key
             || !chat["title"].is_string()
             || !chat["updated"].is_number()
-            || !chat["turns"].as_array().is_some_and(|v| v.len() <= 100)
+            || chat["turns"].as_array().is_none_or(|v| v.len() > 100)
         {
             return Err(invalid("会话记录无效"));
         }

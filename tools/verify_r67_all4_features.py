@@ -6,6 +6,7 @@ import argparse
 import http.client
 import io
 import json
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -149,6 +150,8 @@ def main() -> int:
             "AIOS_ENGINEERING_ROOT": str(source_root),
             "AIOS_WORKER_BIN": str(worker_bin),
         }
+        if os.environ.get("AIOS_PROJECT_ZIP_ALLOW_LANDLOCK_ENOSYS") == "1":
+            env["AIOS_PROJECT_ZIP_ALLOW_LANDLOCK_ENOSYS"] = "1"
         proc = subprocess.Popen(
             [str(aiosd_bin), "--port", str(port), "--data-dir", str(data_dir), "--cgroup-root", str(cg_root)],
             env=env,

@@ -3,7 +3,7 @@
 #
 # Order: FILES.sha256 -> vendor-locked copy -> offline locked build/test -> ABI and binaries -> delegated
 # cgroup v2 regression (116 tests, zero skipped) + test_linux_hardening.py -> a second fresh delegated unit
-# running validate_linux.py -> a third fresh unit with the standalone chat and engineering smoke -> version-bound summary.
+# running validate_linux.py -> a third fresh unit with native smoke, stress, and contract gates -> version-bound summary.
 # No step can be skipped; "=== AIOS_PROJ3_RUST_ACCEPTANCE_PASSED ===" is printed only when every step passed.
 #
 # Exit 0 passed; 1 a step failed; 2 usage; 4 precondition failure (missing tool, dirty tree, no version binding).
@@ -17,8 +17,10 @@ PYTHON="${AIOS_PYTHON:-python3}"
 MANIFEST=""
 MANIFEST_SHA=""
 ALLOW_DIRTY=0
+ALLOW_LANDLOCK_ENOSYS=0
 EXPECT_TESTS=116
-STATIC_GATES=0
+STATIC_GATES=1
+RELEASE_SOAK=0
 KEEP_WORKDIR=0
 HARDENING_ROUNDS=""
 HARDENING_ROUNDS_SET=0
@@ -39,7 +41,8 @@ usage() {
   cat <<'USAGE'
 Usage: FINAL_CHECK_RUST.sh --evidence-dir DIR [--root DIR] [--repo DIR] [--python BIN] [--manifest FILE]
                             [--manifest-sha256 HEX] [--allow-dirty] [--expect-tests N] [--static-gates]
-                            [--hardening-rounds N] [--require-cargo-test REGEX]... [--evidence STAGE=FILE]...
+                            [--allow-landlock-enosys]
+                            [--hardening-rounds N | --release-soak] [--require-cargo-test REGEX]... [--evidence STAGE=FILE]...
                             [--keep-workdir]
 
   --evidence-dir DIR        where every log and JSON is written (required)
@@ -49,9 +52,11 @@ Usage: FINAL_CHECK_RUST.sh --evidence-dir DIR [--root DIR] [--repo DIR] [--pytho
   --manifest FILE           integrity manifest (default: <root>/FILES.sha256)
   --manifest-sha256 HEX     pin the expected manifest digest (published out of band)
   --allow-dirty             accept a dirty working tree (recorded in the summary)
+  --allow-landlock-enosys   accept only openEuler 24.03 Landlock ENOSYS and record degradation
   --expect-tests N          minimum number of regression tests, all must pass with none skipped (default 116)
-  --static-gates            also run cargo fmt --check and cargo clippy -D warnings before the build
-  --hardening-rounds N      chaos rounds for test_linux_hardening.py (default: the tool's own 600)
+  --static-gates            run cargo fmt --check and locked offline cargo clippy -D warnings (default)
+  --hardening-rounds N      development chaos rounds for test_linux_hardening.py (default 60)
+  --release-soak            require 600 chaos rounds for release evidence
   --require-cargo-test RX   a cargo test whose name matches RX must be reported "... ok" (repeatable)
   --evidence STAGE=FILE     attach externally produced evidence for N3, N5, N6 or N7 (never replaces a step)
   --keep-workdir            keep the temporary copy used for the build and tests
@@ -67,8 +72,10 @@ while [ $# -gt 0 ]; do
     --manifest) [ $# -ge 2 ] || { usage >&2; exit 2; }; MANIFEST="$2"; shift 2 ;;
     --manifest-sha256) [ $# -ge 2 ] || { usage >&2; exit 2; }; MANIFEST_SHA="$2"; shift 2 ;;
     --allow-dirty) ALLOW_DIRTY=1; shift ;;
+    --allow-landlock-enosys) ALLOW_LANDLOCK_ENOSYS=1; shift ;;
     --expect-tests) [ $# -ge 2 ] || { usage >&2; exit 2; }; EXPECT_TESTS="$2"; shift 2 ;;
     --static-gates) STATIC_GATES=1; shift ;;
+    --release-soak) RELEASE_SOAK=1; shift ;;
     --hardening-rounds) [ $# -ge 2 ] || { usage >&2; exit 2; }; HARDENING_ROUNDS="$2"; HARDENING_ROUNDS_SET=1; shift 2 ;;
     --require-cargo-test) [ $# -ge 2 ] || { usage >&2; exit 2; }; REQUIRE_CARGO+=("$2"); shift 2 ;;
     --evidence)
@@ -83,6 +90,11 @@ done
 [ -n "$EVIDENCE" ] || { echo "USAGE --evidence-dir is required" >&2; usage >&2; exit 2; }
 printf '%s' "$EXPECT_TESTS" | grep -Eq '^[0-9]+$' || { echo "USAGE --expect-tests must be an integer" >&2; exit 2; }
 [ "$HARDENING_ROUNDS_SET" -eq 0 ] || printf '%s' "$HARDENING_ROUNDS" | grep -Eq '^[0-9]+$' || { echo "USAGE --hardening-rounds must be an integer" >&2; exit 2; }
+if [ "$RELEASE_SOAK" -eq 1 ]; then
+  [ "$HARDENING_ROUNDS_SET" -eq 0 ] || [ "$HARDENING_ROUNDS" = 600 ] || { echo "USAGE --release-soak requires 600 chaos rounds" >&2; exit 2; }
+  HARDENING_ROUNDS=600
+fi
+HARDENING_ROUNDS="${HARDENING_ROUNDS:-60}"
 
 precondition_failed() { echo "PRECONDITION_FAILED $*" >&2; exit 4; }
 
@@ -161,7 +173,7 @@ fi
 if [ -d "$EVIDENCE" ] && [ -n "$(ls -A "$EVIDENCE" 2>/dev/null)" ]; then
   precondition_failed "EVIDENCE_DIR_NOT_EMPTY $EVIDENCE already holds files; the evidence of one run must never mix with another (choose a new directory)"
 fi
-mkdir -p "$EVIDENCE/logs" "$EVIDENCE/N0" "$EVIDENCE/N1" "$EVIDENCE/N2" "$EVIDENCE/N4" "$EVIDENCE/N7" || precondition_failed "cannot create evidence dir $EVIDENCE"
+mkdir -p "$EVIDENCE/logs" "$EVIDENCE/N0" "$EVIDENCE/N1" "$EVIDENCE/N2" "$EVIDENCE/N3" "$EVIDENCE/N4" "$EVIDENCE/N5" "$EVIDENCE/N6" "$EVIDENCE/N7" || precondition_failed "cannot create evidence dir $EVIDENCE"
 EVIDENCE="$(cd "$EVIDENCE" && pwd)"
 STEPS_FILE="$EVIDENCE/steps.jsonl"
 : > "$STEPS_FILE"
@@ -242,6 +254,7 @@ steps = [json.loads(line) for line in Path(steps_file).read_text(encoding="utf-8
 fp_path, fp = evidence + "/N0/nuc_env_fingerprint.json", load(evidence + "/N0/nuc_env_fingerprint.json")
 verify = load(evidence + "/N1/verify_tree.json") or {}
 build = load(evidence + "/N1/build_manifest.json") or {}
+kernel_gates = load(evidence + "/N2/phase2_kernel_gates.json") or {}
 attached = {}
 for line in Path(evidence + "/_attached.tsv").read_text(encoding="utf-8").splitlines():
     if "\t" in line:
@@ -250,28 +263,44 @@ for line in Path(evidence + "/_attached.tsv").read_text(encoding="utf-8").splitl
         commit = (data.get("git_commit") or (data.get("git") or {}).get("git_commit")) if isinstance(data, dict) else None
         attached[stage] = {"path": path, "sha256": sha(path), "status": "attached",
                            "binding": "commit" if commit == fields["git_commit"] else "unbound"}
-produced = {"N0": fp_path, "N1": evidence + "/N1/build_manifest.json", "N2": evidence + "/N2/n2_linux_hardening.json",
-            "N4": evidence + "/N4/native_smoke_summary.json", "N7": evidence + "/N7/final_summary.json"}
-related = {"N1": ["N1/verify_tree.json"], "N2": ["N2/delegated_unittest.log", "N2/validate_linux.json"],
-           "N7": ["steps.jsonl"]}
+produced = {
+    "N0": fp_path,
+    "N1": evidence + "/N1/build_manifest.json",
+    "N2": evidence + "/N2/n2_linux_hardening.json",
+    "N3": evidence + "/N3/n3_web_stress.json",
+    "N4": evidence + "/N4/native_smoke_summary.json",
+    "N5": evidence + "/N5/r67_features.json",
+    "N6": evidence + "/N6/wal_crash_recovery.json",
+    "N7": evidence + "/N7/final_summary.json",
+}
+related = {
+    "N1": ["N1/verify_tree.json"],
+    "N2": ["N2/delegated_unittest.log", "N2/validate_linux.json",
+           "N2/phase2_kernel_gates.json", "N2/phase3_metrics.json", "N2/zip_namespace_probe.json"],
+    "N6": ["N6/sdk-contract/matrix.json"],
+    "N7": ["steps.jsonl"],
+}
 stages = {}
-for stage in ("N0", "N1", "N2", "N3", "N4", "N5", "N6", "N7"):
+for stage, path in produced.items():
     if stage in attached:
         stages[stage] = attached[stage]
-    elif stage in produced:
-        exists = Path(produced[stage]).is_file()
-        stages[stage] = {"path": produced[stage], "sha256": sha(produced[stage]) if stage != "N7" and exists else None,
-                         "status": "produced" if exists else "not_produced", "binding": fields["binding_source"],
-                         "related": related.get(stage, [])}
     else:
-        stages[stage] = {"path": None, "sha256": None, "status": "not_provided", "binding": None}
+        exists = stage == "N7" or Path(path).is_file()
+        stages[stage] = {"path": path, "sha256": sha(path) if stage != "N7" and exists else None,
+                         "status": "produced" if exists else "not_produced", "binding": fields["binding_source"],
+                         "related": [item for item in related.get(stage, []) if (Path(evidence) / item).is_file()]}
 summary = {
     "schema": "aios.final_check_rust.v1", "overall": fields["overall"], "failed_step": fields["failed_step"] or None,
     "failed_reason": fields["failed_reason"] or None,
+    "capability_profile": kernel_gates.get("capability_profile"),
+    "degraded_capabilities": kernel_gates.get("degraded_capabilities", []),
+    "landlock_abi": kernel_gates.get("gates", {}).get("landlock_abi"),
+    "zip_namespace_probe": load(evidence + "/N2/zip_namespace_probe.json"),
     "git": {"git_commit": fields["git_commit"], "git_branch": fields["git_branch"],
             "git_dirty": fields["git_dirty"] == "true", "binding_source": fields["binding_source"]},
     "hardware_fingerprint": {"path": fp_path, "sha256": sha(fp_path),
                              **{key: (fp or {}).get(key) for key in ("hostname", "user", "uid")},
+                             "os_release": (fp or {}).get("os_release"),
                              "kernel_release": ((fp or {}).get("kernel") or {}).get("release"),
                              "cpu_model_name": ((fp or {}).get("cpu") or {}).get("model_name"),
                              "logical_cpus": ((fp or {}).get("cpu") or {}).get("logical_cpus"),
@@ -347,15 +376,17 @@ if [ "$STATIC_GATES" -eq 1 ]; then
   run 02a_cargo_fmt "cargo fmt --all -- --check" -- cargo_run cargo fmt --all -- --check \
     || fail_step "cargo fmt --check failed"
   pass_step
-  run 02b_cargo_clippy "cargo clippy --workspace --all-targets --all-features -- -D warnings" -- \
-    cargo_run cargo clippy --workspace --all-targets --all-features -- -D warnings \
+  run 02b_cargo_clippy "cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings" -- \
+    cargo_run cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings \
     || fail_step "cargo clippy failed"
   pass_step
 fi
 
 # === 03/04 offline locked build and tests ===================================================================================
+# Build the Python cdylib as an extension so its POSIX symbols are resolved
+# by the importing interpreter instead of requiring a system libpython.
 run 03_offline_build "cargo build --workspace --release --offline --locked (empty CARGO_HOME)" -- \
-  cargo_run cargo build --workspace --release --offline --locked \
+  cargo_run env PYO3_BUILD_EXTENSION_MODULE=1 cargo build --workspace --release --offline --locked \
   || fail_step "offline locked release build failed"
 pass_step
 if ! run 04_offline_test "cargo test --workspace --offline --locked (empty CARGO_HOME)" -- \
@@ -391,11 +422,18 @@ PYABI
 then
   fail_step "ABI check failed; see $STEP_LOG and N1/build_manifest.json"
 fi
-PY_MODULE="$WORK_DIR/rust/target/release/aios-python"
-mkdir -p "$PY_MODULE" && cp "$WORK_DIR/rust/target/release/lib_aios_native.so" "$PY_MODULE/_aios_native.so" \
-  || fail_step "cannot stage the built native Python extension"
-if ! PYTHONPATH="$PY_MODULE" "$PYTHON" -B -c 'import _aios_native; print(_aios_native.NATIVE_API_VERSION)' >> "$STEP_LOG" 2>&1; then
-  fail_step "the selected interpreter cannot import the built extension"
+GATE_VENV="$WORK_DIR/rust/target/release/aios-gate-venv"
+env -u PYTHONPATH "$PYTHON" -B -m venv --without-pip "$GATE_VENV" >> "$STEP_LOG" 2>&1 \
+  || fail_step "cannot create the private offline Python environment"
+GATE_PYTHON="$GATE_VENV/bin/python"
+GATE_SITE="$(env -u PYTHONPATH "$GATE_PYTHON" -B -c 'import sysconfig; print(sysconfig.get_path("platlib"))')" \
+  || fail_step "cannot locate the private Python site-packages"
+# Evaluator and SDK subprocesses scrub PYTHONPATH. Install the just-built
+# extension privately so they load the same binary as the outer suite.
+cp "$WORK_DIR/rust/target/release/lib_aios_native.so" "$GATE_SITE/_aios_native.so" \
+  || fail_step "cannot install the built extension in the private environment"
+if ! env -u PYTHONPATH "$GATE_PYTHON" -B -c 'import _aios_native; assert _aios_native.NATIVE_API_VERSION == 1; print(_aios_native.__file__)' >> "$STEP_LOG" 2>&1; then
+  fail_step "the private interpreter cannot import the built extension"
 fi
 end_step pass 0
 
@@ -411,7 +449,7 @@ mkdir -p "${CG_ROOT}/aios_self" "${CG_ROOT}/workers" || { echo "DELEGATION_FAILE
 echo $$ > "${CG_ROOT}/aios_self/cgroup.procs" || { echo "DELEGATION_FAILED cannot join aios_self"; exit 91; }
 echo "+cpu +memory +pids" > "${CG_ROOT}/cgroup.subtree_control" || true
 echo "+cpu +memory +pids" > "${CG_ROOT}/workers/cgroup.subtree_control" || { echo "DELEGATION_FAILED cpu/memory/pids not delegated"; exit 92; }
-export PYTHONPATH="$PROJ/rust/target/release/aios-python"
+unset PYTHONPATH
 export AIOS_WORKER_BIN="$PROJ/rust/target/release/aios-worker"
 export AIOS_MODEL_SERVICE_BIN="$PROJ/rust/target/release/aios-model-service"
 export AIOS_BACKEND=rust
@@ -429,7 +467,8 @@ SCRIPT
 UNIT_LOG="$EVIDENCE/N2/delegated_unit.log"
 if ! run 06_delegated_regression "Delegated cgroup v2: regression suite + test_linux_hardening.py" -- \
      systemd-run --user --wait --pipe --collect -p Delegate=yes -p CPUQuota=200% -p MemoryMax=2G -p MemorySwapMax=0 -p TasksMax=320 \
-     /bin/bash "$WORK_DIR/_run_delegated_rust.sh" "$PYTHON" "$WORK_DIR" "$EVIDENCE/N2" ${HARDENING_ROUNDS:+--chaos-rounds "$HARDENING_ROUNDS"}; then
+     --setenv="AIOS_PROJECT_ZIP_ALLOW_LANDLOCK_ENOSYS=$ALLOW_LANDLOCK_ENOSYS" \
+     /bin/bash "$WORK_DIR/_run_delegated_rust.sh" "$GATE_PYTHON" "$WORK_DIR" "$EVIDENCE/N2" ${HARDENING_ROUNDS:+--chaos-rounds "$HARDENING_ROUNDS"}; then
   fail_step "delegated unit failed: $(grep -E 'DELEGATION_FAILED|ORPHAN_CGROUPS|FAILED|Error|error:' "$STEP_LOG" | head -n 3 | tr '\n' ';')"
 fi
 UNIT_LOG="$STEP_LOG"
@@ -448,7 +487,7 @@ fi
 HARD="$EVIDENCE/N2/n2_linux_hardening.json"
 [ -f "$HARD" ] || fail_step "test_linux_hardening.py wrote no report"
 [ "$(jget "$HARD" status)" = passed ] || fail_step "test_linux_hardening.py status=$(jget "$HARD" status) reason=$(jget "$HARD" precondition.detail)"
-if ! "$PYTHON" -B - "$HARD" <<'PYHARD' >> "$STEP_LOG" 2>&1
+if ! "$PYTHON" -B - "$HARD" "$HARDENING_ROUNDS" <<'PYHARD' >> "$STEP_LOG" 2>&1
 import json, sys
 from pathlib import Path, PurePosixPath
 report = json.loads(Path(sys.argv[1]).read_text())
@@ -460,6 +499,8 @@ if report["sections"]["fork_bomb"]["slice"]["mode"] != "cgroup_v2_enforced":
     sys.exit("PID quota was not kernel-enforced")
 if report["failures"] or not report["assertions"] or any(item["ok"] is not True for item in report["assertions"]):
     sys.exit("hardening assertions failed or are missing")
+if report["sections"]["chaos"]["rounds"] != int(sys.argv[2]):
+    sys.exit("hardening chaos evidence reports fewer rounds than requested")
 PYHARD
 then
   fail_step "hardening report is missing sections or has failed cgroup assertions"
@@ -471,7 +512,7 @@ cat > "$WORK_DIR/_run_validate_rust.sh" <<'SCRIPT'
 #!/usr/bin/env bash
 set -uo pipefail
 PY="$1"; PROJ="$2"
-export PYTHONPATH="$PROJ/rust/target/release/aios-python"
+unset PYTHONPATH
 export AIOS_WORKER_BIN="$PROJ/rust/target/release/aios-worker"
 export AIOS_MODEL_SERVICE_BIN="$PROJ/rust/target/release/aios-model-service"
 export AIOS_BACKEND=rust
@@ -479,7 +520,9 @@ cd "$PROJ" || exit 93
 exec "$PY" -B tools/validate_linux.py
 SCRIPT
 if ! run 07_delegated_validate "Fresh delegated unit: tools/validate_linux.py" -- \
-     systemd-run --user --wait --pipe --collect -p Delegate=yes /bin/bash "$WORK_DIR/_run_validate_rust.sh" "$PYTHON" "$WORK_DIR"; then
+     systemd-run --user --wait --pipe --collect -p Delegate=yes \
+     --setenv="AIOS_PROJECT_ZIP_ALLOW_LANDLOCK_ENOSYS=$ALLOW_LANDLOCK_ENOSYS" \
+     /bin/bash "$WORK_DIR/_run_validate_rust.sh" "$GATE_PYTHON" "$WORK_DIR"; then
   fail_step "validate_linux.py failed in its delegated unit"
 fi
 LATEST="$WORK_DIR/reports/linux-validation-latest.json"
@@ -498,6 +541,8 @@ cat > "$WORK_DIR/_run_native_smoke.sh" <<'SCRIPT'
 #!/usr/bin/env bash
 set -uo pipefail
 PY="$1"; PROJ="$2"; OUT="$3"
+LANDLOCK_ARGS=()
+if [ "$4" -eq 1 ]; then LANDLOCK_ARGS+=(--allow-landlock-enosys); fi
 # Normally derived from the unit's own cgroup; a launcher that already knows the delegated root may pass it.
 if [ -n "${AIOS_DELEGATED_CGROUP_ROOT:-}" ]; then CG_ROOT="$AIOS_DELEGATED_CGROUP_ROOT"
 else CG_REL="$(awk -F: '$1=="0"{print $3}' /proc/self/cgroup)"; CG_ROOT="/sys/fs/cgroup${CG_REL}"; fi
@@ -505,7 +550,7 @@ mkdir -p "${CG_ROOT}/aios_self" "${CG_ROOT}/workers" || { echo "DELEGATION_FAILE
 echo $$ > "${CG_ROOT}/aios_self/cgroup.procs" || { echo "DELEGATION_FAILED cannot join aios_self"; exit 91; }
 echo "+cpu +memory +pids" > "${CG_ROOT}/cgroup.subtree_control" || true
 echo "+cpu +memory +pids" > "${CG_ROOT}/workers/cgroup.subtree_control" || { echo "DELEGATION_FAILED cpu/memory/pids not delegated"; exit 92; }
-export PYTHONPATH="$PROJ/rust/target/release/aios-python"
+unset PYTHONPATH
 export AIOS_WORKER_BIN="$PROJ/rust/target/release/aios-worker"
 export AIOS_MODEL_SERVICE_BIN="$PROJ/rust/target/release/aios-model-service"
 cd "$PROJ" || exit 93
@@ -513,8 +558,81 @@ AIOS_D="$PROJ/rust/target/release/aiosd"
 "$PY" -B tools/validate_native_chat.py "$AIOS_D" > "${OUT%/*}/delegate-native-chat.json" || exit 94
 "$PY" -B tools/validate_native_engineering.py --binary "$AIOS_D" --python "$PY" \
     --cgroup-root "${CG_ROOT}/workers" > "${OUT%/*}/delegate-native-engineering.json" || exit 95
+EVIDENCE="$(dirname "$(dirname "$OUT")")"
+WORKER="$PROJ/rust/target/release/aios-worker"
+MODEL="$PROJ/rust/target/release/aios-model-service"
+ROOT_V2="${CG_ROOT}/workers"
+"$PY" -B tools/measure_phase3_metrics.py --strict --backend rust --worker-bin "$WORKER" \
+    --cgroup-root "$ROOT_V2" --out "$EVIDENCE/N2/phase3_metrics.json" || exit 97
+"$PY" -B tools/verify_phase2_kernel_gates.py --cgroup-root "$ROOT_V2" \
+    --out "$EVIDENCE/N2/phase2_kernel_gates.json" "${LANDLOCK_ARGS[@]}" || exit 98
+"$PY" -B - "$EVIDENCE/N2" "$ROOT_V2" "$PROJ" <<'PYZIP' || exit 104
+import json, os, subprocess, sys
+from pathlib import Path
+
+evidence, cgroup, source = map(Path, sys.argv[1:])
+phase2 = json.loads((evidence / "phase2_kernel_gates.json").read_text())
+if "landlock_abi" not in phase2["degraded_capabilities"]:
+    raise SystemExit(0)
+targets = [
+    path for path in (source / "rust/target/debug/deps").glob("executor_native-*")
+    if path.is_file() and os.access(path, os.X_OK)
+]
+if len(targets) != 1:
+    raise SystemExit("expected exactly one offline-built ZIP sandbox probe test binary")
+scope = cgroup / "zip_namespace_probe"
+scope.mkdir()
+try:
+    (scope / "cgroup.subtree_control").write_text("+cpu +memory +pids\n")
+    result = subprocess.run(
+        [str(targets[0]), "audited_zip_sandbox_denies_host_files_and_tcp", "--exact", "--nocapture"],
+        env={**os.environ, "AIOS_TEST_ZIP_SANDBOX_CGROUP_ROOT": str(scope),
+             "AIOS_TEST_PYTHON": sys.executable},
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60,
+    )
+    (evidence / "zip_namespace_probe.log").write_text(result.stdout)
+    result.check_returncode()
+    prefix = "AIOS_ZIP_SANDBOX_PROBE "
+    rows = [json.loads(line.removeprefix(prefix)) for line in result.stdout.splitlines()
+            if line.startswith(prefix)]
+    if len(rows) != 1 or any(rows[0].get(name) is not True for name in (
+        "zip_unpacked_test_passed", "isolated_filesystem_and_tcp_probes_passed", "worker_reclaimed"
+    )):
+        raise SystemExit("ZIP namespace probe did not produce enforcement evidence")
+    (evidence / "zip_namespace_probe.json").write_text(json.dumps(rows[0], indent=2) + "\n")
+finally:
+    scope.rmdir()
+PYZIP
+"$PY" -B tools/verify_r67_all4_features.py --aiosd "$AIOS_D" --worker "$WORKER" \
+    --source-root "$PROJ" --python "$PY" --cgroup-root "$ROOT_V2" \
+    --output "$EVIDENCE/N5/r67_features.json" || exit 99
+"$PY" -B tools/verify_wal_crash_recovery.py --source-root "$PROJ" --aiosd "$AIOS_D" \
+    --worker "$WORKER" --model-service "$MODEL" --python "$PY" --cgroup-root "$ROOT_V2" \
+    --out "$EVIDENCE/N6/wal_crash_recovery.json" || exit 100
+"$PY" -B tools/phase8_sdk/verify_sdk_contract.py --require-final \
+    --aiosd "$AIOS_D" --cgroup-root "$ROOT_V2" --out "$EVIDENCE/N6/sdk-contract" || exit 102
+N3_EXIT=0
+"$PY" -B tools/n3_web_stress.py --target aiosd --aiosd "$AIOS_D" \
+    --cgroup-root "$ROOT_V2" --out "$EVIDENCE/N3" || N3_EXIT=$?
 LEFT="$(find "${CG_ROOT}/workers" -mindepth 1 -maxdepth 1 -type d)"
 [ -z "$LEFT" ] || { printf 'ORPHAN_CGROUPS %s\n' "$LEFT"; exit 96; }
+[ "$N3_EXIT" -eq 0 ] || exit 101
+
+"$PY" -B - "$EVIDENCE" <<'PYGATES' || exit 103
+import json, sys
+from pathlib import Path
+evidence = Path(sys.argv[1])
+for name, key, expected in (
+    ("N2/phase3_metrics.json", "status", "passed"),
+    ("N2/phase2_kernel_gates.json", "accepted", True),
+    ("N5/r67_features.json", "ok", True),
+    ("N6/wal_crash_recovery.json", "passed", True),
+    ("N3/n3_web_stress.json", "passed", True),
+):
+    report = json.loads((evidence / name).read_text())
+    if report.get(key) != expected:
+        sys.exit(f"unverified release gate {name}: {report.get(key)!r}")
+PYGATES
 "$PY" -B - "$OUT" <<'PYSMOKE'
 import json, sys
 from pathlib import Path
@@ -531,7 +649,12 @@ out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding
 PYSMOKE
 SCRIPT
 if ! run 08_standalone_smoke "Fresh delegated unit: standalone chat and engineering recovery" -- \
-     systemd-run --user --wait --pipe --collect -p Delegate=yes /bin/bash "$WORK_DIR/_run_native_smoke.sh" "$PYTHON" "$WORK_DIR" "$EVIDENCE/N4/native_smoke_summary.json"; then
+     systemd-run --user --wait --pipe --collect -p Delegate=yes \
+     --setenv="AIOS_PROJECT_ZIP_ALLOW_LANDLOCK_ENOSYS=$ALLOW_LANDLOCK_ENOSYS" \
+     /bin/bash "$WORK_DIR/_run_native_smoke.sh" "$GATE_PYTHON" "$WORK_DIR" "$EVIDENCE/N4/native_smoke_summary.json" "$ALLOW_LANDLOCK_ENOSYS"; then
+  if [ -f "$EVIDENCE/N3/n3_web_stress.json" ] && [ "$(jget "$EVIDENCE/N3/n3_web_stress.json" passed)" = false ]; then
+    fail_step "N3 web stress failed; see N3/n3_web_stress.json"
+  fi
   fail_step "standalone chat or engineering recovery failed"
 fi
 [ "$(jget "$EVIDENCE/N4/native_smoke_summary.json" status)" = passed ] || fail_step "standalone smoke report missing or unsuccessful"

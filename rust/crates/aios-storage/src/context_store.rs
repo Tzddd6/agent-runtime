@@ -1,6 +1,8 @@
 //! Content-addressed JSON objects, ACLs and holder leases.
 
-use aios_proto::{budget_view, display_json, sha256_hex, BudgetView};
+#[cfg(target_os = "linux")]
+use crate::shared_arena::SharedArena;
+use aios_proto::{budget_view, display_json, sha256_hex, structural_budget_view, BudgetView};
 use bytes::Bytes;
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use rusqlite::{params, Connection};
@@ -14,6 +16,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
 
 const LIMIT: usize = 16 * 1024 * 1024;
+const MAX_CACHE_ENTRIES: usize = 1024;
+const MAX_CACHE_BYTES: usize = 24 * 1024 * 1024;
 const UPSERT: &str = "INSERT OR REPLACE INTO objects(id, metadata, acl) VALUES(?,?,?)";
 
 #[derive(Debug)]
@@ -79,6 +83,8 @@ impl Record {
 
 struct CachedObject {
     data: Arc<Bytes>,
+    #[cfg(target_os = "linux")]
+    arena: std::sync::Weak<SharedArena>,
     latest: u64,
     previous: Option<u64>,
 }
@@ -86,6 +92,7 @@ struct CachedObject {
 #[derive(Default)]
 struct Cache {
     entries: HashMap<String, CachedObject>,
+    bytes: usize,
     sequence: u64,
 }
 
@@ -99,26 +106,31 @@ impl Cache {
     }
 
     fn insert(&mut self, id: &str, data: Arc<Bytes>, capacity: usize) {
-        if capacity == 0 || self.get(id).is_some() {
+        let capacity = capacity.min(MAX_CACHE_ENTRIES);
+        if capacity == 0 || data.len() > MAX_CACHE_BYTES || self.get(id).is_some() {
             return;
         }
-        if self.entries.len() == capacity {
+        while self.entries.len() >= capacity || self.bytes > MAX_CACHE_BYTES - data.len() {
             // Pages seen only once precede pages with two accesses. Among warm
             // pages, evict the one whose second-most-recent access is oldest.
-            if let Some(victim) = self
+            let Some(victim) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, e)| (e.previous, e.latest))
+                .min_by_key(|(_, entry)| (entry.previous, entry.latest))
                 .map(|(key, _)| key.clone())
-            {
-                self.entries.remove(&victim);
-            }
+            else {
+                return;
+            };
+            self.remove(&victim);
         }
         self.sequence += 1;
+        self.bytes += data.len();
         self.entries.insert(
             id.to_owned(),
             CachedObject {
                 data,
+                #[cfg(target_os = "linux")]
+                arena: std::sync::Weak::new(),
                 latest: self.sequence,
                 previous: None,
             },
@@ -126,7 +138,9 @@ impl Cache {
     }
 
     fn remove(&mut self, id: &str) {
-        self.entries.remove(id);
+        if let Some(entry) = self.entries.remove(id) {
+            self.bytes -= entry.data.len();
+        }
     }
 }
 
@@ -438,10 +452,46 @@ impl ContextStore {
         Ok(raw)
     }
 
+    /// Resolve a content-addressed context through its ACL and share one live
+    /// mapping among readers without retaining a second permanent copy.
+    #[cfg(target_os = "linux")]
+    pub fn shared_arena(&mut self, id: &str, reader: &str) -> Result<Arc<SharedArena>> {
+        let raw = self.get(id, reader)?;
+        if let Some(arena) = self
+            .cache
+            .entries
+            .get(id)
+            .and_then(|entry| entry.arena.upgrade())
+        {
+            return Ok(arena);
+        }
+        let owner = self.record(id)?.metadata["owner_agent"]
+            .as_str()
+            .ok_or_else(|| Error::Invalid("Missing context owner".into()))?;
+        let arena = Arc::new(SharedArena::new(owner, &raw)?);
+        if let Some(entry) = self.cache.entries.get_mut(id) {
+            entry.arena = Arc::downgrade(&arena);
+        }
+        Ok(arena)
+    }
+
     pub fn budget_view(&mut self, id: &str, reader: &str, budget: usize) -> Result<BudgetView> {
         let raw = self.get(id, reader)?;
         let text = std::str::from_utf8(&raw).map_err(|e| Error::Invalid(e.to_string()))?;
         budget_view(id, text, budget).map_err(|e| Error::Invalid(e.into()))
+    }
+
+    pub fn structural_view(
+        &mut self,
+        id: &str,
+        reader: &str,
+        byte_budget: usize,
+        token_budget: Option<usize>,
+    ) -> Result<BudgetView> {
+        let raw = self.get(id, reader)?;
+        let text = std::str::from_utf8(&raw).map_err(|e| Error::Invalid(e.to_string()))?;
+        structural_budget_view(id, text, byte_budget, token_budget)
+            .map_err(|error| Error::Invalid(error.into()))
     }
 
     pub fn read_page(

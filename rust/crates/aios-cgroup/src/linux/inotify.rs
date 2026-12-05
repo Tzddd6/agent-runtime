@@ -28,10 +28,22 @@ const FALLBACK_SLICE: Duration = Duration::from_millis(5);
 /// Returns `Ok(None)` when the file exists but has no `populated` line (some
 /// kernels/older formats), `Err(NotFound)` when the group disappeared.
 pub fn read_populated(events: &Path) -> std::io::Result<Option<bool>> {
+    read_event_flag(events, "populated")
+}
+
+pub(super) fn read_event_flag(events: &Path, key: &str) -> std::io::Result<Option<bool>> {
     let text = std::fs::read_to_string(events)?;
     for line in text.lines() {
-        if let Some(value) = line.strip_prefix("populated") {
-            return Ok(Some(value.trim() != "0"));
+        let mut fields = line.split_whitespace();
+        if fields.next() == Some(key) {
+            return match fields.next() {
+                Some("0") => Ok(Some(false)),
+                Some("1") => Ok(Some(true)),
+                _ => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid boolean cgroup event {key}"),
+                )),
+            };
         }
     }
     Ok(None)
@@ -71,56 +83,81 @@ fn reclaim_timeout(group: &Path, timeout: Duration) -> CgroupError {
 /// descriptor. A 5 ms fallback slice is only used for synthetic fixture
 /// directories that lack a real `cgroup.events` file (never for a real cgroup).
 pub fn wait_populated_zero(group: &Path, timeout: Duration) -> CgroupResult<()> {
-    let deadline = Instant::now() + timeout;
+    wait_event_flag(group, "populated", false, timeout)
+}
+
+/// Wait for the kernel-reported cgroup event flag, without treating an absent
+/// feature or a vanished group as a successful freeze/thaw.
+pub(super) fn wait_event_flag(
+    group: &Path,
+    key: &str,
+    expected: bool,
+    timeout: Duration,
+) -> CgroupResult<()> {
+    let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
+        CgroupError::Unsupported("cgroup event timeout is out of range".to_owned())
+    })?;
     let events = group.join(EVENTS_FILE);
-
-    if !group.exists() {
-        return Ok(());
-    }
-
-    // Fast path: already empty.
-    match read_populated(&events) {
-        Ok(Some(false)) => return Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        _ => {}
-    }
-
-    let mut watch = match InotifyWatch::new(&events) {
-        Ok(watch) => Some(watch),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(CgroupError::io(&events, error)),
+    let reclaim = key == "populated" && !expected;
+    let reached = || -> CgroupResult<bool> {
+        if reclaim {
+            Ok(group_has_no_members(group))
+        } else {
+            read_event_flag(&events, key)
+                .map_err(|error| CgroupError::io(&events, error))?
+                .map(|value| value == expected)
+                .ok_or_else(|| {
+                    CgroupError::Unsupported(format!("cgroup.events does not expose {key}"))
+                })
+        }
     };
 
+    if reached()? {
+        return Ok(());
+    }
+    let mut watch = match InotifyWatch::new(&events) {
+        Ok(watch) => Some(watch),
+        Err(error) if reclaim && error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(CgroupError::io(&events, error)),
+    };
     loop {
-        if group_has_no_members(group) {
+        if reached()? {
             return Ok(());
         }
-
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(reclaim_timeout(group, timeout));
+            if reclaim {
+                return Err(reclaim_timeout(group, timeout));
+            }
+            return Err(CgroupError::io(
+                &events,
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("cgroup did not report {key} {}", u8::from(expected)),
+                ),
+            ));
         }
-
         let Some(watcher) = watch.as_mut() else {
-            // Synthetic fixture without cgroup.events: bounded fallback poll.
+            // Synthetic cgroup fixture without cgroup.events.
             std::thread::sleep(remaining.min(FALLBACK_SLICE));
             continue;
         };
-
-        let readable = watcher
+        if watcher
             .wait(remaining)
-            .map_err(|e| CgroupError::io(&events, e))?;
-        if !readable {
-            continue; // deadline is checked at the top of the loop
-        }
-        let ignored = watcher.drain().map_err(|e| CgroupError::io(&events, e))?;
-        if ignored {
-            // The watch was removed because the file/group vanished.
-            if group_has_no_members(group) {
+            .map_err(|error| CgroupError::io(&events, error))?
+            && watcher
+                .drain()
+                .map_err(|error| CgroupError::io(&events, error))?
+        {
+            if reached()? {
                 return Ok(());
             }
-            if events.exists() {
-                let _ = watcher.add_watch();
+            match watcher.add_watch() {
+                Ok(()) => {}
+                Err(error) if reclaim && error.kind() == std::io::ErrorKind::NotFound => {
+                    watch = None;
+                }
+                Err(error) => return Err(CgroupError::io(&events, error)),
             }
         }
     }
@@ -229,7 +266,11 @@ impl InotifyWatch {
                 // SAFETY: there are at least header bytes in the initialized
                 // region. A byte buffer does not guarantee struct alignment.
                 let event = unsafe {
-                    buffer.as_ptr().add(offset).cast::<libc::inotify_event>().read_unaligned()
+                    buffer
+                        .as_ptr()
+                        .add(offset)
+                        .cast::<libc::inotify_event>()
+                        .read_unaligned()
                 };
                 if event.mask & libc::IN_IGNORED != 0 {
                     ignored = true;

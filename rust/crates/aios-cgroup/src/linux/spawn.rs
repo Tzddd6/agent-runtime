@@ -95,12 +95,21 @@ fn spawn_with_command(
         spec.stderr_log.as_deref(),
     )?;
 
+    // SAFETY: getpid takes no arguments and has no side effects.
+    let parent_pid = spec.pdeathsig.then(|| unsafe { libc::getpid() });
+    let fd_limit = super::clone3::fd_limit();
     // SAFETY: the pre_exec closure only calls async-signal-safe libc functions
     // (`setsid`, `open`, `write`, `close`) and returns a pre-built io::Error on
     // failure (no allocation); it never takes a lock or touches the heap.
     unsafe {
         command.pre_exec(move || {
-            let _ = libc::setsid();
+            if let Some(parent_pid) = parent_pid {
+                super::clone3::set_parent_death_signal(parent_pid)?;
+            }
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            super::clone3::mark_inherited_fds_cloexec(fd_limit)?;
             let fd = libc::open(procs_path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
             if fd < 0 {
                 return Err(io::Error::from_raw_os_error(*libc::__errno_location()));
@@ -189,9 +198,10 @@ pub fn wait_pid(pid: u32, timeout: Option<Duration>) -> CgroupResult<Option<i32>
 fn poll_timeout_millis(timeout: Option<Duration>) -> i32 {
     match timeout {
         None => -1,
-        Some(duration) => i32::try_from(duration.as_millis())
-            .unwrap_or(i32::MAX)
-            .max(0),
+        Some(duration) => {
+            let fraction = u128::from(!duration.subsec_nanos().is_multiple_of(1_000_000));
+            i32::try_from(duration.as_millis().saturating_add(fraction)).unwrap_or(i32::MAX)
+        }
     }
 }
 
@@ -201,23 +211,24 @@ fn wait_via_pidfd(fd: i32, pid: u32, timeout: Option<Duration>) -> CgroupResult<
         events: libc::POLLIN,
         revents: 0,
     };
-    let timeout_ms = poll_timeout_millis(timeout);
+    let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
     loop {
+        let remaining = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let timeout_ms = poll_timeout_millis(remaining);
         // SAFETY: one valid pollfd, timeout is a plain integer.
         let ready = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
         if ready < 0 {
             let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(CgroupError::io(format!("poll(pidfd {pid})"), error));
             }
-            return Err(CgroupError::io(format!("poll(pidfd {pid})"), error));
+        } else if ready > 0 {
+            if let Some(status) = reap(pid)? {
+                return Ok(Some(status));
+            }
         }
-        if ready == 0 {
+        if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
             return Ok(None);
-        }
-        let status = reap(pid)?;
-        if let Some(status) = status {
-            return Ok(Some(status));
         }
     }
 }

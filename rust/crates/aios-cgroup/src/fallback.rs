@@ -330,6 +330,7 @@ pub(crate) fn redirect_streams(
 }
 
 /// Kill one pid tree, ignoring platform errors (manager degradation helper).
+#[cfg(windows)]
 pub(crate) fn kill_tree(pid: u32) {
     let _ = kill_pid_tree_platform(pid);
 }

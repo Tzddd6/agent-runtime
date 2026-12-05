@@ -87,14 +87,21 @@ class ModelFixture:
                         raise ValueError("unexpected fixture body size")
                     value = json.loads(self.rfile.read(size))
                     messages = value["messages"]
-                    if value.get("stream") is not True or not isinstance(messages, list):
+                    if not isinstance(messages, list):
                         raise ValueError("unexpected fixture request format")
                     model = value["model"]
+                    stream = value.get("stream", False)
                     system = next(
                         (message.get("content", "") for message in messages if message.get("role") == "system"),
                         "",
                     )
-                    if "patcher_agent" in system or "多文件工程修复代理" in system:
+                    engineering = (
+                        "patcher_agent" in system or "多文件工程修复代理" in system
+                        or system.startswith("修复受控 Python 订单服务。")
+                    )
+                    if not isinstance(stream, bool) or (not stream and not engineering):
+                        raise ValueError("unexpected fixture request format")
+                    if engineering:
                         prompt = json.dumps(messages, ensure_ascii=False)
                         if any(marker in prompt for marker in (
                             "reference_fix", "test_hidden", "TestOrderServiceHidden",
@@ -116,6 +123,25 @@ class ModelFixture:
                 if not fixture.release.wait(timeout=15):
                     self.send_error(504, "Fixture gate timed out")
                     return
+                usage = {"prompt_tokens": 100, "completion_tokens": 100, "total_tokens": 200}
+                if not stream:
+                    raw = json.dumps({
+                        "model": model,
+                        "choices": [{
+                            "index": 0, "message": {"role": "assistant", "content": answer},
+                            "finish_reason": "stop",
+                        }],
+                        "usage": usage,
+                    }, ensure_ascii=False).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    try:
+                        self.wfile.write(raw)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-store")
@@ -136,7 +162,7 @@ class ModelFixture:
                         })
                     emit({
                         "model": model, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                        "usage": {"prompt_tokens": 100, "completion_tokens": 100, "total_tokens": 200},
+                        "usage": usage,
                     })
                     self.wfile.write(b"data: [DONE]\r\n\r\n")
                     self.wfile.flush()

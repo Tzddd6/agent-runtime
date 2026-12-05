@@ -75,10 +75,12 @@ impl ToolDef {
         {
             return false;
         }
-        self.fields.iter().all(|&(name, _, req)| match map.get(name) {
-            None => !req,
-            Some(v) => v.is_string(),
-        })
+        self.fields
+            .iter()
+            .all(|&(name, _, req)| match map.get(name) {
+                None => !req,
+                Some(v) => v.is_string(),
+            })
     }
 }
 
@@ -105,7 +107,10 @@ fn eval_text_search(args: &Value) -> Value {
     let text = args["text"].as_str().unwrap_or("");
     let query = args["query"].as_str().unwrap_or("");
     if text.len() > MAX_LOCAL_TEXT_BYTES || query.is_empty() || query.len() > 1024 {
-        return tool_result(&json!("Invalid text.search input size or empty query"), true);
+        return tool_result(
+            &json!("Invalid text.search input size or empty query"),
+            true,
+        );
     }
     let matches: Vec<Value> = text
         .lines()
@@ -219,9 +224,7 @@ where
     if request["jsonrpc"] != "2.0" || method.is_none() {
         return Some(rpc_error(&Value::Null, -32600, "Invalid Request"));
     }
-    let Some(id) = request.get("id") else {
-        return None;
-    };
+    let id = request.get("id")?;
     let params = &request["params"];
     let result = match method {
         Some("initialize") => {
@@ -251,7 +254,10 @@ where
             let Some(tool) = TOOLS.iter().find(|t| params["name"] == t.name) else {
                 return Some(rpc_error(id, -32602, "Unknown tool"));
             };
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             if !tool.arguments_valid(&args) {
                 tool_result(&json!("Invalid tool arguments"), true)
             } else {
@@ -390,12 +396,21 @@ mod tests {
         assert_eq!(resps[1]["result"], json!({}));
         assert_eq!(resps[2]["result"]["tools"].as_array().unwrap().len(), 5);
         assert_eq!(resps[3]["result"]["isError"], false);
-        assert!(resps[3]["result"]["content"][0]["text"].as_str().unwrap().contains("42"));
+        assert!(resps[3]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("42"));
         assert_eq!(resps[4]["result"]["isError"], false);
-        assert!(resps[4]["result"]["content"][0]["text"].as_str().unwrap().contains("\"valid\":true"));
+        assert!(resps[4]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"valid\":true"));
         assert_eq!(resps[5]["result"]["isError"], false);
         assert_eq!(resps[6]["result"]["isError"], false);
-        assert!(resps[6]["result"]["content"][0]["text"].as_str().unwrap().contains("\"count\":1"));
+        assert!(resps[6]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"count\":1"));
         assert_eq!(resps[7]["error"]["code"], -32601);
     }
 }

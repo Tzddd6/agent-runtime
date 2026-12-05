@@ -36,7 +36,7 @@ impl NativeChatStore {
             .map_err(error)
     }
     fn save(&self, py: Python<'_>, raw: &str) -> PyResult<()> {
-        let chat = parse(raw)?;
+        let chat = py.detach(|| parse(raw))?;
         py.detach(|| self.0.save(&chat)).map_err(error)
     }
     fn listing(&self, py: Python<'_>) -> PyResult<String> {
@@ -51,8 +51,8 @@ impl NativeChatStore {
         raw: &str,
         job: &str,
     ) -> PyResult<(String, String, bool)> {
-        let signature = parse(raw)?;
-        let job_id = parse(job)?;
+        let signature = py.detach(|| parse(raw))?;
+        let job_id = py.detach(|| parse(job))?;
         py.detach(|| {
             self.0
                 .intent(key, request, &signature, &job_id)
@@ -61,7 +61,7 @@ impl NativeChatStore {
         .map_err(error)
     }
     fn update(&self, py: Python<'_>, key: &str, request: &str, raw: &str) -> PyResult<String> {
-        let changes = parse(raw)?;
+        let changes = py.detach(|| parse(raw))?;
         py.detach(|| self.0.update(key, request, &changes).map(|v| v.to_string()))
             .map_err(error)
     }
@@ -86,7 +86,7 @@ impl NativeJobStore {
             .map_err(error)
     }
     fn save(&self, py: Python<'_>, raw: &str) -> PyResult<()> {
-        let job = parse(raw)?;
+        let job = py.detach(|| parse(raw))?;
         py.detach(|| self.0.save(&job)).map_err(error)
     }
 }
@@ -104,7 +104,7 @@ impl NativeLsfs {
         self.0.resolve(path).map_err(error)
     }
     fn execute(&self, py: Python<'_>, op: &str, raw: &str) -> PyResult<String> {
-        let params = parse(raw)?;
+        let params = py.detach(|| parse(raw))?;
         py.detach(|| self.0.execute(op, &params).map(|v| v.to_string()))
             .map_err(error)
     }

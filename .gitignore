@@ -1,0 +1,10 @@
+.concord/
+.zcode/
+.v2c/
+.playwright-mcp/
+benchmarks_v2/.bench-venv/
+rust/target/
+rust/crates/*/target/
+**/__pycache__/
+*.pyc
+*.pyo

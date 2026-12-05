@@ -1,10 +1,18 @@
 //! Native handlers for the R6 durable records used by the console.
 
-use aios_storage::{chat_store::ChatStore, database::RuntimeDatabase, job_store::{JobLayout, JobStore}};
+use aios_storage::{
+    chat_store::ChatStore,
+    database::RuntimeDatabase,
+    job_store::{JobLayout, JobStore},
+};
 use aios_web::{engineering::verify_delivery_zip_bytes, Reply};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{fs::{self, OpenOptions}, io::{self, Read}, path::{Path, PathBuf}};
+use std::{
+    fs::{self, OpenOptions},
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
 
 const ZIP_LIMIT: u64 = 16 * 1024 * 1024;
 const MAX_BASE64_UPLOAD_BYTES: usize = 12 * 1024 * 1024;
@@ -18,7 +26,9 @@ pub struct Records {
 }
 
 impl Records {
-    pub fn jobs(&self) -> JobStore { self.jobs.clone() }
+    pub fn jobs(&self) -> JobStore {
+        self.jobs.clone()
+    }
 
     pub fn list_console_jobs(&self) -> io::Result<Vec<Value>> {
         self.jobs.load(30)
@@ -30,25 +40,44 @@ impl Records {
         fs::create_dir_all(&attachments_root)?;
         let conversations = ChatStore::open(&root.join("conversations"))?;
         let jobs = JobStore::open(&jobs_root, JobLayout::Console)?;
-        let database = RuntimeDatabase::open(&jobs_root.join("database")).map_err(io::Error::other)?;
+        let database =
+            RuntimeDatabase::open(&jobs_root.join("database")).map_err(io::Error::other)?;
         database.init_knowledge().map_err(io::Error::other)?;
-        database.recover_uploads(&attachments_root).map_err(io::Error::other)?;
-        Ok(Self { conversations, jobs, jobs_root, attachments_root, database })
+        database
+            .recover_uploads(&attachments_root)
+            .map_err(io::Error::other)?;
+        Ok(Self {
+            conversations,
+            jobs,
+            jobs_root,
+            attachments_root,
+            database,
+        })
     }
 
     pub fn dispatch(&self, method: &str, path: &str, query: &str, body: &Value) -> Option<Reply> {
         let reply = match (method, path) {
             ("GET", "/api/chat/conversations") => self.conversations.listing().map_or_else(
-                |_| failure(500), |rows| Reply::json(200, json!({"conversations":rows}))),
+                |_| failure(500),
+                |rows| Reply::json(200, json!({"conversations":rows})),
+            ),
             ("GET", "/api/jobs") => self.jobs.load(30).map_or_else(
-                |_| failure(500), |rows| Reply::json(200, json!({"jobs":rows}))),
-            ("GET", "/api/knowledge") => self.database.list_knowledge().map_or_else(
-                |_| failure(500), |value| Reply::json(200, value)),
+                |_| failure(500),
+                |rows| Reply::json(200, json!({"jobs":rows})),
+            ),
+            ("GET", "/api/knowledge") => self
+                .database
+                .list_knowledge()
+                .map_or_else(|_| failure(500), |value| Reply::json(200, value)),
             ("GET", "/api/knowledge/search") => {
-                let q = form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == "q")
-                    .map(|(_, value)| value.into_owned()).unwrap_or_default();
+                let q = form_urlencoded::parse(query.as_bytes())
+                    .find(|(k, _)| k == "q")
+                    .map(|(_, value)| value.into_owned())
+                    .unwrap_or_default();
                 self.database.search_knowledge(&q, 12).map_or_else(
-                    |_| failure(400), |rows| Reply::json(200, json!({"sources":rows})))
+                    |_| failure(400),
+                    |rows| Reply::json(200, json!({"sources":rows})),
+                )
             }
             ("POST", "/api/knowledge/save") => {
                 let id = match body.get("id") {
@@ -56,28 +85,48 @@ impl Records {
                     Some(Value::String(id)) if valid_id(id, true) => id.clone(),
                     _ => return Some(failure(400)),
                 };
-                self.database.save_knowledge(&id, body).map_or_else(
-                    |_| failure(400), |value| Reply::json(200, value))
+                self.database
+                    .save_knowledge(&id, body)
+                    .map_or_else(|_| failure(400), |value| Reply::json(200, value))
             }
             ("POST", "/api/knowledge/remove") => {
-                let Some(id) = body.get("id").and_then(Value::as_str).filter(|id| valid_id(id, true))
-                    else { return Some(failure(400)); };
-                self.database.remove_knowledge(id, body).map_or_else(
-                    |_| failure(400), |value| Reply::json(200, value))
+                let Some(id) = body
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| valid_id(id, true))
+                else {
+                    return Some(failure(400));
+                };
+                self.database
+                    .remove_knowledge(id, body)
+                    .map_or_else(|_| failure(400), |value| Reply::json(200, value))
             }
             ("POST", "/api/attachments") => self.upload_attachment(body),
             ("GET", path) if path.starts_with("/api/chat/conversations/") => {
                 let id = path.trim_start_matches("/api/chat/conversations/");
-                if !valid_id(id, true) { return Some(failure(404)); }
-                self.conversations.read(id).map_or_else(
-                    |_| failure(404), |value| Reply::json(200, value))
+                if !valid_id(id, true) {
+                    return Some(failure(404));
+                }
+                self.conversations
+                    .read(id)
+                    .map_or_else(|_| failure(404), |value| Reply::json(200, value))
             }
             ("GET", path) if path.starts_with("/api/jobs/") => {
                 let prefix = path.trim_start_matches("/api/jobs/");
-                let (id, download) = prefix.strip_suffix("/download").map_or((prefix, false), |id| (id, true));
-                if !valid_id(id, !download) { return Some(failure(404)); }
-                let Ok(job) = self.jobs.read_console_job(id) else { return Some(failure(404)); };
-                if download { self.download(id, &job) } else { Reply::json(200, job) }
+                let (id, download) = prefix
+                    .strip_suffix("/download")
+                    .map_or((prefix, false), |id| (id, true));
+                if !valid_id(id, !download) {
+                    return Some(failure(404));
+                }
+                let Ok(job) = self.jobs.read_console_job(id) else {
+                    return Some(failure(404));
+                };
+                if download {
+                    self.download(id, &job)
+                } else {
+                    Reply::json(200, job)
+                }
             }
             _ => return None,
         };
@@ -87,17 +136,30 @@ impl Records {
     fn download(&self, id: &str, job: &Value) -> Reply {
         let engineering = &job["engineering"];
         let artifact = &engineering["artifact"];
-        if engineering["accepted"] != true || !matches!(job["status"].as_str(), Some("succeeded" | "completed_with_failures")) {
+        if engineering["accepted"] != true
+            || !matches!(
+                job["status"].as_str(),
+                Some("succeeded" | "completed_with_failures")
+            )
+        {
             return failure(409);
         }
-        let Some(zip_hash) = artifact["zip_sha256"].as_str() else { return failure(409); };
-        let Some(source_hash) = engineering["source_sha256"].as_str().or(artifact["sha256"].as_str())
-            else { return failure(409); };
-        let Ok(bytes) = read_delivery(&self.jobs_root.join(format!("{id}_delivery.zip")))
-            else { return failure(404); };
+        let Some(zip_hash) = artifact["zip_sha256"].as_str() else {
+            return failure(409);
+        };
+        let Some(source_hash) = engineering["source_sha256"]
+            .as_str()
+            .or(artifact["sha256"].as_str())
+        else {
+            return failure(409);
+        };
+        let Ok(bytes) = read_delivery(&self.jobs_root.join(format!("{id}_delivery.zip"))) else {
+            return failure(404);
+        };
         let multi_file = engineering["multi_file"].as_bool().unwrap_or(false);
         if format!("{:x}", Sha256::digest(&bytes)) != zip_hash
-            || verify_delivery_zip_bytes(&bytes, source_hash, multi_file).is_err() {
+            || verify_delivery_zip_bytes(&bytes, source_hash, multi_file).is_err()
+        {
             return failure(409);
         }
         let mut reply = Reply::bytes(200, "application/zip", bytes);
@@ -129,7 +191,7 @@ impl Records {
 }
 
 fn decode_base64_strict(input: &str) -> Result<Vec<u8>, ()> {
-    if input.len() > MAX_BASE64_UPLOAD_BYTES || input.len() % 4 != 0 || input.is_empty() {
+    if input.len() > MAX_BASE64_UPLOAD_BYTES || !input.len().is_multiple_of(4) || input.is_empty() {
         return Err(());
     }
     let bytes = input.as_bytes();
@@ -214,7 +276,10 @@ fn read_delivery(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 fn valid_id(id: &str, separators: bool) -> bool {
-    (1..=128).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_alphanumeric() || separators && matches!(c, b'-' | b'_'))
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || separators && matches!(c, b'-' | b'_'))
 }
 
 fn failure(status: u16) -> Reply {
@@ -224,7 +289,6 @@ fn failure(status: u16) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn attachments_upload_and_secret_rejection() {
@@ -234,7 +298,13 @@ mod tests {
         assert_eq!(decoded, b"hello AIOS");
         let saved = records
             .database
-            .upload(&records.attachments_root, "conv_0001", "note.txt", decoded, None)
+            .upload(
+                &records.attachments_root,
+                "conv_0001",
+                "note.txt",
+                decoded,
+                None,
+            )
             .unwrap();
         assert_eq!(saved["name"], "note.txt");
         assert_eq!(saved["size"], 10);

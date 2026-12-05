@@ -235,6 +235,20 @@ fn math_calculate_roundtrip_with_idempotent_cleanup() {
     let result = executor.read_result(&handle).expect("valid worker result");
     assert_eq!(result, json!({"result": 42}));
 
+    // read_result validates the identity of the result document.
+    std::fs::write(
+        directory.join("result.json"),
+        r#"{"task_id":"someone-else","result":{}}"#,
+    )
+    .expect("rewrite result document");
+    assert!(
+        matches!(
+            executor.read_result(&handle),
+            Err(ExecutorError::ResultIdentityMismatch)
+        ),
+        "result identity mismatch must be rejected"
+    );
+
     let report = executor
         .cleanup(&handle)
         .expect("cleanup must reclaim the attempt");
@@ -265,12 +279,12 @@ fn math_calculate_roundtrip_with_idempotent_cleanup() {
         "private ticket must be deleted by cleanup"
     );
     assert!(
-        directory.join("worker.log").is_file(),
-        "worker.log must survive cleanup"
+        !directory.join("worker.log").exists(),
+        "cleanup removes the worker log after preserving its tail"
     );
     assert!(
-        directory.join("result.json").is_file(),
-        "result.json must survive cleanup (Python semantics)"
+        !directory.exists(),
+        "cleanup removes the empty attempt directory"
     );
 
     // Idempotent cleanup: same report, no second kill.
@@ -281,20 +295,6 @@ fn math_calculate_roundtrip_with_idempotent_cleanup() {
     assert_eq!(again.exit_code, original.exit_code);
     assert_eq!(again.log_tail, original.log_tail);
     assert_eq!(again.usage, original.usage);
-
-    // read_result validates the identity of the result document.
-    std::fs::write(
-        directory.join("result.json"),
-        r#"{"task_id":"someone-else","result":{}}"#,
-    )
-    .expect("rewrite result document");
-    assert!(
-        matches!(
-            executor.read_result(&handle),
-            Err(ExecutorError::ResultIdentityMismatch)
-        ),
-        "result identity mismatch must be rejected"
-    );
 
     let stats = executor.stats();
     assert_eq!(stats["launches"], 1);
@@ -452,4 +452,195 @@ fn project_test_runs_the_real_python_runner() {
     assert_eq!(report.exit_code, 0);
 
     executor.close().expect("close must succeed");
+}
+
+#[test]
+fn trusted_delivery_archive_is_verified_before_reclamation() {
+    use aios_worker::process_service::{ProcessService, ProcessServiceConfig, ProcessServiceError};
+
+    let Some(python) = python_executable() else {
+        eprintln!("skipping delivery verification: Python not available");
+        return;
+    };
+    let temp = tempfile::tempdir().expect("tempdir");
+    let archive = temp.path().join("delivery.zip");
+    let success = std::process::Command::new(&python)
+        .args(["-I", "-S", "-c"])
+        .arg(
+            r#"
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w") as archive:
+    archive.writestr("src/fixture.py", "def total(): return 42\n")
+    archive.writestr("tests/test_public.py", "from fixture import total\nassert total() == 42\n")
+"#,
+        )
+        .arg(&archive)
+        .status()
+        .expect("create archive fixture");
+    assert!(success.success());
+
+    let service = ProcessService::new(ProcessServiceConfig::new(
+        temp.path().join("attempts"),
+        config(python, "rust"),
+    ))
+    .expect("process service");
+    assert!(matches!(
+        service.run(
+            "verify",
+            Operation::ProjectZipVerify,
+            &json!({}),
+            None,
+            10.0,
+            None
+        ),
+        Err(ProcessServiceError::InvalidParameters(_))
+    ));
+    let reclaimed = std::sync::atomic::AtomicBool::new(false);
+    let observe = |receipt: &aios_proto::Receipt| {
+        reclaimed.store(receipt.reclaimed, std::sync::atomic::Ordering::Release);
+    };
+    let result = service
+        .verify_project_zip("verify", &archive, None, 10.0, Some(&observe))
+        .expect("the staged archive's real tests pass");
+    assert_eq!(result, json!({"zip_unpacked_test_passed": true}));
+    assert!(reclaimed.load(std::sync::atomic::Ordering::Acquire));
+    assert!(
+        archive.is_file(),
+        "the trusted input archive remains caller owned"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn audited_zip_sandbox_denies_host_files_and_tcp() {
+    use std::net::{TcpListener, TcpStream};
+
+    use aios_worker::process_service::{ProcessService, ProcessServiceConfig};
+    use aios_worker::ZIP_ALLOW_LANDLOCK_ENOSYS_ENV;
+
+    let Some(root) = std::env::var_os("AIOS_TEST_ZIP_SANDBOX_CGROUP_ROOT") else {
+        return;
+    };
+    assert_eq!(
+        std::env::var(ZIP_ALLOW_LANDLOCK_ENOSYS_ENV).as_deref(),
+        Ok("1"),
+        "the target sandbox probe requires explicit opt-in",
+    );
+    let python = python_executable().expect("trusted Python for sandbox probe");
+    let temp = tempfile::tempdir().expect("probe fixture directory");
+    let archive = temp.path().join("probe.zip");
+    let host_read = temp.path().join("host-read.txt");
+    let host_write = temp.path().join("host-write.txt");
+    std::fs::write(&host_read, b"host-only marker").expect("host read marker");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("host TCP control");
+    let address = listener.local_addr().expect("host TCP address");
+    let control = TcpStream::connect(address).expect("reachable host TCP control before isolation");
+    let _ = listener.accept().expect("host accepts positive control");
+    drop(control);
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking host TCP control");
+
+    let status = std::process::Command::new(&python)
+        .args(["-I", "-S", "-c"])
+        .arg(
+            r#"
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w") as archive:
+    archive.writestr("src/fixture.py", "def total(): return 42\n")
+    archive.writestr("tests/test_public.py", f"""
+import errno
+from pathlib import Path
+import socket
+from fixture import total
+
+def must_fail(operation, allowed_errors):
+    try:
+        operation()
+    except OSError as error:
+        assert error.errno in allowed_errors, (operation, error)
+    else:
+        raise AssertionError(f"unexpected access outside sandbox: {{operation}}")
+
+def host_connect():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as stream:
+        stream.settimeout(1)
+        stream.connect(("127.0.0.1", {int(sys.argv[4])}))
+
+def host_bind():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as stream:
+        stream.bind(("127.0.0.1", 0))
+
+assert total() == 42
+Path("workspace-write.txt").write_text("allowed", encoding="utf-8")
+must_fail(lambda: Path({sys.argv[2]!r}).read_bytes(),
+          {{errno.ENOENT, errno.EACCES, errno.EPERM}})
+must_fail(lambda: Path({sys.argv[3]!r}).write_text("blocked", encoding="utf-8"),
+          {{errno.ENOENT, errno.EROFS, errno.EACCES, errno.EPERM}})
+must_fail(host_connect, {{errno.EACCES, errno.EPERM, errno.ENETUNREACH, errno.ECONNREFUSED}})
+must_fail(host_bind, {{errno.EACCES, errno.EPERM, errno.EADDRNOTAVAIL}})
+""")
+"#,
+        )
+        .arg(&archive)
+        .arg(&host_read)
+        .arg(&host_write)
+        .arg(address.port().to_string())
+        .status()
+        .expect("create controlled ZIP probe");
+    assert!(status.success());
+
+    let mut executor = config(python, "rust");
+    executor.cgroup_root = Some(PathBuf::from(root));
+    let service = ProcessService::new(ProcessServiceConfig::new(
+        temp.path().join("attempts"),
+        executor,
+    ))
+    .expect("strict cgroup ZIP service");
+    let reclaimed = std::sync::atomic::AtomicBool::new(false);
+    let observe = |receipt: &aios_proto::Receipt| {
+        assert_eq!(receipt.enforcement, "cgroup_v2");
+        reclaimed.store(receipt.reclaimed, std::sync::atomic::Ordering::Release);
+    };
+    let result = service
+        .verify_project_zip("namespace-probe", &archive, None, 15.0, Some(&observe))
+        .expect("legitimate ZIP verification and in-sandbox negative probes passed");
+    assert_eq!(result["zip_unpacked_test_passed"], true);
+    assert!(reclaimed.load(std::sync::atomic::Ordering::Acquire));
+    let report = &result["sandbox"];
+    assert_eq!(report["landlock_enforced"], false);
+    assert!(report["landlock_abi"].is_null());
+    assert_eq!(report["no_new_privs_applied"], true);
+    assert_eq!(report["rlimits_applied"], true);
+    assert!(report["landlock_degradation"]
+        .as_str()
+        .is_some_and(|reason| reason.starts_with("ENOSYS: enforced audited")));
+    let namespaces = report["namespaces_applied"].as_array().expect("namespaces");
+    for name in ["mount", "network", "pivot_root_ro"] {
+        assert!(namespaces.iter().any(|applied| applied == name), "{name}");
+    }
+    assert_eq!(
+        std::fs::read(&host_read).expect("host marker"),
+        b"host-only marker"
+    );
+    assert!(!host_write.exists());
+    assert_eq!(
+        listener
+            .accept()
+            .expect_err("no connections may reach the host listener")
+            .kind(),
+        std::io::ErrorKind::WouldBlock,
+    );
+    service
+        .close()
+        .expect("no orphan cgroups after ZIP verification");
+    println!(
+        "AIOS_ZIP_SANDBOX_PROBE {}",
+        json!({
+            "sandbox": report,
+            "zip_unpacked_test_passed": true,
+            "isolated_filesystem_and_tcp_probes_passed": true,
+            "worker_reclaimed": true,
+        })
+    );
 }

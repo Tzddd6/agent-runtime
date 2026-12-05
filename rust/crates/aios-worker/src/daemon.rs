@@ -75,11 +75,15 @@ enum Step {
 /// The accepted requests and responses mirror the Python resident worker:
 /// `ping`, `exec`, `shutdown`, unknown ops and malformed JSON all answer with
 /// the same field names and (for the error paths) the same message vocabulary.
-fn handle_frame(frame: &[u8]) -> Step {
+fn handle_frame(frame: &[u8], sandbox: Option<&aios_proto::SandboxReport>) -> Step {
+    let encode = |mut response: ResidentResponse| {
+        response.sandbox = sandbox.cloned();
+        encode_response(&response)
+    };
     let text = match std::str::from_utf8(frame) {
         Ok(text) => text,
         Err(_) => {
-            return Step::Continue(encode_response(&ResidentResponse::failed(
+            return Step::Continue(encode(ResidentResponse::failed(
                 "JSONDecodeError: request frame is not valid UTF-8",
             )))
         }
@@ -87,7 +91,7 @@ fn handle_frame(frame: &[u8]) -> Step {
     let value: Value = match serde_json::from_str(text) {
         Ok(value) => value,
         Err(error) => {
-            return Step::Continue(encode_response(&ResidentResponse::failed(format!(
+            return Step::Continue(encode(ResidentResponse::failed(format!(
                 "JSONDecodeError: {error}"
             ))))
         }
@@ -98,14 +102,14 @@ fn handle_frame(frame: &[u8]) -> Step {
         .unwrap_or_default()
         .to_owned();
     match op.as_str() {
-        "ping" => Step::Continue(encode_response(&ResidentResponse::pong(
+        "ping" => Step::Continue(encode(ResidentResponse::pong(
             std::process::id(),
             self_rss_bytes(),
             now_ts(),
         ))),
-        "shutdown" => Step::Shutdown(encode_response(&ResidentResponse::goodbye())),
-        "exec" => Step::Continue(encode_response(&execute_request(&value))),
-        other => Step::Continue(encode_response(&ResidentResponse::failed(format!(
+        "shutdown" => Step::Shutdown(encode(ResidentResponse::goodbye())),
+        "exec" => Step::Continue(encode(execute_request(&value))),
+        other => Step::Continue(encode(ResidentResponse::failed(format!(
             "Unknown worker op: {other}"
         )))),
     }
@@ -224,11 +228,19 @@ fn read_length_prefixed_frame<R: Read>(reader: &mut R) -> io::Result<Vec<u8>> {
 /// # Errors
 /// Propagates I/O failures from the underlying reader/writer.
 pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result<()> {
+    serve_with_sandbox(reader, writer, None)
+}
+
+fn serve_with_sandbox<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    sandbox: Option<&aios_proto::SandboxReport>,
+) -> io::Result<()> {
     loop {
         let Some(frame) = read_frame(reader)? else {
             return Ok(());
         };
-        match handle_frame(&frame) {
+        match handle_frame(&frame, sandbox) {
             Step::Continue(response) => {
                 writer.write_all(&response)?;
                 writer.flush()?;
@@ -249,11 +261,15 @@ pub fn serve<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result
 /// # Errors
 /// Propagates I/O failures from stdin/stdout.
 pub fn serve_stdio() -> io::Result<()> {
+    serve_stdio_with_sandbox(None)
+}
+
+pub fn serve_stdio_with_sandbox(sandbox: Option<&aios_proto::SandboxReport>) -> io::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = BufReader::new(stdin.lock());
     let mut writer = BufWriter::new(stdout.lock());
-    serve(&mut reader, &mut writer)
+    serve_with_sandbox(&mut reader, &mut writer, sandbox)
 }
 
 /// Resident worker over an AF_UNIX socket (`aios-worker --listen <path>`).
@@ -266,6 +282,14 @@ pub fn serve_stdio() -> io::Result<()> {
 /// Propagates socket binding/accept/transport failures.
 #[cfg(unix)]
 pub fn serve_unix(path: &Path) -> io::Result<()> {
+    serve_unix_with_sandbox(path, None)
+}
+
+#[cfg(unix)]
+pub fn serve_unix_with_sandbox(
+    path: &Path,
+    sandbox: Option<&aios_proto::SandboxReport>,
+) -> io::Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -274,13 +298,16 @@ pub fn serve_unix(path: &Path) -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let result = runtime.block_on(serve_unix_async(path));
+    let result = runtime.block_on(serve_unix_async(path, sandbox));
     let _ = std::fs::remove_file(path);
     result
 }
 
 #[cfg(unix)]
-async fn serve_unix_async(path: &Path) -> io::Result<()> {
+async fn serve_unix_async(
+    path: &Path,
+    sandbox: Option<&aios_proto::SandboxReport>,
+) -> io::Result<()> {
     use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt};
 
     async fn read_line_frame_async<R: AsyncBufRead + Unpin>(
@@ -365,7 +392,7 @@ async fn serve_unix_async(path: &Path) -> io::Result<()> {
         let Some(frame) = read_frame_async(&mut reader).await? else {
             return Ok(());
         };
-        match handle_frame(&frame) {
+        match handle_frame(&frame, sandbox) {
             Step::Continue(response) => {
                 writer.write_all(&response).await?;
                 writer.flush().await?;

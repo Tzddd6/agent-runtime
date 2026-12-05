@@ -540,7 +540,48 @@ impl Broker {
 
     pub fn resolve_selected(&self, requested_model: Option<&str>) -> Option<ResolvedModelConfig> {
         let state = self.state.read().expect("broker lock poisoned");
-        if state.selected == "legacy" {
+        Self::resolve_profile(&state, &state.selected, requested_model)
+    }
+
+    pub(crate) fn routing_candidates(
+        &self,
+        requested_model: Option<&str>,
+        allowed: Option<&[Value]>,
+    ) -> Vec<(String, ResolvedModelConfig)> {
+        let state = self.state.read().unwrap_or_else(|error| error.into_inner());
+        let mut candidates = Vec::new();
+        let ids = allowed.map_or_else(
+            || vec![state.selected.as_str()],
+            |list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .take(MAX_TOTAL_PROFILES)
+                    .collect()
+            },
+        );
+        for id in ids {
+            let Some(config) = Self::resolve_profile(&state, id, requested_model) else {
+                continue;
+            };
+            let revision = state
+                .profiles
+                .iter()
+                .find(|p| p.id == id)
+                .map_or(0, |p| p.revision);
+            let key = format!("{id}:{revision}");
+            if !candidates.iter().any(|(known, _)| *known == key) {
+                candidates.push((key, config));
+            }
+        }
+        candidates
+    }
+
+    fn resolve_profile(
+        state: &BrokerState,
+        profile_id: &str,
+        requested_model: Option<&str>,
+    ) -> Option<ResolvedModelConfig> {
+        if profile_id == "legacy" {
             if state.legacy_key.is_empty() {
                 return None;
             }
@@ -555,7 +596,7 @@ impl Broker {
                 protocol: "chat_completions".to_string(),
             });
         }
-        let prof = state.profiles.iter().find(|p| p.id == state.selected)?;
+        let prof = state.profiles.iter().find(|p| p.id == profile_id)?;
         if prof.key.is_empty() {
             return None;
         }

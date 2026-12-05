@@ -5,15 +5,19 @@ use crate::streaming::{
     encode_responses_input, error_metadata, parse_chat_json_body, ChatStreamParser, ErrorMetadata,
     ResponsesStreamParser, StreamError, StreamOutcome, MAX_BYTES,
 };
-use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 const MAX_JSON_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_RETRY_AFTER_SECONDS: u64 = 300;
 
-fn thinking_parameter(cfg: &ResolvedModelConfig, query: &Value) -> Result<Option<Value>, UpstreamError> {
+fn thinking_parameter(
+    cfg: &ResolvedModelConfig,
+    query: &Value,
+) -> Result<Option<Value>, UpstreamError> {
     let Some(requested) = query.get("thinking_mode") else {
         return Ok(None);
     };
@@ -25,8 +29,10 @@ fn thinking_parameter(cfg: &ResolvedModelConfig, query: &Value) -> Result<Option
     if !supports_thinking || !matches!(value, Some("enabled" | "disabled")) {
         return Err(UpstreamError {
             status_code: 400,
-            message: "Explicit thinking mode requires a compatible DeepSeek Chat Completions profile",
+            message:
+                "Explicit thinking mode requires a compatible DeepSeek Chat Completions profile",
             metadata: ErrorMetadata::default(),
+            retry_after_seconds: None,
         });
     }
     Ok(Some(json!({"type": value})))
@@ -36,11 +42,39 @@ pub struct UpstreamClient {
     client: reqwest::Client,
 }
 
+pub(crate) struct StreamTiming {
+    started: Instant,
+    pub(crate) first_token: Option<Duration>,
+}
+
+impl StreamTiming {
+    pub(crate) fn start() -> Self {
+        Self {
+            started: Instant::now(),
+            first_token: None,
+        }
+    }
+
+    fn record_first_token(&mut self, pending: &[String]) {
+        if self.first_token.is_none() && pending.iter().any(|delta| !delta.is_empty()) {
+            self.first_token = Some(self.started.elapsed());
+        }
+    }
+}
+
+fn prompt_cache_key(query: &Value) -> Option<&str> {
+    query
+        .get("prompt_cache_key")
+        .and_then(Value::as_str)
+        .filter(|key| (1..=128).contains(&key.len()))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpstreamError {
     pub status_code: u16,
     pub message: &'static str,
     pub metadata: ErrorMetadata,
+    pub retry_after_seconds: Option<u64>,
 }
 
 impl UpstreamError {
@@ -49,6 +83,7 @@ impl UpstreamError {
             status_code: 500,
             message: "Model request could not be completed",
             metadata: ErrorMetadata::default(),
+            retry_after_seconds: None,
         }
     }
 
@@ -57,6 +92,7 @@ impl UpstreamError {
             status_code: 503,
             message: "Model provider credential is missing",
             metadata: ErrorMetadata::default(),
+            retry_after_seconds: None,
         }
     }
 
@@ -65,6 +101,7 @@ impl UpstreamError {
             status_code: 502,
             message: "MODEL_STREAM_MISMATCH: final text differs from stream; no replay",
             metadata: ErrorMetadata::default(),
+            retry_after_seconds: None,
         }
     }
 
@@ -127,13 +164,25 @@ impl UpstreamClient {
         Ok(req)
     }
 
-    /// Never propagate an upstream error body. Only its two allowlisted categories cross IPC.
+    /// Only fixed error categories, status codes and a bounded retry hint cross IPC.
     async fn send(req: reqwest::RequestBuilder) -> Result<reqwest::Response, UpstreamError> {
         let mut response = req.send().await.map_err(|_| UpstreamError::internal())?;
         if response.status().is_success() {
             return Ok(response);
         }
         let mut error = UpstreamError::internal();
+        if matches!(
+            response.status().as_u16(),
+            400 | 401 | 403 | 429 | 502 | 503 | 504
+        ) {
+            error.status_code = response.status().as_u16();
+        }
+        error.retry_after_seconds = response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .map(|seconds| seconds.min(MAX_RETRY_AFTER_SECONDS));
         if response.status().is_client_error() || response.status().is_server_error() {
             let mut bytes = Vec::new();
             while let Ok(Some(chunk)) = response.chunk().await {
@@ -155,11 +204,22 @@ impl UpstreamClient {
         query: &Value,
         sink: mpsc::Sender<String>,
     ) -> Result<StreamOutcome, UpstreamError> {
+        self.complete_measured(cfg, query, sink, &mut StreamTiming::start())
+            .await
+    }
+
+    pub(crate) async fn complete_measured(
+        &self,
+        cfg: &ResolvedModelConfig,
+        query: &Value,
+        sink: mpsc::Sender<String>,
+        timing: &mut StreamTiming,
+    ) -> Result<StreamOutcome, UpstreamError> {
         let thinking = thinking_parameter(cfg, query)?;
         if cfg.backend == "aizex" || cfg.protocol == "responses" {
-            return self.complete_responses(cfg, query, sink).await;
+            return self.complete_responses(cfg, query, sink, timing).await;
         }
-        self.complete_chat(cfg, query, sink, thinking).await
+        self.complete_chat(cfg, query, sink, thinking, timing).await
     }
 
     async fn complete_responses(
@@ -167,6 +227,7 @@ impl UpstreamClient {
         cfg: &ResolvedModelConfig,
         query: &Value,
         sink: mpsc::Sender<String>,
+        timing: &mut StreamTiming,
     ) -> Result<StreamOutcome, UpstreamError> {
         if query.get("seed").is_some_and(|v| !v.is_null()) {
             return Err(UpstreamError::internal());
@@ -197,6 +258,9 @@ impl UpstreamClient {
         );
         obj.insert("stream".to_string(), Value::Bool(true));
         obj.insert("store".to_string(), Value::Bool(false));
+        if let Some(key) = prompt_cache_key(query) {
+            obj.insert("prompt_cache_key".to_owned(), json!(key));
+        }
         if let Some(tc) = query.get("tool_choice").filter(|v| !v.is_null()) {
             obj.insert("tool_choice".to_string(), tc.clone());
         }
@@ -207,6 +271,7 @@ impl UpstreamClient {
         while let Some(chunk) = resp.chunk().await.map_err(|_| UpstreamError::internal())? {
             let mut pending = Vec::new();
             let decoded = parser.feed(&chunk, &mut |delta| pending.push(delta.to_string()));
+            timing.record_first_token(&pending);
             for delta in pending {
                 let _ = sink.send(delta).await;
             }
@@ -224,6 +289,7 @@ impl UpstreamClient {
         query: &Value,
         sink: mpsc::Sender<String>,
         thinking: Option<Value>,
+        timing: &mut StreamTiming,
     ) -> Result<StreamOutcome, UpstreamError> {
         let query_stream = query
             .get("stream")
@@ -237,6 +303,9 @@ impl UpstreamClient {
             "max_tokens": query.get("max_new_tokens").and_then(Value::as_u64).unwrap_or(1024),
         });
         if let Some(obj) = payload.as_object_mut() {
+            if let Some(key) = prompt_cache_key(query) {
+                obj.insert("prompt_cache_key".to_owned(), json!(key));
+            }
             if let Some(thinking) = thinking {
                 obj.insert("thinking".to_owned(), thinking);
             }
@@ -272,6 +341,7 @@ impl UpstreamClient {
             while let Some(chunk) = resp.chunk().await.map_err(|_| UpstreamError::internal())? {
                 let mut pending = Vec::new();
                 let decoded = parser.feed(&chunk, &mut |delta| pending.push(delta.to_string()));
+                timing.record_first_token(&pending);
                 for delta in pending {
                     let _ = sink.send(delta).await;
                 }
@@ -311,8 +381,16 @@ mod tests {
         };
         assert_eq!(thinking_parameter(&profile, &json!({})), Ok(None));
         let off = json!({"thinking_mode": "disabled"});
-        assert_eq!(thinking_parameter(&profile, &off), Ok(Some(json!({"type": "disabled"}))));
-        assert_eq!(thinking_parameter(&profile, &json!({"thinking_mode": false})).unwrap_err().status_code, 400);
+        assert_eq!(
+            thinking_parameter(&profile, &off),
+            Ok(Some(json!({"type": "disabled"})))
+        );
+        assert_eq!(
+            thinking_parameter(&profile, &json!({"thinking_mode": false}))
+                .unwrap_err()
+                .status_code,
+            400
+        );
         profile.backend = "ollama".to_owned();
         assert!(thinking_parameter(&profile, &off).is_ok());
         profile.name = "other-model".to_owned();

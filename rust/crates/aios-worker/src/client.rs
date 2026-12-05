@@ -12,7 +12,7 @@
 //! * every frame is capped at [`RESIDENT_FRAME_MAX_BYTES`].
 //!
 //! Timeouts are enforced by the caller: `ping`/`execute` take an explicit
-//! timeout, and the AF_UNIX socket also gets matching read/write timeouts.
+//! timeout. Socket writes are bounded and the background reader has no idle timeout.
 //! Any EOF, timeout or framing failure is surfaced as an [`std::io::Error`];
 //! the supervisor uses that to decide that a resident worker crashed.
 //!
@@ -20,7 +20,7 @@
 //! desynchronised, so every later call fails fast and the supervisor must
 //! rebuild the worker instead of silently replaying work.
 
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Duration;
 
@@ -53,7 +53,7 @@ enum ClientIo {
     /// worker is the listener when started with `--listen <socket>`).
     #[cfg(unix)]
     Unix {
-        /// Writing side of the socket (also owns the read/write timeouts).
+        /// Writing side of the socket, with a per-request write timeout.
         stream: std::os::unix::net::UnixStream,
         /// Background frame reader sharing the socket.
         frames: FrameReader,
@@ -98,8 +98,8 @@ impl std::fmt::Debug for ResidentClient {
 impl ResidentClient {
     /// Connect to an AF_UNIX resident worker socket.
     ///
-    /// The caller owns timeout policy: it may set socket timeouts on the
-    /// returned client implicitly through `ping`/`execute` timeouts.
+    /// Read timeouts are enforced at the request boundary. Idle connections
+    /// remain usable regardless of the last request's timeout.
     ///
     /// # Errors
     /// Propagates the `connect`/`try_clone` failure.
@@ -267,7 +267,6 @@ impl ResidentClient {
         match &mut self.io {
             #[cfg(unix)]
             ClientIo::Unix { stream, .. } => {
-                stream.set_read_timeout(Some(timeout))?;
                 stream.set_write_timeout(Some(timeout))?;
                 stream.write_all(frame)?;
                 stream.flush()
@@ -310,6 +309,17 @@ impl ResidentClient {
     }
 }
 
+impl Drop for ResidentClient {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let ClientIo::Unix { stream, .. } = &self.io {
+            // The reader holds a cloned socket; dropping only this handle
+            // cannot interrupt its blocking read.
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
 /// Whether an I/O error means the peer has already gone away.
 fn is_peer_gone(error: &io::Error) -> bool {
     matches!(
@@ -336,12 +346,13 @@ impl std::fmt::Debug for FrameReader {
 
 impl FrameReader {
     /// Spawn the detached reader thread.
-    fn spawn(mut reader: Box<dyn Read + Send>) -> Self {
-        let (sender, receiver) = mpsc::channel();
+    fn spawn(reader: Box<dyn Read + Send>) -> Self {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let mut reader = BufReader::with_capacity(16 * 1024, reader);
         let spawn_result = std::thread::Builder::new()
             .name("aios-resident-frames".to_owned())
             .spawn(move || loop {
-                match read_protocol_frame(&mut *reader) {
+                match read_protocol_frame(&mut reader) {
                     Ok(Some(frame)) => {
                         if sender.send(Ok(frame)).is_err() {
                             return;
@@ -395,12 +406,16 @@ impl FrameReader {
 /// 4-byte big-endian length prefix framing.
 ///
 /// Returns `Ok(None)` only for a clean EOF at a frame boundary.
-fn read_protocol_frame(reader: &mut dyn Read) -> io::Result<Option<Vec<u8>>> {
+fn read_protocol_frame(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
     loop {
-        let Some(first) = read_byte(reader)? else {
-            return Ok(None);
+        let first = match reader.fill_buf() {
+            Ok([]) => return Ok(None),
+            Ok(buffer) => buffer[0],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
         };
         if first == 0 {
+            reader.consume(1);
             // Length-prefixed frame: first byte of the u32 is always 0 for a
             // legal frame (the cap is far below 16 MiB).
             let mut length = [0u8; 4];
@@ -419,26 +434,28 @@ fn read_protocol_frame(reader: &mut dyn Read) -> io::Result<Option<Vec<u8>>> {
             reader.read_exact(&mut frame)?;
             return Ok(Some(frame));
         }
-        if first == b'\n' {
-            // A bare blank line is a keep-alive; ignore it.
-            continue;
-        }
-        let mut frame = vec![first];
+        let mut frame = Vec::new();
         loop {
-            match read_byte(reader)? {
-                Some(b'\n') => break,
-                Some(byte) => {
-                    frame.push(byte);
-                    if frame.len() > RESIDENT_FRAME_MAX_BYTES {
-                        return Err(frame_too_large());
-                    }
-                }
-                None => {
+            let buffer = match reader.fill_buf() {
+                Ok([]) => {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "resident frame ended without a newline",
                     ))
                 }
+                Ok(buffer) => buffer,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            let newline = buffer.iter().position(|&byte| byte == b'\n');
+            let length = newline.unwrap_or(buffer.len());
+            if frame.len() + length > RESIDENT_FRAME_MAX_BYTES {
+                return Err(frame_too_large());
+            }
+            frame.extend_from_slice(&buffer[..length]);
+            reader.consume(length + usize::from(newline.is_some()));
+            if newline.is_some() {
+                break;
             }
         }
         if frame.last() == Some(&b'\r') {
@@ -449,18 +466,6 @@ fn read_protocol_frame(reader: &mut dyn Read) -> io::Result<Option<Vec<u8>>> {
             continue;
         }
         return Ok(Some(frame));
-    }
-}
-
-fn read_byte(reader: &mut dyn Read) -> io::Result<Option<u8>> {
-    let mut byte = [0u8; 1];
-    loop {
-        match reader.read(&mut byte) {
-            Ok(0) => return Ok(None),
-            Ok(_) => return Ok(Some(byte[0])),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
     }
 }
 

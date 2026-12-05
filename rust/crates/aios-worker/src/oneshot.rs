@@ -15,7 +15,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use aios_proto::{Ticket, RESULT_MAX_BYTES};
+use aios_proto::{SandboxPolicy, SandboxReport, Ticket, OP_PROJECT_ZIP_VERIFY, RESULT_MAX_BYTES};
 use serde_json::{json, Value};
 
 use crate::tools;
@@ -41,6 +41,10 @@ pub struct OneShotConfig {
     pub result: PathBuf,
     /// Optional workspace to enter before executing.
     pub workspace: Option<PathBuf>,
+    /// Observed sandbox enforcement from startup, if configured by the binary.
+    pub sandbox: Option<SandboxReport>,
+    /// Pending trusted ZIP policy. It applies only to a validated ZIP ticket.
+    pub zip_sandbox_policy: Option<SandboxPolicy>,
 }
 
 impl OneShotConfig {
@@ -51,6 +55,8 @@ impl OneShotConfig {
             ticket: ticket.into(),
             result: result.into(),
             workspace: None,
+            sandbox: None,
+            zip_sandbox_policy: None,
         }
     }
 }
@@ -118,7 +124,16 @@ pub fn run(config: &OneShotConfig) -> i32 {
             EXIT_OPERATION_FAILED,
         );
     }
-    if !ticket.operation.is_native() {
+    let verify_zip = ticket.operation.as_str() == OP_PROJECT_ZIP_VERIFY;
+    if config.zip_sandbox_policy.is_some() && !verify_zip {
+        eprintln!("aios-worker: ZIP sandbox opt-in requires a delivery ZIP ticket");
+        return finish(
+            &config.result,
+            &failure_document(&task_id),
+            EXIT_OPERATION_FAILED,
+        );
+    }
+    if !ticket.operation.is_native() && !verify_zip {
         // `project.test` / `project.patch_check` belong to the Python
         // engineering runner; the native one-shot binary must never pretend to
         // run them.
@@ -133,8 +148,19 @@ pub fn run(config: &OneShotConfig) -> i32 {
         );
     }
 
-    match tools::execute(ticket.operation, &ticket.parameters) {
-        Ok(result) => finish(&config.result, &success_document(&ticket.id, result), 0),
+    let outcome = if verify_zip {
+        verify_delivery(config)
+    } else {
+        tools::execute(ticket.operation, &ticket.parameters)
+    };
+    match outcome {
+        Ok(result) => {
+            let mut output = success_document(&ticket.id, result);
+            if let Some(sandbox) = &config.sandbox {
+                output["sandbox"] = json!(sandbox);
+            }
+            finish(&config.result, &output, 0)
+        }
         Err(error) => {
             eprintln!("aios-worker: {} failed: {error}", ticket.operation);
             finish(
@@ -144,6 +170,30 @@ pub fn run(config: &OneShotConfig) -> i32 {
             )
         }
     }
+}
+
+fn verify_delivery(config: &OneShotConfig) -> Result<Value, tools::ToolError> {
+    if config.workspace.is_none() {
+        return Err(tools::invalid(
+            "delivery verification requires an attempt workspace",
+        ));
+    }
+    let interpreter = std::env::var_os(crate::project_zip::PYTHON_ENV)
+        .map(PathBuf::from)
+        .ok_or_else(|| tools::invalid("delivery verification interpreter is not configured"))?;
+    let Some(policy) = config.zip_sandbox_policy.as_ref() else {
+        return crate::project_zip::verify(&interpreter);
+    };
+    let workspace = std::env::current_dir()
+        .map_err(|error| tools::invalid(format!("resolve trusted ZIP workspace: {error}")))?;
+    let interpreter = interpreter
+        .canonicalize()
+        .map_err(|error| tools::invalid(format!("resolve trusted ZIP interpreter: {error}")))?;
+    let report = aios_cgroup::apply_zip_sandbox(policy, &workspace, &interpreter)
+        .map_err(|error| tools::invalid(format!("required ZIP sandbox failed: {error}")))?;
+    let mut result = crate::project_zip::verify(&interpreter)?;
+    result["sandbox"] = json!(report);
+    Ok(result)
 }
 
 /// Block until the parent writes the Go byte; `true` only for a single `G`.

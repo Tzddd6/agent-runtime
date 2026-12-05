@@ -30,14 +30,16 @@ fn map_checkpoint_err(err: String) -> PyErr {
 #[pyfunction]
 #[pyo3(signature = (output_json, contract_json = None))]
 fn validate_contract(
+    py: Python<'_>,
     output_json: &str,
     contract_json: Option<&str>,
 ) -> PyResult<(bool, Option<String>)> {
-    let output_val: serde_json::Value = serde_json::from_str(output_json)
+    let output_val: serde_json::Value = py
+        .detach(|| serde_json::from_str(output_json))
         .map_err(|e| PyValueError::new_err(format!("Invalid output JSON: {e}")))?;
     let contract_val: Option<serde_json::Value> = match contract_json {
         Some(raw) => Some(
-            serde_json::from_str(raw)
+            py.detach(|| serde_json::from_str(raw))
                 .map_err(|e| PyValueError::new_err(format!("Invalid contract JSON: {e}")))?,
         ),
         None => None,
@@ -54,8 +56,9 @@ fn validate_workflow_id(workflow_id: &str) -> PyResult<()> {
 }
 
 #[pyfunction]
-fn validate_tool_params(name: &str, params_json: &str) -> PyResult<()> {
-    let params_val: serde_json::Value = serde_json::from_str(params_json)
+fn validate_tool_params(py: Python<'_>, name: &str, params_json: &str) -> PyResult<()> {
+    let params_val: serde_json::Value = py
+        .detach(|| serde_json::from_str(params_json))
         .map_err(|_| PyValueError::new_err("Invalid tool parameters"))?;
     rust_validate_tool_params(name, &params_val).map_err(PyValueError::new_err)
 }
@@ -66,8 +69,9 @@ fn is_read_only_tool(name: &str) -> bool {
 }
 
 #[pyfunction]
-fn plan_tool_batch(calls_json: &str) -> PyResult<String> {
-    let calls: Vec<serde_json::Value> = serde_json::from_str(calls_json)
+fn plan_tool_batch(py: Python<'_>, calls_json: &str) -> PyResult<String> {
+    let calls: Vec<serde_json::Value> = py
+        .detach(|| serde_json::from_str(calls_json))
         .map_err(|_| PyValueError::new_err("Invalid tool parameters"))?;
     let plan = rust_plan_tool_batch(&calls).map_err(PyValueError::new_err)?;
     serde_json::to_string(&plan).map_err(|e| PyRuntimeError::new_err(e.to_string()))
@@ -75,8 +79,13 @@ fn plan_tool_batch(calls_json: &str) -> PyResult<String> {
 
 #[pyfunction]
 #[pyo3(signature = (history_json, keep_recent_tools = 2))]
-fn compact_history_json(history_json: &str, keep_recent_tools: usize) -> PyResult<String> {
-    let history: Vec<serde_json::Value> = serde_json::from_str(history_json)
+fn compact_history_json(
+    py: Python<'_>,
+    history_json: &str,
+    keep_recent_tools: usize,
+) -> PyResult<String> {
+    let history: Vec<serde_json::Value> = py
+        .detach(|| serde_json::from_str(history_json))
         .map_err(|e| PyValueError::new_err(format!("Invalid history JSON: {e}")))?;
     let compacted = compact_history_for_model(&history, keep_recent_tools);
     serde_json::to_string(&compacted).map_err(|e| PyRuntimeError::new_err(e.to_string()))
@@ -105,8 +114,9 @@ impl PyGraphStore {
         self.inner.finish_active(wf_id);
     }
 
-    fn publish_json(&self, snapshot_json: &str) -> PyResult<()> {
-        let snap: WorkflowGraphSnapshot = serde_json::from_str(snapshot_json)
+    fn publish_json(&self, py: Python<'_>, snapshot_json: &str) -> PyResult<()> {
+        let snap: WorkflowGraphSnapshot = py
+            .detach(|| serde_json::from_str(snapshot_json))
             .map_err(|e| PyValueError::new_err(format!("Invalid graph snapshot JSON: {e}")))?;
         self.inner.publish(snap);
         Ok(())
@@ -153,7 +163,8 @@ impl PyCheckpointStore {
         task_id: &str,
         event_json: &str,
     ) -> PyResult<()> {
-        let event_val: serde_json::Value = serde_json::from_str(event_json)
+        let event_val: serde_json::Value = py
+            .detach(|| serde_json::from_str(event_json))
             .map_err(|e| PyValueError::new_err(format!("Invalid event JSON: {e}")))?;
         py.detach(|| {
             self.inner
@@ -188,12 +199,13 @@ impl PyCheckpointStore {
         let task_state = TaskState::from_str(state).map_err(PyValueError::new_err)?;
         let result_val: Option<serde_json::Value> = match result_json {
             Some(raw) => Some(
-                serde_json::from_str(raw)
+                py.detach(|| serde_json::from_str(raw))
                     .map_err(|e| PyValueError::new_err(format!("Invalid result JSON: {e}")))?,
             ),
             None => None,
         };
-        let event_val: serde_json::Value = serde_json::from_str(event_json)
+        let event_val: serde_json::Value = py
+            .detach(|| serde_json::from_str(event_json))
             .map_err(|e| PyValueError::new_err(format!("Invalid event JSON: {e}")))?;
         py.detach(|| {
             self.inner.append_state_record(
@@ -215,7 +227,8 @@ impl PyCheckpointStore {
         py: Python<'_>,
         snapshot_json: &str,
     ) -> PyResult<Option<String>> {
-        let snapshot: CheckpointSnapshot = serde_json::from_str(snapshot_json)
+        let snapshot: CheckpointSnapshot = py
+            .detach(|| serde_json::from_str(snapshot_json))
             .map_err(|e| PyValueError::new_err(format!("Invalid snapshot JSON: {e}")))?;
         let path = py
             .detach(|| self.inner.save_full_snapshot(&snapshot))
@@ -228,7 +241,8 @@ impl PyCheckpointStore {
         py: Python<'_>,
         snapshot_json: &str,
     ) -> PyResult<Option<String>> {
-        let snapshot: CheckpointSnapshot = serde_json::from_str(snapshot_json)
+        let snapshot: CheckpointSnapshot = py
+            .detach(|| serde_json::from_str(snapshot_json))
             .map_err(|e| PyValueError::new_err(format!("Invalid snapshot JSON: {e}")))?;
         let path = py
             .detach(|| self.inner.compact_on_finish(&snapshot))
@@ -276,8 +290,9 @@ pub struct PyDag {
 #[pymethods]
 impl PyDag {
     #[new]
-    fn new(wf_id: &str, nodes_json: &str) -> PyResult<Self> {
-        let specs: Vec<DagNodeSpec> = serde_json::from_str(nodes_json)
+    fn new(py: Python<'_>, wf_id: &str, nodes_json: &str) -> PyResult<Self> {
+        let specs: Vec<DagNodeSpec> = py
+            .detach(|| serde_json::from_str(nodes_json))
             .map_err(|e| PyValueError::new_err(format!("Invalid DAG node specs JSON: {e}")))?;
         let dag = WorkflowDag::new(wf_id, specs).map_err(PyValueError::new_err)?;
         Ok(Self { inner: dag })
@@ -287,8 +302,14 @@ impl PyDag {
         self.inner.detect_cycle().map_err(PyValueError::new_err)
     }
 
-    fn spawn_batch(&mut self, parent_id: &str, spawned_json: &str) -> PyResult<Vec<String>> {
-        let spawned: Vec<DagNodeSpec> = serde_json::from_str(spawned_json)
+    fn spawn_batch(
+        &mut self,
+        py: Python<'_>,
+        parent_id: &str,
+        spawned_json: &str,
+    ) -> PyResult<Vec<String>> {
+        let spawned: Vec<DagNodeSpec> = py
+            .detach(|| serde_json::from_str(spawned_json))
             .map_err(|e| PyValueError::new_err(format!("Invalid spawned tasks JSON: {e}")))?;
         self.inner
             .spawn_batch(parent_id, spawned)

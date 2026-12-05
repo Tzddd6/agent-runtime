@@ -44,7 +44,8 @@ impl ModelServiceClient {
         on_delta: Option<Py<PyAny>>,
         timeout_s: f64,
     ) -> PyResult<String> {
-        let value: Value = serde_json::from_str(value_json)
+        let value: Value = py
+            .detach(|| serde_json::from_str(value_json))
             .map_err(|_| PyValueError::new_err("Invalid JSON payload"))?;
         self.dispatch(py, op, value, on_delta, timeout_s)
     }
@@ -130,6 +131,7 @@ impl ModelServiceClient {
             }
         })?;
 
-        serde_json::to_string(&result_val).map_err(|err| PyRuntimeError::new_err(err.to_string()))
+        py.detach(|| serde_json::to_string(&result_val))
+            .map_err(|err| PyRuntimeError::new_err(err.to_string()))
     }
 }

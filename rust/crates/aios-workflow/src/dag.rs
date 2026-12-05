@@ -208,12 +208,20 @@ pub struct WorkflowGraphSnapshot {
     pub truncated: bool,
 }
 
+/// Definitions of a successful dynamic spawn in durable completion order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpawnedTaskBatch {
+    pub parent: String,
+    pub tasks: Vec<DagNodeSpec>,
+}
+
 /// In-memory workflow DAG supporting cycle checks, dynamic spawning, and fault isolation.
 #[derive(Debug, Clone)]
 pub struct WorkflowDag {
     workflow_id: String,
     order: Vec<String>,
     nodes: HashMap<String, DagNodeState>,
+    spawned: Vec<SpawnedTaskBatch>,
 }
 
 impl WorkflowDag {
@@ -245,6 +253,7 @@ impl WorkflowDag {
             workflow_id: workflow_id.to_string(),
             order,
             nodes,
+            spawned: Vec::new(),
         };
         if let Some(cycle) = dag.detect_cycle()? {
             return Err(format!(
@@ -386,7 +395,25 @@ impl WorkflowDag {
             .keys()
             .any(|id| !added.contains(id.as_str()));
         match self.detect_cycle_from(&added_ids, |id| rewired_old_join || added.contains(id)) {
-            Ok(None) => Ok(added_ids),
+            Ok(None) => {
+                let tasks = added_ids
+                    .iter()
+                    .filter_map(|id| {
+                        let mut spec = self.nodes.get(id)?.spec.clone();
+                        spec.wire_into.retain(|target| {
+                            self.nodes
+                                .get(target)
+                                .is_some_and(|join| join.spec.depends_on.contains(id))
+                        });
+                        Some(spec)
+                    })
+                    .collect();
+                self.spawned.push(SpawnedTaskBatch {
+                    parent: parent_id.to_owned(),
+                    tasks,
+                });
+                Ok(added_ids)
+            }
             Ok(Some(cycle)) => {
                 // The path can start with an observer outside the closed cycle.
                 let closing = cycle.last().expect("cycle paths include a closing node");
@@ -450,6 +477,10 @@ impl WorkflowDag {
             }
         }
         newly_skipped
+    }
+
+    pub(crate) fn spawned_batches(&self) -> &[SpawnedTaskBatch] {
+        &self.spawned
     }
 
     /// Returns waiting task IDs whose dependencies have all succeeded.

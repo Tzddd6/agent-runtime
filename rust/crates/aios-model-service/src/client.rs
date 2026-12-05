@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, BufReader, Read, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+#[cfg(not(target_os = "linux"))]
+use std::process::{ChildStdin, ChildStdout};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
@@ -50,6 +52,7 @@ impl std::error::Error for ClientError {}
 enum ClientReader {
     #[cfg(target_os = "linux")]
     Unix(BufReader<std::os::unix::net::UnixStream>),
+    #[cfg(not(target_os = "linux"))]
     Pipe(BufReader<ChildStdout>),
 }
 
@@ -58,6 +61,7 @@ impl Read for ClientReader {
         match self {
             #[cfg(target_os = "linux")]
             Self::Unix(inner) => inner.read(buf),
+            #[cfg(not(target_os = "linux"))]
             Self::Pipe(inner) => inner.read(buf),
         }
     }
@@ -66,6 +70,7 @@ impl Read for ClientReader {
 enum ClientWriter {
     #[cfg(target_os = "linux")]
     Unix(std::os::unix::net::UnixStream),
+    #[cfg(not(target_os = "linux"))]
     Pipe(ChildStdin),
 }
 
@@ -73,7 +78,8 @@ impl ClientWriter {
     fn shutdown_write(&mut self) {
         let _ = self.flush();
         #[cfg(target_os = "linux")]
-        if let Self::Unix(inner) = self {
+        {
+            let Self::Unix(inner) = self;
             let _ = inner.shutdown(std::net::Shutdown::Write);
         }
     }
@@ -84,6 +90,7 @@ impl Write for ClientWriter {
         match self {
             #[cfg(target_os = "linux")]
             Self::Unix(inner) => inner.write(buf),
+            #[cfg(not(target_os = "linux"))]
             Self::Pipe(inner) => inner.write(buf),
         }
     }
@@ -92,6 +99,7 @@ impl Write for ClientWriter {
         match self {
             #[cfg(target_os = "linux")]
             Self::Unix(inner) => inner.flush(),
+            #[cfg(not(target_os = "linux"))]
             Self::Pipe(inner) => inner.flush(),
         }
     }
@@ -100,6 +108,62 @@ impl Write for ClientWriter {
 enum Incoming {
     Deltas,
     Frame(ServerFrame),
+    Cancelled,
+}
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: bool,
+    next: usize,
+    watchers: HashMap<usize, mpsc::Sender<Incoming>>,
+}
+
+/// Wakes in-flight IPC requests as soon as cancellation is requested.
+#[derive(Clone, Default)]
+pub struct CancelHandle(Arc<Mutex<CancelState>>);
+
+impl CancelHandle {
+    pub fn cancel(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        state.cancelled = true;
+        for (_, watcher) in state.watchers.drain() {
+            let _ = watcher.send(Incoming::Cancelled);
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .cancelled
+    }
+
+    fn listen(&self, sender: &mpsc::Sender<Incoming>) -> Option<CancelWatch<'_>> {
+        let mut state = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        if state.cancelled {
+            return None;
+        }
+        let id = state.next;
+        state.next = state.next.wrapping_add(1);
+        state.watchers.insert(id, sender.clone());
+        Some(CancelWatch { handle: self, id })
+    }
+}
+
+struct CancelWatch<'a> {
+    handle: &'a CancelHandle,
+    id: usize,
+}
+
+impl Drop for CancelWatch<'_> {
+    fn drop(&mut self) {
+        self.handle
+            .0
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .watchers
+            .remove(&self.id);
+    }
 }
 
 struct PendingResponse {
@@ -341,17 +405,23 @@ impl ServiceClient {
         value: Value,
         on_delta: &mut dyn FnMut(&str),
         timeout: Duration,
-        cancelled: &dyn Fn() -> bool,
+        cancelled: &CancelHandle,
     ) -> Result<Value, ClientError> {
         self.request_inner("complete", value, on_delta, timeout, Some(cancelled))
     }
 
     fn request_inner(
-        &self, op: &str, value: Value, on_delta: &mut dyn FnMut(&str),
-        timeout: Duration, cancelled: Option<&dyn Fn() -> bool>,
+        &self,
+        op: &str,
+        value: Value,
+        on_delta: &mut dyn FnMut(&str),
+        timeout: Duration,
+        cancelled: Option<&CancelHandle>,
     ) -> Result<Value, ClientError> {
-        let stopped = || ClientError::Remote { code: "CANCELLED".into(), message: "Request cancelled".into() };
-        if cancelled.is_some_and(|check| check()) { return Err(stopped()); }
+        let stopped = || ClientError::Remote {
+            code: "CANCELLED".into(),
+            message: "Request cancelled".into(),
+        };
         let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut frame = ClientFrame {
             id: req_id,
@@ -374,6 +444,10 @@ impl ServiceClient {
             }
         }
         let (sender, rx) = mpsc::channel();
+        let _cancel_watch = match cancelled {
+            Some(handle) => Some(handle.listen(&sender).ok_or_else(stopped)?),
+            None => None,
+        };
         let deltas = Arc::new(Mutex::new(Vec::new()));
 
         {
@@ -407,10 +481,13 @@ impl ServiceClient {
             armed: true,
         };
 
+        if cancelled.is_some_and(CancelHandle::is_cancelled) {
+            return Err(stopped());
+        }
         self.send_frame(&frame)?;
         drop(frame);
         loop {
-            if cancelled.is_some_and(|check| check()) {
+            if cancelled.is_some_and(CancelHandle::is_cancelled) {
                 drop(pending_guard);
                 let _ = self.cancel(req_id);
                 return Err(stopped());
@@ -421,11 +498,20 @@ impl ServiceClient {
                 return Err(ClientError::Timeout);
             };
 
-            let interval = if cancelled.is_some() { remaining.min(Duration::from_millis(40)) } else { remaining };
-            match rx.recv_timeout(interval) {
+            match rx.recv_timeout(remaining) {
+                Ok(Incoming::Cancelled) => {
+                    drop(pending_guard);
+                    let _ = self.cancel(req_id);
+                    return Err(stopped());
+                }
                 Ok(Incoming::Deltas) => {
                     let batch = std::mem::take(&mut *deltas.lock().expect("delta queue poisoned"));
                     for delta in batch {
+                        if cancelled.is_some_and(CancelHandle::is_cancelled) {
+                            drop(pending_guard);
+                            let _ = self.cancel(req_id);
+                            return Err(stopped());
+                        }
                         if Instant::now() >= deadline {
                             drop(pending_guard);
                             let _ = self.cancel(req_id);
@@ -466,7 +552,6 @@ impl ServiceClient {
                     }
                 },
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if interval < remaining { continue; }
                     drop(pending_guard);
                     let _ = self.cancel(req_id);
                     return Err(ClientError::Timeout);

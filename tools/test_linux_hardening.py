@@ -229,24 +229,87 @@ def _delegation_state(root: Path) -> Dict[str, Any]:
     return state
 
 
-def _probe_writable(root: Path) -> Dict[str, Any]:
-    """Create and remove a throwaway child cgroup to prove real write delegation."""
-    probe = root / f"probe_{os.getpid()}_{int(time.time() * 1000) % 100000}"
-    try:
-        probe.mkdir()
-        try:
-            probe.rmdir()
-        finally:
-            if probe.exists():
-                os.rmdir(probe)
-        return {"ok": True, "path": str(probe)}
-    except OSError as exc:
+def evaluate_preconditions(root, *, linux=None, sysfs_prefix="/sys/fs/cgroup"):
+    """Verify delegation, child limits and cleanup without launching a worker."""
+    if linux is None:
+        linux = sys.platform == "linux"
+    root = Path(root)
+    mount = Path(sysfs_prefix).resolve()
+    required = {"cpu", "memory", "pids"}
+    checks = []
+    controllers = []
+
+    def record(name, ok, detail):
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+        return ok
+
+    def result():
+        failure = next((item for item in checks if not item["ok"]), None)
         return {
-            "ok": False,
-            "path": str(probe),
-            "errno": exc.errno,
-            "error": f"{type(exc).__name__}: {exc}",
+            "ok": failure is None,
+            "reason_code": failure["name"] if failure else None,
+            "detail": failure["detail"] if failure else "",
+            "controllers": controllers,
+            "checks": checks,
         }
+
+    if not record("NOT_LINUX", linux, "hard cgroup v2 isolation requires Linux"):
+        return result()
+    if not record("ROOT_MISSING", root.is_dir(), f"cgroup root {root} does not exist"):
+        return result()
+    resolved = root.resolve()
+    if not record("NOT_UNDER_SYSFS_CGROUP", mount in resolved.parents, f"{resolved} must be below {mount}"):
+        return result()
+    try:
+        controllers = (root / "cgroup.controllers").read_text().split()
+    except OSError as exc:
+        record("CONTROLLERS_MISSING", False, f"cannot read cgroup.controllers: {exc}")
+        return result()
+    missing = sorted(required - set(controllers))
+    if not record("CONTROLLERS_MISSING", not missing, f"missing delegated controllers: {missing}"):
+        return result()
+    if not record("CGROUP_KILL_MISSING", (root / "cgroup.kill").is_file(), "cgroup.kill is required"):
+        return result()
+
+    def write_and_read(path, value):
+        path.write_text(value + "\n", encoding="utf-8")
+        return path.read_text(encoding="utf-8").strip()
+
+    probe = leaf = None
+    stage = "SUBTREE_CONTROL_DENIED"
+    try:
+        root_subtree = root / "cgroup.subtree_control"
+        enabled = {item.lstrip("+") for item in root_subtree.read_text().split()}
+        if not required <= enabled:
+            raise OSError("delegated root has not enabled +cpu +memory +pids")
+        probe = Path(tempfile.mkdtemp(prefix="hardening_probe_", dir=root))
+        child_controls = write_and_read(probe / "cgroup.subtree_control", "+cpu +memory +pids")
+        if not required <= {item.lstrip("+") for item in child_controls.split()}:
+            raise OSError("probe did not enable the required controllers")
+        record("SUBTREE_CONTROL_DENIED", True, "probe subtree delegation verified")
+        stage = "LIMITS_NOT_ENFORCED"
+        leaf = probe / "leaf"
+        leaf.mkdir()
+        for control, value in (("pids.max", "7"), ("memory.max", str(32 * MIB)),
+                               ("cpu.max", "50000 100000")):
+            if write_and_read(leaf / control, value) != value:
+                raise OSError(f"{control} did not read back the expected value")
+        record("LIMITS_NOT_ENFORCED", True, "probe cgroup limits read back exactly")
+    except OSError as exc:
+        record(stage, False, str(exc))
+    finally:
+        try:
+            if probe is not None:
+                if mount != Path("/sys/fs/cgroup"):
+                    # Test callers can inject an ordinary temporary filesystem.
+                    shutil.rmtree(probe)
+                else:
+                    if leaf is not None and leaf.exists():
+                        leaf.rmdir()
+                    probe.rmdir()
+        except OSError as exc:
+            record("PROBE_CLEANUP_FAILED", False, f"cannot remove delegated probe: {exc}")
+    return result()
 
 
 def _reap_until(proc: subprocess.Popen, timeout: float = 10.0) -> Optional[int]:
@@ -1002,52 +1065,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _skip(f"cgroup root does not exist: {root}", args.out)
 
     state = _delegation_state(root)
-    if not state["under_cgroupfs"]:
-        report = {
-            "schema": SCHEMA,
-            "generated_at": _now(),
-            "status": "misconfigured",
-            "reason": "cgroup root must resolve under /sys/fs/cgroup/",
-            "cgroup_root": state,
-        }
-        _write_report(args.out, report)
-        print(
-            "LINUX_HARDENING "
-            + json.dumps({"status": "misconfigured", "reason": report["reason"], "path": str(root)}),
-            flush=True,
-        )
-        return 2
-    controls = {c.lstrip("+") for c in state["subtree_control"].split()}
-    missing = {"cpu", "memory", "pids"} - controls
-    if missing:
-        report = {
-            "schema": SCHEMA,
-            "generated_at": _now(),
-            "status": "misconfigured",
-            "reason": f"delegated subtree is missing {sorted(missing)} in cgroup.subtree_control",
-            "cgroup_root": state,
-        }
-        _write_report(args.out, report)
-        print(
-            "LINUX_HARDENING "
-            + json.dumps(
-                {
-                    "status": "misconfigured",
-                    "reason": report["reason"],
-                    "subtree_control": state["subtree_control"],
-                }
-            ),
-            flush=True,
-        )
-        return 2
-
-    probe = _probe_writable(root)
+    probe = evaluate_preconditions(root)
     if not probe["ok"]:
         report = {
             "schema": SCHEMA,
             "generated_at": _now(),
             "status": "misconfigured",
-            "reason": "delegated subtree is not writable",
+            "reason": probe["detail"],
+            "precondition": probe,
             "probe": probe,
             "cgroup_root": state,
         }

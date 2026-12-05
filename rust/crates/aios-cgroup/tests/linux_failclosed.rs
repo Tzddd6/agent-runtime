@@ -166,6 +166,7 @@ fn windows_manager_uses_job_objects_and_runs_a_real_attempt() {
         env: BTreeMap::new(),
         cwd: None,
         stdin_pipe: false,
+        pdeathsig: false,
         stdout_log: Some(log.clone()),
         stderr_log: Some(log),
     };
@@ -379,6 +380,7 @@ mod linux_kernel {
             env: BTreeMap::new(),
             cwd: None,
             stdin_pipe: true,
+            pdeathsig: true,
             stdout_log: Some(log.clone()),
             stderr_log: Some(log),
         };

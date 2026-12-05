@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use aios_proto::{Operation, Receipt, ResourceLimits, Ticket, RECEIPT_RING_CAPACITY};
+use aios_proto::{OomEvent, Operation, Receipt, ResourceLimits, Ticket, RECEIPT_RING_CAPACITY};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 
@@ -91,6 +91,9 @@ pub enum ProcessServiceError {
     /// The parameters are not a valid ticket document.
     #[error("invalid operation parameters: {0}")]
     InvalidParameters(String),
+    /// The attempt's own kernel cgroup reports an OOM kill.
+    #[error("Worker was killed by its cgroup memory limit")]
+    OomKilled { event: Box<OomEvent> },
     /// The worker did not finish inside its deadline.
     #[error("Worker deadline exceeded")]
     DeadlineExceeded,
@@ -167,7 +170,8 @@ impl ProcessService {
         python_fixture_only: bool,
     ) -> Result<Self, ProcessServiceError> {
         std::fs::create_dir_all(&config.root).map_err(ExecutorError::Io)?;
-        let executor = NativeExecutor::with_python_fixture(config.executor.clone(), python_fixture_only)?;
+        let executor =
+            NativeExecutor::with_python_fixture(config.executor.clone(), python_fixture_only)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 config,
@@ -189,6 +193,11 @@ impl ProcessService {
         &self.inner.executor
     }
 
+    /// The same isolation manager used for every attempted worker.
+    pub fn cgroup_manager(&self) -> Arc<aios_cgroup::CgroupManager> {
+        self.inner.executor.cgroup_manager()
+    }
+
     /// Run one isolated operation and return its result document.
     ///
     /// # Errors
@@ -206,7 +215,15 @@ impl ProcessService {
         timeout: f64,
         observer: Option<&(dyn Fn(&Receipt) + Send + Sync)>,
     ) -> Result<Value, ProcessServiceError> {
-        self.run_measured(agent, operation, parameters, resources, timeout, observer, &mut WorkerTiming::default())
+        self.run_measured(
+            agent,
+            operation,
+            parameters,
+            resources,
+            timeout,
+            observer,
+            &mut WorkerTiming::default(),
+        )
     }
 
     /// Run an isolated operation with launch, execution and cleanup measurements.
@@ -220,6 +237,55 @@ impl ProcessService {
         timeout: f64,
         observer: Option<&(dyn Fn(&Receipt) + Send + Sync)>,
         timing: &mut WorkerTiming,
+    ) -> Result<Value, ProcessServiceError> {
+        if operation.as_str() == aios_proto::OP_PROJECT_ZIP_VERIFY {
+            return Err(ProcessServiceError::InvalidParameters(
+                "project.zip_verify requires a trusted staged archive".to_owned(),
+            ));
+        }
+        self.run_attempt(
+            agent, operation, parameters, resources, timeout, observer, timing, None,
+        )
+    }
+
+    /// Verify an archive staged by the trusted delivery service. The archive
+    /// path is never accepted from an ordinary worker request or ticket.
+    pub fn verify_project_zip(
+        &self,
+        agent: &str,
+        zip_path: &std::path::Path,
+        resources: Option<ResourceLimits>,
+        timeout: f64,
+        observer: Option<&(dyn Fn(&Receipt) + Send + Sync)>,
+    ) -> Result<Value, ProcessServiceError> {
+        let operation = Operation::parse(aios_proto::OP_PROJECT_ZIP_VERIFY).ok_or_else(|| {
+            ProcessServiceError::InvalidParameters(
+                "project.zip_verify is not in the worker protocol allowlist".to_owned(),
+            )
+        })?;
+        self.run_attempt(
+            agent,
+            operation,
+            &serde_json::json!({}),
+            resources,
+            timeout,
+            observer,
+            &mut WorkerTiming::default(),
+            Some(zip_path),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_attempt(
+        &self,
+        agent: &str,
+        operation: Operation,
+        parameters: &Value,
+        resources: Option<ResourceLimits>,
+        timeout: f64,
+        observer: Option<&(dyn Fn(&Receipt) + Send + Sync)>,
+        timing: &mut WorkerTiming,
+        archive: Option<&std::path::Path>,
     ) -> Result<Value, ProcessServiceError> {
         let launch_started = Instant::now();
         if self.inner.closed.load(Ordering::SeqCst)
@@ -247,6 +313,10 @@ impl ProcessService {
             .validate()
             .map_err(|error| ProcessServiceError::InvalidParameters(error.to_string()))?;
 
+        let staged = archive
+            .map(|source| crate::project_zip::StagedArchive::new(&directory, source))
+            .transpose()
+            .map_err(ExecutorError::Io)?;
         let request = LaunchRequest {
             id: identity.clone(),
             agent: agent.to_owned(),
@@ -264,8 +334,11 @@ impl ProcessService {
             .lock()
             .insert(identity.clone(), (agent.to_owned(), Arc::clone(&handle)));
 
-        let outcome = self.finish(agent, &identity, operation, &handle, timeout, observer, timing);
+        let outcome = self.finish(
+            agent, &identity, operation, &handle, timeout, limits, observer, timing, staged,
+        );
         self.inner.active.lock().remove(&identity);
+        let _ = std::fs::remove_dir(self.inner.config.root.join(identity));
         outcome
     }
 
@@ -277,8 +350,10 @@ impl ProcessService {
         operation: Operation,
         handle: &Arc<LaunchHandle>,
         timeout: f64,
+        limits: ResourceLimits,
         observer: Option<&(dyn Fn(&Receipt) + Send + Sync)>,
         timing: &mut WorkerTiming,
+        staged: Option<crate::project_zip::StagedArchive>,
     ) -> Result<Value, ProcessServiceError> {
         let execution_started = Instant::now();
         let wait_timeout = Duration::from_secs_f64((timeout + WAIT_GRACE_SECONDS).max(0.1));
@@ -294,19 +369,40 @@ impl ProcessService {
                     timing.evaluator = evaluator;
                     match outcome {
                         aios_proto::WorkerOutcome::Success { result, .. } => Ok(result),
-                        aios_proto::WorkerOutcome::Failure { error, .. } => {
-                            Err(ProcessServiceError::Executor(ExecutorError::WorkerFailure(error)))
-                        }
+                        aios_proto::WorkerOutcome::Failure { error, .. } => Err(
+                            ProcessServiceError::Executor(ExecutorError::WorkerFailure(error)),
+                        ),
                     }
                 })
         };
 
         timing.execution_us = execution_started.elapsed().as_micros() as u64;
         let cleanup_started = Instant::now();
+        drop(staged);
         let cleanup = self.inner.executor.cleanup(handle);
         timing.cleanup_us = cleanup_started.elapsed().as_micros() as u64;
         match cleanup {
             Ok(report) => {
+                let classified_at = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|duration| duration.as_secs_f64())
+                    .unwrap_or(0.0);
+                let oom_kill_count = report
+                    .usage
+                    .get("memory.events")
+                    .and_then(|events| {
+                        events.lines().find_map(|line| {
+                            let (name, count) = line.split_once(' ')?;
+                            (name == "oom_kill")
+                                .then(|| count.trim().parse::<u64>().ok())
+                                .flatten()
+                        })
+                    })
+                    .unwrap_or(0);
+                let memory_peak_bytes = report
+                    .usage
+                    .get("memory.peak")
+                    .and_then(|value| value.trim().parse().ok());
                 let receipt = Receipt {
                     id: identity.to_owned(),
                     agent: agent.to_owned(),
@@ -316,16 +412,28 @@ impl ProcessService {
                     cgroup_path: handle.group_label.clone(),
                     enforcement: handle.enforcement.to_owned(),
                     usage: report.usage,
-                    finished: SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|duration| duration.as_secs_f64())
-                        .unwrap_or(0.0),
+                    finished: classified_at,
                 };
                 self.inner.push_receipt(receipt.clone());
                 if let Some(observer) = observer {
                     observer(&receipt);
                 }
-                outcome
+                if oom_kill_count > 0 {
+                    Err(ProcessServiceError::OomKilled {
+                        event: Box::new(OomEvent {
+                            agent: agent.to_owned(),
+                            attempt_id: identity.to_owned(),
+                            pid: handle.pid,
+                            cgroup_path: handle.group_label.clone(),
+                            oom_kill_count,
+                            memory_peak_bytes,
+                            memory_limit_bytes: limits.memory_bytes,
+                            classified_at,
+                        }),
+                    })
+                } else {
+                    outcome
+                }
             }
             Err(error) => {
                 self.inner.quarantine.lock().insert(

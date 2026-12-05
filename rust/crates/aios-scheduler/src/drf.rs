@@ -1,18 +1,21 @@
 //! Dominant Resource Fairness (DRF), Aging & Agent Lifecycle Controller.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use parking_lot::{Condvar, Mutex};
+use aios_proto::{AgentFreezeHook, FreezeState, PressureLevel, PriorityClass, PsiMetrics};
+use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
 use crate::error::SchedulerError;
 use crate::resource::ResourceVector;
+
+const STATE_HISTORY_CAPACITY: usize = 64;
 
 static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
 
@@ -71,7 +74,7 @@ pub struct AgentControlBlock {
     pub max_tokens: u64,
     pub dominant_share: f64,
     pub cgroup_slices: Vec<serde_json::Value>,
-    pub state_history: Vec<String>,
+    pub state_history: VecDeque<String>,
     pub last_scheduled_at: f64,
 }
 
@@ -86,7 +89,10 @@ impl AgentControlBlock {
         }
         if self.state != new_state {
             self.state = new_state;
-            self.state_history.push(new_state.as_str().to_string());
+            if self.state_history.len() >= STATE_HISTORY_CAPACITY {
+                self.state_history.pop_front();
+            }
+            self.state_history.push_back(new_state.as_str().to_owned());
         }
         Ok(())
     }
@@ -128,6 +134,7 @@ impl Ord for TotalF64 {
 
 struct HeapEntry<T> {
     aged: bool,
+    deadline_ns: u128,
     dominant_share: TotalF64,
     created_ns: u128,
     seq: u64,
@@ -137,6 +144,7 @@ struct HeapEntry<T> {
 impl<T> PartialEq for HeapEntry<T> {
     fn eq(&self, other: &Self) -> bool {
         self.aged == other.aged
+            && self.deadline_ns == other.deadline_ns
             && self.dominant_share == other.dominant_share
             && self.created_ns == other.created_ns
             && self.seq == other.seq
@@ -153,9 +161,11 @@ impl<T> PartialOrd for HeapEntry<T> {
 
 impl<T> Ord for HeapEntry<T> {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Max-heap: aged=true wins; smaller dominant_share, smaller created_ns, smaller seq win.
+        // Max-heap: aged requests win first, then the earliest deadline and
+        // the smallest weighted share/debt. Creation time breaks ties.
         self.aged
             .cmp(&other.aged)
+            .then_with(|| other.deadline_ns.cmp(&self.deadline_ns))
             .then_with(|| other.dominant_share.cmp(&self.dominant_share))
             .then_with(|| other.created_ns.cmp(&self.created_ns))
             .then_with(|| other.seq.cmp(&self.seq))
@@ -203,10 +213,22 @@ impl<T> DrfFairHeap<T> {
     }
 
     pub fn push(&mut self, item: T, dominant_share: f64, created_ns: u128, aged: bool) {
+        self.push_with_deadline(item, dominant_share, created_ns, aged, u128::MAX);
+    }
+
+    pub(crate) fn push_with_deadline(
+        &mut self,
+        item: T,
+        dominant_share: f64,
+        created_ns: u128,
+        aged: bool,
+        deadline_ns: u128,
+    ) {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         self.heap.push(HeapEntry {
             aged,
+            deadline_ns,
             dominant_share: TotalF64(dominant_share),
             created_ns,
             seq,
@@ -234,6 +256,19 @@ impl<T> DrfFairHeap<T> {
     }
 }
 
+struct PriorityAccount {
+    class: PriorityClass,
+    weight: f64,
+    deficit: f64,
+    updated_at: Instant,
+}
+
+impl PriorityAccount {
+    fn decayed_deficit(&self) -> f64 {
+        self.deficit * (-self.updated_at.elapsed().as_secs_f64() / 5.0).exp2()
+    }
+}
+
 struct DrfState {
     retained: HashMap<String, (ResourceVector, usize)>,
     capacity: ResourceVector,
@@ -244,6 +279,10 @@ struct DrfState {
     global_max_tokens: u64,
     global_tokens_used: u64,
     agents: HashMap<String, AgentControlBlock>,
+    priorities: HashMap<String, PriorityAccount>,
+    pressure: PressureLevel,
+    nominal_streak: u8,
+    pressure_paused: HashSet<String>,
 }
 
 impl DrfState {
@@ -282,13 +321,44 @@ impl DrfState {
                 max_tokens,
                 dominant_share: 0.0,
                 cgroup_slices: Vec::new(),
-                state_history: vec!["created".to_string(), "ready".to_string()],
+                state_history: VecDeque::from(["created".to_owned(), "ready".to_owned()]),
                 last_scheduled_at: monotonic_now_secs(),
             })
     }
 
     fn get_or_create_agent_locked(&mut self, agent_name: &str) -> &mut AgentControlBlock {
         self.register_agent_locked(agent_name, 4, 100, 200_000, None)
+    }
+
+    fn admission_capacity(&self, agent: Option<&str>) -> ResourceVector {
+        let interactive = agent
+            .and_then(|name| self.priorities.get(name))
+            .is_some_and(|priority| priority.class == PriorityClass::Interactive);
+        if interactive || self.pressure != PressureLevel::Critical {
+            return self.capacity;
+        }
+        ResourceVector::new(
+            self.capacity
+                .cpu_milli
+                .saturating_sub(self.capacity.cpu_milli / 4),
+            self.capacity
+                .memory_bytes
+                .saturating_sub(self.capacity.memory_bytes / 4),
+            self.capacity.pids.saturating_sub(self.capacity.pids / 4),
+        )
+    }
+
+    fn scheduling_score(&mut self, agent: &str) -> f64 {
+        let capacity = self.capacity;
+        let raw = Self::update_dominant_share(self.get_or_create_agent_locked(agent), &capacity);
+        self.priorities.get(agent).map_or(raw, |priority| {
+            let bias = match priority.class {
+                PriorityClass::Interactive => -1.0,
+                PriorityClass::Standard => 0.0,
+                PriorityClass::Background => 1.0,
+            };
+            bias + (raw + priority.decayed_deficit()) / priority.weight
+        })
     }
 
     fn can_admit_locked(&mut self, r: &ResourceVector, agent_name: Option<&str>) -> bool {
@@ -312,7 +382,7 @@ impl DrfState {
         }
         self.used
             .checked_add(r)
-            .is_some_and(|next_used| next_used.fits_within(&self.capacity))
+            .is_some_and(|next_used| next_used.fits_within(&self.admission_capacity(agent_name)))
     }
 
     fn apply_acquire_locked(&mut self, agent_name: &str, r: ResourceVector) {
@@ -327,6 +397,13 @@ impl DrfState {
         Self::update_dominant_share(acb, &capacity);
         if let Some(next_used) = used_next {
             self.used = next_used;
+        }
+        if let Some(priority) = self.priorities.get_mut(agent_name) {
+            let charged = (r.cpu_milli as f64 / capacity.cpu_milli as f64)
+                .max(r.memory_bytes as f64 / capacity.memory_bytes as f64)
+                .max(r.pids as f64 / capacity.pids as f64);
+            priority.deficit = priority.decayed_deficit() + charged;
+            priority.updated_at = Instant::now();
         }
     }
 
@@ -375,7 +452,7 @@ impl DrfState {
         let Some(next_used) = self.used.checked_add(&r) else {
             return AdmitOutcome::WaitCapacity;
         };
-        if !next_used.fits_within(&capacity) {
+        if !next_used.fits_within(&self.admission_capacity(Some(agent_name))) {
             return AdmitOutcome::WaitCapacity;
         }
 
@@ -395,10 +472,40 @@ impl DrfState {
     }
 }
 
+struct AdmissionWaiter {
+    agent: String,
+    resources: Option<ResourceVector>,
+    blocking: Condvar,
+    asynchronous: Notify,
+}
+
+impl AdmissionWaiter {
+    fn wake(&self) {
+        self.blocking.notify_one();
+        self.asynchronous.notify_one();
+    }
+}
+
+/// Removing a cancelled or completed future deregisters its waiter.
+struct RegisteredWaiter<'a> {
+    inner: &'a DrfInner,
+    id: u64,
+    waiter: Arc<AdmissionWaiter>,
+}
+
+impl Drop for RegisteredWaiter<'_> {
+    fn drop(&mut self) {
+        self.inner.waiters.lock().remove(&self.id);
+    }
+}
+
 struct DrfInner {
     state: Mutex<DrfState>,
-    cv: Condvar,
-    notify: Notify,
+    waiters: Mutex<HashMap<u64, Arc<AdmissionWaiter>>>,
+    next_waiter: AtomicU64,
+    freeze: RwLock<Option<Arc<dyn AgentFreezeHook>>>,
+    freeze_transition: Mutex<()>,
+    pressure_feedback: Mutex<()>,
     mutation_seq: AtomicU64,
 }
 
@@ -441,9 +548,16 @@ impl DRFAdmissionController {
                     global_max_tokens,
                     global_tokens_used: 0,
                     agents: HashMap::new(),
+                    priorities: HashMap::new(),
+                    pressure: PressureLevel::Nominal,
+                    nominal_streak: 0,
+                    pressure_paused: HashSet::new(),
                 }),
-                cv: Condvar::new(),
-                notify: Notify::new(),
+                waiters: Mutex::new(HashMap::new()),
+                next_waiter: AtomicU64::new(0),
+                freeze: RwLock::new(None),
+                freeze_transition: Mutex::new(()),
+                pressure_feedback: Mutex::new(()),
                 mutation_seq: AtomicU64::new(0),
             }),
         }
@@ -495,60 +609,259 @@ impl DRFAdmissionController {
         acb.cgroup_slices = slices;
     }
 
-    /// Transitions an agent to `Paused` (creating it first if absent).
+    /// Install an optional real cgroup freezer before admitting worker tasks.
+    pub fn set_freeze_hook(&self, hook: Arc<dyn AgentFreezeHook>) {
+        let _transition = self.inner.freeze_transition.lock();
+        *self.inner.freeze.write() = Some(hook);
+    }
+
+    /// Pause admission and, for a delegated worker, verify that the OS froze its group.
     pub fn pause_agent(&self, agent_name: &str) -> Result<AgentControlBlock, SchedulerError> {
-        let mut guard = self.inner.state.lock();
-        let acb = guard.get_or_create_agent_locked(agent_name);
-        acb.transition_to(AgentState::Paused)?;
-        Ok(acb.clone())
+        self.change_pause(agent_name, true, false, false)
     }
 
-    /// Transitions an agent back to `Ready` (or `Running` if it has active tasks) and notifies waiters.
+    /// Verify an agent's group thaw, then resume admission and wake its waiters.
     pub fn resume_agent(&self, agent_name: &str) -> Result<AgentControlBlock, SchedulerError> {
-        let res = {
-            let mut guard = self.inner.state.lock();
-            let acb = guard.get_or_create_agent_locked(agent_name);
-            let target = if acb.active_tasks == 0 {
-                AgentState::Ready
-            } else {
-                AgentState::Running
-            };
-            acb.transition_to(target)?;
-            acb.clone()
-        };
-        self.signal_admission_change();
-        Ok(res)
+        self.change_pause(agent_name, false, false, false)
     }
 
-    /// Pauses or unpauses an existing agent, returning `AgentNotFound` or `AgentTerminatedZh` on invalid targets.
+    /// Pauses or unpauses an existing agent, returning the Python-compatible state string.
     pub fn set_existing_agent_paused(
         &self,
         agent_name: &str,
         paused: bool,
     ) -> Result<String, SchedulerError> {
-        let state_str = {
-            let mut guard = self.inner.state.lock();
-            let agent = guard
-                .agents
-                .get_mut(agent_name)
-                .ok_or_else(|| SchedulerError::AgentNotFound(agent_name.to_string()))?;
-            if agent.state == AgentState::Terminated {
-                return Err(SchedulerError::AgentTerminatedZh);
+        self.change_pause(agent_name, paused, true, false)
+            .map(|agent| agent.state.as_str().to_owned())
+    }
+
+    fn change_pause(
+        &self,
+        agent_name: &str,
+        paused: bool,
+        existing_only: bool,
+        from_pressure: bool,
+    ) -> Result<AgentControlBlock, SchedulerError> {
+        const FREEZE_TIMEOUT_MS: u64 = 2_000;
+        let _transition = self.inner.freeze_transition.lock();
+        let hook = self.inner.freeze.read().clone();
+        {
+            let mut state = self.inner.state.lock();
+            if from_pressure && !paused && !state.pressure_paused.contains(agent_name) {
+                if let Some(agent) = state.agents.get(agent_name) {
+                    return Ok(agent.clone());
+                }
             }
-            let target = if paused {
-                AgentState::Paused
-            } else if agent.active_tasks > 0 {
-                AgentState::Running
+            if !from_pressure {
+                state.pressure_paused.remove(agent_name);
+            }
+            let agent = if existing_only {
+                let agent = state
+                    .agents
+                    .get_mut(agent_name)
+                    .ok_or_else(|| SchedulerError::AgentNotFound(agent_name.to_owned()))?;
+                if agent.state == AgentState::Terminated {
+                    return Err(SchedulerError::AgentTerminatedZh);
+                }
+                agent
             } else {
-                AgentState::Ready
+                state.get_or_create_agent_locked(agent_name)
             };
-            agent.transition_to(target)?;
-            agent.state.as_str().to_string()
-        };
-        if !paused {
-            self.signal_admission_change();
+            if (agent.state == AgentState::Paused) == paused {
+                if agent.state == AgentState::Terminated {
+                    return Err(SchedulerError::TerminatedTransition {
+                        agent: agent_name.to_owned(),
+                        target: if agent.active_tasks == 0 {
+                            "ready"
+                        } else {
+                            "running"
+                        }
+                        .to_owned(),
+                    });
+                }
+                return Ok(agent.clone());
+            }
+            if paused {
+                // Prevent new work before requesting the asynchronous kernel freeze.
+                agent.transition_to(AgentState::Paused)?;
+            }
         }
-        Ok(state_str)
+
+        if let Some(hook) = &hook {
+            let result = if paused {
+                hook.freeze_agent(agent_name, FREEZE_TIMEOUT_MS)
+            } else {
+                hook.thaw_agent(agent_name, FREEZE_TIMEOUT_MS)
+            };
+            let expected = if paused {
+                FreezeState::Frozen
+            } else {
+                FreezeState::Thawed
+            };
+            let failure = match result {
+                Ok(receipt) if receipt.state == expected => None,
+                Ok(receipt) => Some(format!("kernel reported {:?}", receipt.state)),
+                Err(error) => Some(error),
+            };
+            if let Some(reason) = failure {
+                if paused {
+                    self.restore_runnable_agent(agent_name)?;
+                    self.wake_agent_waiters(agent_name);
+                }
+                return Err(SchedulerError::FreezeTransitionFailed {
+                    agent: agent_name.to_owned(),
+                    action: if paused { "freeze" } else { "thaw" }.to_owned(),
+                    reason,
+                });
+            }
+        }
+
+        if paused {
+            let mut state = self.inner.state.lock();
+            if from_pressure && hook.is_some() {
+                state.pressure_paused.insert(agent_name.to_owned());
+            }
+            Ok(state.get_or_create_agent_locked(agent_name).clone())
+        } else {
+            self.inner.state.lock().pressure_paused.remove(agent_name);
+            let result = self.restore_runnable_agent(agent_name)?;
+            self.wake_agent_waiters(agent_name);
+            Ok(result)
+        }
+    }
+
+    fn restore_runnable_agent(
+        &self,
+        agent_name: &str,
+    ) -> Result<AgentControlBlock, SchedulerError> {
+        let mut state = self.inner.state.lock();
+        let agent = state.get_or_create_agent_locked(agent_name);
+        let target = if agent.active_tasks == 0 {
+            AgentState::Ready
+        } else {
+            AgentState::Running
+        };
+        agent.transition_to(target)?;
+        Ok(agent.clone())
+    }
+
+    /// Assign scheduling precedence and a positive tenant share weight.
+    pub fn set_agent_priority(
+        &self,
+        agent: &str,
+        class: PriorityClass,
+        tenant_weight: f64,
+    ) -> Result<(), SchedulerError> {
+        if !tenant_weight.is_finite() || tenant_weight <= 0.0 {
+            return Err(SchedulerError::InvalidTenantWeight);
+        }
+        let mut state = self.inner.state.lock();
+        state.get_or_create_agent_locked(agent);
+        let previous = state
+            .priorities
+            .get(agent)
+            .map_or(0.0, PriorityAccount::decayed_deficit);
+        state.priorities.insert(
+            agent.to_owned(),
+            PriorityAccount {
+                class,
+                weight: tenant_weight,
+                deficit: previous,
+                updated_at: Instant::now(),
+            },
+        );
+        drop(state);
+        self.inner
+            .mutation_seq
+            .fetch_add(1, AtomicOrdering::Release);
+        self.wake_eligible_waiters();
+        Ok(())
+    }
+
+    /// Apply a real PSI sample, freezing configured background agents at
+    /// Critical pressure and thawing only pressure-owned pauses after three
+    /// consecutive Nominal samples.
+    pub fn apply_psi_feedback(&self, sample: &PsiMetrics) -> Result<PressureLevel, SchedulerError> {
+        let _feedback = self.inner.pressure_feedback.lock();
+        if sample.source == "unavailable"
+            || (sample.cpu.is_none() && sample.memory.is_none() && sample.io.is_none())
+        {
+            return Ok(self.inner.state.lock().pressure);
+        }
+        let has_freezer = self.inner.freeze.read().is_some();
+        let (level, freeze, thaw) = {
+            let mut state = self.inner.state.lock();
+            let before = state.pressure;
+            match sample.pressure_level {
+                PressureLevel::Nominal if before == PressureLevel::Critical => {
+                    state.nominal_streak = state.nominal_streak.saturating_add(1);
+                    if state.nominal_streak >= 3 {
+                        state.pressure = PressureLevel::Nominal;
+                    }
+                }
+                PressureLevel::Elevated if before == PressureLevel::Critical => {
+                    state.nominal_streak = 0;
+                }
+                level => {
+                    state.pressure = level;
+                    state.nominal_streak = 0;
+                }
+            }
+            let freeze: Vec<_> = if state.pressure == PressureLevel::Critical && has_freezer {
+                state
+                    .priorities
+                    .iter()
+                    .filter(|&(name, priority)| {
+                        priority.class == PriorityClass::Background
+                            && state.agents.get(name).is_some_and(|agent| {
+                                matches!(agent.state, AgentState::Ready | AgentState::Running)
+                            })
+                    })
+                    .map(|(name, _)| name.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let thaw: Vec<_> = if state.pressure != PressureLevel::Critical {
+                state.pressure_paused.iter().cloned().collect()
+            } else {
+                Vec::new()
+            };
+            (state.pressure, freeze, thaw)
+        };
+        self.inner
+            .mutation_seq
+            .fetch_add(1, AtomicOrdering::Release);
+        let mut first_error = None;
+        for (agent, paused) in freeze
+            .into_iter()
+            .map(|agent| (agent, true))
+            .chain(thaw.into_iter().map(|agent| (agent, false)))
+        {
+            if let Err(error) = self.change_pause(&agent, paused, false, true) {
+                first_error.get_or_insert(error);
+            }
+        }
+        self.wake_eligible_waiters();
+        first_error.map_or(Ok(level), Err)
+    }
+
+    pub(crate) fn scheduling_score(&self, agent: &str) -> f64 {
+        self.inner.state.lock().scheduling_score(agent)
+    }
+
+    pub(crate) fn fill_scheduling_scores<'a>(
+        &self,
+        agents: impl IntoIterator<Item = &'a str>,
+        scores: &mut Vec<f64>,
+    ) {
+        scores.clear();
+        let mut state = self.inner.state.lock();
+        scores.extend(
+            agents
+                .into_iter()
+                .map(|agent| state.scheduling_score(agent)),
+        );
     }
 
     /// Irreversibly terminates an agent, clears and returns its cgroup slices, and notifies waiters.
@@ -557,14 +870,17 @@ impl DRFAdmissionController {
         &self,
         agent_name: &str,
     ) -> Result<(AgentControlBlock, Vec<serde_json::Value>), SchedulerError> {
+        let _transition = self.inner.freeze_transition.lock();
         let (acb_clone, old_slices) = {
             let mut guard = self.inner.state.lock();
             let acb = guard.get_or_create_agent_locked(agent_name);
             acb.transition_to(AgentState::Terminated)?;
             let old_slices = std::mem::take(&mut acb.cgroup_slices);
-            (acb.clone(), old_slices)
+            let snapshot = acb.clone();
+            guard.pressure_paused.remove(agent_name);
+            (snapshot, old_slices)
         };
-        self.signal_admission_change();
+        self.wake_agent_waiters(agent_name);
         Ok((acb_clone, old_slices))
     }
 
@@ -636,9 +952,17 @@ impl DRFAdmissionController {
     }
 
     /// Reserve one model call and its estimated token cost under the same global lock.
-    pub fn reserve_model_call(&self, agent: &str, tokens: u64) -> Result<ModelReservation, SchedulerError> {
+    pub fn reserve_model_call(
+        &self,
+        agent: &str,
+        tokens: u64,
+    ) -> Result<ModelReservation, SchedulerError> {
         self.consume_model_budget(agent, 1, tokens)?;
-        Ok(ModelReservation { controller: self.clone(), agent: agent.to_owned(), tokens })
+        Ok(ModelReservation {
+            controller: self.clone(),
+            agent: agent.to_owned(),
+            tokens,
+        })
     }
 
     /// Records observed input and output token counts for an agent.
@@ -706,6 +1030,7 @@ impl DRFAdmissionController {
         is_active: &AtomicBool,
     ) -> Result<AdmitOutcome, SchedulerError> {
         let start = Instant::now();
+        let registered = self.register_waiter(agent_name, req);
         let mut guard = self.inner.state.lock();
         loop {
             if !is_active.load(AtomicOrdering::Acquire) {
@@ -726,7 +1051,7 @@ impl DRFAdmissionController {
                         return Err(SchedulerError::AdmissionTimeout);
                     }
                     let remaining = timeout - elapsed;
-                    self.inner.cv.wait_for(&mut guard, remaining);
+                    registered.waiter.blocking.wait_for(&mut guard, remaining);
                 }
             }
         }
@@ -742,8 +1067,9 @@ impl DRFAdmissionController {
         is_active: &AtomicBool,
     ) -> Result<AdmitOutcome, SchedulerError> {
         let deadline = tokio::time::Instant::now() + timeout;
+        let registered = self.register_waiter(agent_name, req);
         loop {
-            let notified = self.inner.notify.notified();
+            let notified = registered.waiter.asynchronous.notified();
             tokio::pin!(notified);
             {
                 let mut guard = self.inner.state.lock();
@@ -799,7 +1125,7 @@ impl DRFAdmissionController {
         self.inner
             .mutation_seq
             .fetch_add(1, AtomicOrdering::Release);
-        self.signal_admission_change();
+        self.wake_eligible_waiters();
     }
 
     pub(crate) fn complete_syscall(
@@ -825,7 +1151,7 @@ impl DRFAdmissionController {
         self.inner
             .mutation_seq
             .fetch_add(1, AtomicOrdering::Release);
-        self.signal_admission_change();
+        self.wake_eligible_waiters();
     }
 
     pub(crate) fn reconcile_completed(
@@ -930,6 +1256,7 @@ impl DRFAdmissionController {
 
     pub fn reset_used(&self) {
         self.inner.state.lock().used = ResourceVector::zero();
+        self.wake_eligible_waiters();
     }
 
     /// Wait for eligibility only. The serial dispatcher takes the reservation when it can run the callback.
@@ -940,8 +1267,9 @@ impl DRFAdmissionController {
         deadline: Instant,
         active: &AtomicBool,
     ) {
+        let registered = self.register_waiter(agent, request);
         loop {
-            let notified = self.inner.notify.notified();
+            let notified = registered.waiter.asynchronous.notified();
             tokio::pin!(notified);
             {
                 let mut state = self.inner.state.lock();
@@ -966,15 +1294,51 @@ impl DRFAdmissionController {
     }
 
     pub fn notify_waiters(&self) {
-        {
-            let _guard = self.inner.state.lock();
+        let _state = self.inner.state.lock();
+        for waiter in self.inner.waiters.lock().values() {
+            waiter.wake();
         }
-        self.signal_admission_change();
     }
 
-    fn signal_admission_change(&self) {
-        self.inner.cv.notify_all();
-        self.inner.notify.notify_waiters();
+    fn register_waiter(
+        &self,
+        agent: &str,
+        resources: Option<ResourceVector>,
+    ) -> RegisteredWaiter<'_> {
+        let id = self.inner.next_waiter.fetch_add(1, AtomicOrdering::Relaxed);
+        let waiter = Arc::new(AdmissionWaiter {
+            agent: agent.to_owned(),
+            resources,
+            blocking: Condvar::new(),
+            asynchronous: Notify::new(),
+        });
+        self.inner.waiters.lock().insert(id, Arc::clone(&waiter));
+        RegisteredWaiter {
+            inner: &self.inner,
+            id,
+            waiter,
+        }
+    }
+
+    fn wake_agent_waiters(&self, agent: &str) {
+        let _state = self.inner.state.lock();
+        for waiter in self.inner.waiters.lock().values() {
+            if waiter.agent == agent {
+                waiter.wake();
+            }
+        }
+    }
+
+    fn wake_eligible_waiters(&self) {
+        let mut state = self.inner.state.lock();
+        for waiter in self.inner.waiters.lock().values() {
+            if !matches!(
+                state.admission_status_locked(&waiter.agent, waiter.resources),
+                AdmitOutcome::WaitPaused | AdmitOutcome::WaitCapacity
+            ) {
+                waiter.wake();
+            }
+        }
     }
 
     pub fn aging_threshold_sec(&self) -> f64 {
@@ -1071,11 +1435,19 @@ pub struct ModelReservation {
 
 impl ModelReservation {
     pub fn settle(self, input: u64, output: u64) {
-        let Some(actual) = input.checked_add(output) else { return; };
+        let Some(actual) = input.checked_add(output) else {
+            return;
+        };
         let mut state = self.controller.inner.state.lock();
-        state.global_tokens_used = state.global_tokens_used.saturating_sub(self.tokens).saturating_add(actual);
+        state.global_tokens_used = state
+            .global_tokens_used
+            .saturating_sub(self.tokens)
+            .saturating_add(actual);
         if let Some(agent) = state.agents.get_mut(&self.agent) {
-            agent.tokens_used = agent.tokens_used.saturating_sub(self.tokens).saturating_add(actual);
+            agent.tokens_used = agent
+                .tokens_used
+                .saturating_sub(self.tokens)
+                .saturating_add(actual);
             agent.input_tokens_used = agent.input_tokens_used.saturating_add(input);
             agent.output_tokens_used = agent.output_tokens_used.saturating_add(output);
         }

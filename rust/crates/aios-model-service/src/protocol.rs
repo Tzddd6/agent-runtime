@@ -113,46 +113,66 @@ pub fn read_frame<R: Read, T: DeserializeOwned>(reader: &mut R) -> io::Result<Op
         Err(err) => return Err(err),
     }
     reader.read_exact(&mut len_buf[1..])?;
-    let len = u32::from_be_bytes(len_buf) as usize;
+    let mut buf = Zeroizing::new(vec![0u8; frame_length(len_buf)?]);
+    reader.read_exact(&mut buf)?;
+    decode_frame(&buf).map(Some)
+}
+
+pub(crate) fn frame_length(header: [u8; 4]) -> io::Result<usize> {
+    let len = u32::from_be_bytes(header) as usize;
     if len == 0 || len > MAX_FRAME {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("frame length out of bounds: {len}"),
         ));
     }
-    let mut buf = Zeroizing::new(vec![0u8; len]);
-    reader.read_exact(&mut buf)?;
-    let frame = serde_json::from_slice::<T>(&buf)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid model-service frame"))?;
-    Ok(Some(frame))
+    Ok(len)
+}
+
+pub(crate) fn decode_frame<T: DeserializeOwned>(payload: &[u8]) -> io::Result<T> {
+    serde_json::from_slice(payload)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid model-service frame"))
+}
+
+// Wipe previous allocations when a frame grows; save requests can contain credentials.
+struct ZeroizingBuffer(Zeroizing<Vec<u8>>);
+
+impl Write for ZeroizingBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let limit = MAX_FRAME + 4;
+        let required = self.0.len().saturating_add(bytes.len());
+        if required > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "frame too large",
+            ));
+        }
+        if required > self.0.capacity() {
+            let capacity = required.max(self.0.capacity().saturating_mul(2)).min(limit);
+            let mut replacement = Zeroizing::new(Vec::with_capacity(capacity));
+            replacement.extend_from_slice(&self.0);
+            self.0 = replacement;
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn encode_frame<T: Serialize>(frame: &T) -> io::Result<Zeroizing<Vec<u8>>> {
+    let mut output = ZeroizingBuffer(Zeroizing::new(Vec::with_capacity(256)));
+    output.0.extend_from_slice(&[0; 4]);
+    serde_json::to_writer(&mut output, frame)?;
+    let len = (output.0.len() - 4) as u32;
+    output.0[..4].copy_from_slice(&len.to_be_bytes());
+    Ok(output.0)
 }
 
 /// Write one u32-BE length-prefixed JSON frame and flush.
 pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, frame: &T) -> io::Result<()> {
-    // Count without storing bytes first. Growing an ordinary Vec would abandon
-    // previous allocations containing parts of an authorization frame.
-    struct FrameLength(usize);
-    impl Write for FrameLength {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0 = self.0.saturating_add(bytes.len());
-            if self.0 > MAX_FRAME {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "frame too large",
-                ));
-            }
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut length = FrameLength(0);
-    serde_json::to_writer(&mut length, frame)?;
-    let len = length.0 as u32;
-    let mut payload = Zeroizing::new(vec![0; length.0]);
-    serde_json::to_writer(&mut payload[..], frame)?;
-    writer.write_all(&len.to_be_bytes())?;
-    writer.write_all(&payload)?;
+    writer.write_all(&encode_frame(frame)?)?;
     writer.flush()
 }

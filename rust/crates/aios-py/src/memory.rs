@@ -1,4 +1,5 @@
 use aios_memory::{Changes, MemoryStore, Note, NoteEdit, WriteBarrier};
+use parking_lot::RwLock;
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
 use std::time::Duration;
 
@@ -8,18 +9,19 @@ fn changes(c: Changes) -> UpdatedNotes {
 }
 
 #[pyclass]
-struct MemoryIndex(MemoryStore);
+struct MemoryIndex(RwLock<MemoryStore>);
 
 #[pymethods]
 impl MemoryIndex {
     #[new]
     fn new(limit: usize, k: usize) -> Self {
-        Self(MemoryStore::new(limit, k))
+        Self(RwLock::new(MemoryStore::new(limit, k)))
     }
 
     #[allow(clippy::too_many_arguments)]
     fn add(
-        &mut self,
+        &self,
+        py: Python<'_>,
         id: String,
         content: String,
         user: String,
@@ -32,104 +34,114 @@ impl MemoryIndex {
         threshold: f64,
         max_links: usize,
     ) -> PyResult<UpdatedNotes> {
-        let n = Note::new(
-            id, content, user, agent, shared, keywords, tags, wall, access,
-        );
-        self.0
-            .add(n, threshold, max_links)
-            .map(changes)
-            .map_err(PyValueError::new_err)
+        py.detach(|| {
+            let note = Note::new(
+                id, content, user, agent, shared, keywords, tags, wall, access,
+            );
+            self.0.write().add(note, threshold, max_links).map(changes)
+        })
+        .map_err(PyValueError::new_err)
     }
 
     fn update(
-        &mut self,
+        &self,
+        py: Python<'_>,
         id: &str,
         content: String,
         wall: f64,
         access: u64,
     ) -> PyResult<UpdatedNotes> {
-        self.0
-            .update(id, content, wall, access)
-            .map(changes)
-            .map_err(PyValueError::new_err)
+        py.detach(|| {
+            self.0
+                .write()
+                .update(id, content, wall, access)
+                .map(changes)
+        })
+        .map_err(PyValueError::new_err)
     }
-    fn remove(&mut self, id: &str) -> UpdatedNotes {
-        changes(self.0.remove(id))
+    fn remove(&self, py: Python<'_>, id: &str) -> UpdatedNotes {
+        py.detach(|| changes(self.0.write().remove(id)))
     }
-    fn clear(&mut self, user: &str, agent: &str) -> UpdatedNotes {
-        changes(self.0.clear(user, agent))
+    fn clear(&self, py: Python<'_>, user: &str, agent: &str) -> UpdatedNotes {
+        py.detach(|| changes(self.0.write().clear(user, agent)))
     }
-    fn touch(&mut self, id: &str, access: u64) -> bool {
-        self.0.touch(id, access)
+    fn touch(&self, py: Python<'_>, id: &str, access: u64) -> bool {
+        py.detach(|| self.0.write().touch(id, access))
     }
     fn edit_handle(
-        &mut self,
+        &self,
+        py: Python<'_>,
         id: &str,
         scope: (String, String, bool),
         text: (String, Vec<String>, Vec<String>, String),
         activity: (f64, Vec<f64>, Vec<String>, usize),
     ) -> PyResult<UpdatedNotes> {
-        let (user, agent, shared) = scope;
-        let (content, keywords, tags, summary) = text;
-        let (updated, times, links, evolution) = activity;
-        let accesses = times
-            .into_iter()
-            .map(|seconds| (seconds * 1e9).round() as u64)
-            .collect();
-        self.0
-            .edit_handle(
-                id,
-                NoteEdit {
-                    user,
-                    agent,
-                    shared,
-                    content,
-                    keywords,
-                    tags,
-                    summary,
-                    updated,
-                    accesses,
-                    links,
-                    evolution,
-                },
-            )
-            .map(changes)
-            .map_err(PyValueError::new_err)
+        py.detach(|| {
+            let (user, agent, shared) = scope;
+            let (content, keywords, tags, summary) = text;
+            let (updated, times, links, evolution) = activity;
+            let accesses = times
+                .into_iter()
+                .map(|seconds| (seconds * 1e9).round() as u64)
+                .collect();
+            self.0
+                .write()
+                .edit_handle(
+                    id,
+                    NoteEdit {
+                        user,
+                        agent,
+                        shared,
+                        content,
+                        keywords,
+                        tags,
+                        summary,
+                        updated,
+                        accesses,
+                        links,
+                        evolution,
+                    },
+                )
+                .map(changes)
+        })
+        .map_err(PyValueError::new_err)
     }
-    fn list(&self, user: Option<&str>) -> Vec<String> {
-        self.0.list(user)
+    fn list(&self, py: Python<'_>, user: Option<&str>) -> Vec<String> {
+        py.detach(|| self.0.read().list(user))
     }
     #[pyo3(signature = (query, user, agent, k, access))]
     fn search(
-        &mut self,
+        &self,
+        py: Python<'_>,
         query: &str,
         user: Option<&str>,
         agent: Option<&str>,
         k: usize,
         access: u64,
     ) -> Vec<String> {
-        self.0.search(query, user, agent, k, access)
+        py.detach(|| self.0.write().search(query, user, agent, k, access))
     }
-    fn used_bytes(&self) -> usize {
-        self.0.used_bytes()
+    fn used_bytes(&self, py: Python<'_>) -> usize {
+        py.detach(|| self.0.read().used_bytes())
     }
-    fn users(&self) -> Vec<String> {
-        self.0.users().iter().cloned().collect()
+    fn users(&self, py: Python<'_>) -> Vec<String> {
+        py.detach(|| self.0.read().users().iter().cloned().collect())
     }
-    fn latest_user(&self) -> Option<String> {
-        self.0.latest_user().map(str::to_owned)
+    fn latest_user(&self, py: Python<'_>) -> Option<String> {
+        py.detach(|| self.0.read().latest_user().map(str::to_owned))
     }
-    fn history(&self, id: &str) -> PyResult<Vec<f64>> {
-        let n = self
-            .0
-            .note(id)
-            .ok_or_else(|| PyValueError::new_err("Memory not found"))?;
-        Ok(n.history.iter().map(|&t| t as f64 * 1e-9).collect())
+    fn history(&self, py: Python<'_>, id: &str) -> PyResult<Vec<f64>> {
+        py.detach(|| {
+            self.0
+                .read()
+                .note(id)
+                .map(|note| note.history.iter().map(|&t| t as f64 * 1e-9).collect())
+        })
+        .ok_or_else(|| PyValueError::new_err("Memory not found"))
     }
     fn state<'py>(&self, py: Python<'py>, id: &str) -> PyResult<Bound<'py, PyDict>> {
-        let n = self
-            .0
-            .note(id)
+        let n = py
+            .detach(|| self.0.read().note(id).cloned())
             .ok_or_else(|| PyValueError::new_err("Memory not found"))?;
         let d = PyDict::new(py);
         d.set_item("content", &n.content)?;
@@ -139,7 +151,13 @@ impl MemoryIndex {
         d.set_item("links", &n.links)?;
         d.set_item("evolution_count", n.evolution)?;
         d.set_item("updated_at", n.updated)?;
-        d.set_item("access_history", self.history(id)?)?;
+        d.set_item(
+            "access_history",
+            n.history
+                .iter()
+                .map(|&t| t as f64 * 1e-9)
+                .collect::<Vec<_>>(),
+        )?;
         Ok(d)
     }
 }

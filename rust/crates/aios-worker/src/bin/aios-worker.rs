@@ -118,7 +118,8 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<u8, String> {
     if stdio {
         return run_stdio();
     }
-    run_listen(listen.expect("listen mode requires a path"))
+    let path = listen.ok_or_else(|| "--listen requires a socket path".to_owned())?;
+    run_listen(path)
 }
 
 fn run_once(
@@ -130,21 +131,44 @@ fn run_once(
     let result = result.ok_or_else(|| "--once requires --result <path>".to_owned())?;
     let mut config = OneShotConfig::new(ticket, result);
     config.workspace = workspace;
+    let policy = trusted_sandbox_policy()?;
+    if std::env::var_os(aios_worker::ZIP_ALLOW_LANDLOCK_ENOSYS_ENV).as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        config.zip_sandbox_policy = Some(policy);
+    } else {
+        config.sandbox = Some(aios_cgroup::apply_sandbox(&policy).map_err(|e| e.to_string())?);
+    }
     let code = oneshot::run(&config);
     u8::try_from(code).map_err(|_| format!("invalid one-shot exit code {code}"))
 }
 
 fn run_stdio() -> Result<u8, String> {
-    aios_worker::daemon::serve_stdio()
+    let sandbox = sandbox()?;
+    aios_worker::daemon::serve_stdio_with_sandbox(Some(&sandbox))
         .map_err(|error| format!("resident stdio failure: {error}"))?;
     Ok(0)
 }
 
 #[cfg(unix)]
 fn run_listen(path: PathBuf) -> Result<u8, String> {
-    aios_worker::daemon::serve_unix(&path)
+    let sandbox = sandbox()?;
+    aios_worker::daemon::serve_unix_with_sandbox(&path, Some(&sandbox))
         .map_err(|error| format!("resident listener failure: {error}"))?;
     Ok(0)
+}
+
+fn sandbox() -> Result<aios_proto::SandboxReport, String> {
+    aios_cgroup::apply_sandbox(&trusted_sandbox_policy()?).map_err(|error| error.to_string())
+}
+
+fn trusted_sandbox_policy() -> Result<aios_proto::SandboxPolicy, String> {
+    match std::env::var(aios_worker::SANDBOX_POLICY_ENV) {
+        Ok(raw) => serde_json::from_str(&raw)
+            .map_err(|error| format!("invalid trusted sandbox policy: {error}")),
+        Err(std::env::VarError::NotPresent) => Ok(aios_proto::SandboxPolicy::default()),
+        Err(error) => Err(format!("invalid sandbox environment: {error}")),
+    }
 }
 
 #[cfg(not(unix))]

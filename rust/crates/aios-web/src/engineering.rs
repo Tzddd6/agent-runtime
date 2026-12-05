@@ -272,7 +272,10 @@ pub fn build_delivery_zip_bytes_with_evidence(
     Ok((bytes, metadata))
 }
 
-fn verify_execution_evidence(evidence: &Value, expected_source_sha256: &str) -> Result<(), DeliveryError> {
+fn verify_execution_evidence(
+    evidence: &Value,
+    expected_source_sha256: &str,
+) -> Result<(), DeliveryError> {
     if evidence["schema_version"] != 1
         || evidence["verified_source_sha256"].as_str() != Some(expected_source_sha256)
     {
@@ -303,7 +306,9 @@ fn verify_execution_evidence(evidence: &Value, expected_source_sha256: &str) -> 
             .iter()
             .any(|w| w["operation"].as_str() == Some("project.patch_check"))
         {
-            return Err(invalid("Resumed delivery missing project.patch_check worker receipt"));
+            return Err(invalid(
+                "Resumed delivery missing project.patch_check worker receipt",
+            ));
         }
     }
     Ok(())
@@ -568,7 +573,8 @@ mod tests {
             "resumed": true,
             "verification_workers": [{"operation": "project.patch_check", "reclaimed": true}],
         });
-        let (blob, meta) = build_delivery_zip_bytes_with_evidence(&input, false, Some(&valid_ev)).unwrap();
+        let (blob, meta) =
+            build_delivery_zip_bytes_with_evidence(&input, false, Some(&valid_ev)).unwrap();
         assert_eq!(meta["evidence_verified"], true);
         let replay = verify_delivery_zip_bytes(&blob, &digest, false).unwrap();
         assert_eq!(replay["evidence_verified"], true);
@@ -588,6 +594,9 @@ mod tests {
             "resumed": true,
             "verification_workers": [],
         });
-        assert!(build_delivery_zip_bytes_with_evidence(&input, false, Some(&missing_worker_ev)).is_err());
+        assert!(
+            build_delivery_zip_bytes_with_evidence(&input, false, Some(&missing_worker_ev))
+                .is_err()
+        );
     }
 }

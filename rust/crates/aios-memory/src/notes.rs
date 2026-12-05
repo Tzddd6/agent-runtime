@@ -1,4 +1,5 @@
 use crate::eviction::EvictionHeap;
+use crate::search_index::SearchIndex;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// The two alternatives of the Python ASCII/CJK tokenizer are separate runs.
@@ -148,6 +149,16 @@ impl Note {
         }
     }
 
+    fn search_text(&self) -> String {
+        format!(
+            "{} {} {}",
+            self.content,
+            self.keywords.join(" "),
+            self.tags.join(" ")
+        )
+        .to_lowercase()
+    }
+
     fn visible(&self, user: Option<&str>, agent: Option<&str>) -> bool {
         user.is_none_or(|u| self.user == u) && agent.is_none_or(|a| self.agent == a || self.shared)
     }
@@ -202,6 +213,8 @@ pub struct NoteEdit {
 
 pub struct MemoryStore {
     notes: HashMap<String, Note>,
+    ids_by_order: HashMap<u64, String>,
+    search_index: SearchIndex,
     eviction: EvictionHeap,
     users: HashSet<String>,
     latest_user: Option<String>,
@@ -215,6 +228,8 @@ impl MemoryStore {
     pub fn new(limit: usize, k: usize) -> Self {
         Self {
             notes: HashMap::new(),
+            ids_by_order: HashMap::new(),
+            search_index: SearchIndex::default(),
             eviction: EvictionHeap::default(),
             users: HashSet::new(),
             latest_user: None,
@@ -257,6 +272,7 @@ impl MemoryStore {
         note.tags = edit.tags;
         if reindex {
             note.index_labels();
+            self.search_index.update(note.order, &note.search_text());
         }
         note.summary = edit.summary;
         note.updated = edit.updated;
@@ -279,6 +295,8 @@ impl MemoryStore {
 
     fn remove_inner(&mut self, id: &str, changes: &mut Changes) {
         if let Some(note) = self.notes.remove(id) {
+            self.ids_by_order.remove(&note.order);
+            self.search_index.remove(note.order);
             self.eviction.remove(id);
             self.used_bytes -= note.content.len();
             for linked in &note.links {
@@ -337,10 +355,11 @@ impl MemoryStore {
             .collect();
         scored.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         for (_, _, linked) in scored.into_iter().take(max_links) {
-            self.notes
-                .get_mut(&linked)
-                .unwrap()
-                .evolve(&note, note.updated);
+            if let Some(neighbor) = self.notes.get_mut(&linked) {
+                neighbor.evolve(&note, note.updated);
+                self.search_index
+                    .update(neighbor.order, &neighbor.search_text());
+            }
             changes.changed.insert(linked.clone());
             note.links.push(linked);
         }
@@ -351,6 +370,8 @@ impl MemoryStore {
         self.eviction.set(&note.id, note.score(self.k), note.order);
         self.used_bytes += note.content.len();
         changes.changed.insert(note.id.clone());
+        self.search_index.update(note.order, &note.search_text());
+        self.ids_by_order.insert(note.order, note.id.clone());
         self.notes.insert(note.id.clone(), note);
         Ok(changes)
     }
@@ -388,6 +409,7 @@ impl MemoryStore {
         note.content_terms = salient_terms(&note.content, 12);
         note.keywords = note.content_terms.iter().take(6).cloned().collect();
         note.index_labels();
+        self.search_index.update(note.order, &note.search_text());
         note.updated = wall;
         note.summary = format!(
             "[{}] {}",
@@ -439,39 +461,48 @@ impl MemoryStore {
     ) -> Vec<String> {
         let k = k.max(1);
         let terms: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
-        let mut ranked: Vec<_> = self
-            .notes
-            .values()
-            .filter(|n| n.visible(user, agent))
-            .map(|n| {
-                let score = if terms.is_empty() {
-                    n.updated
-                } else {
-                    let text = format!(
-                        "{} {} {}",
-                        n.content,
-                        n.keywords.join(" "),
-                        n.tags.join(" ")
-                    )
-                    .to_lowercase();
-                    terms
-                        .iter()
-                        .filter(|term| text.contains(term.as_str()))
-                        .count() as f64
-                        * 1000.0
-                        + n.score(self.k) as f64 * 1e-15
-                };
-                (score, n.order, n)
-            })
-            .collect();
+        let score = |note: &Note| {
+            if terms.is_empty() {
+                return Some(note.updated);
+            }
+            let text = note.search_text();
+            let hits = terms
+                .iter()
+                .filter(|term| text.contains(term.as_str()))
+                .count();
+            (hits != 0).then(|| hits as f64 * 1000.0 + note.score(self.k) as f64 * 1e-15)
+        };
+        let mut ranked = Vec::new();
+        let mut consider = |note: &Note| {
+            if note.visible(user, agent) {
+                if let Some(score) = score(note) {
+                    ranked.push((score, note.order, note.id.clone()));
+                }
+            }
+        };
+        if let Some(candidates) = self.search_index.candidates(&terms) {
+            for id in candidates
+                .iter()
+                .filter_map(|order| self.ids_by_order.get(order))
+            {
+                if let Some(note) = self.notes.get(id) {
+                    consider(note);
+                }
+            }
+        } else {
+            self.notes.values().for_each(consider);
+        }
         ranked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         let mut ids = Vec::new();
         let mut seen = HashSet::new();
-        for (_, _, n) in ranked.into_iter().take(k) {
-            if seen.insert(n.id.clone()) {
-                ids.push(n.id.clone());
+        for (_, _, id) in ranked.into_iter().take(k) {
+            if seen.insert(id.clone()) {
+                ids.push(id.clone());
             }
-            for linked in &n.links {
+            let Some(note) = self.notes.get(&id) else {
+                continue;
+            };
+            for linked in &note.links {
                 if ids.len() >= k {
                     break;
                 }
@@ -542,8 +573,11 @@ mod tests {
         store.add(other, 0.15, 4).unwrap();
         assert!(store.note("cold").is_none());
         assert!(store.note("hot").unwrap().links.is_empty());
+        assert!(store
+            .search("private", Some("user"), Some("agent"), 3, 200)
+            .is_empty());
         assert_eq!(
-            store.search("private", Some("user"), Some("agent"), 3, 200),
+            store.search("ame", Some("user"), Some("agent"), 3, 201),
             ["hot"]
         );
         assert_eq!(store.clear("user", "agent").removed, ["hot"]);

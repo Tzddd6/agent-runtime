@@ -3,7 +3,7 @@
 //! The worker is born directly inside its attempt cgroup: the kernel places the
 //! new task in the target cgroup before it ever executes user code, so there is
 //! no migrate-after-fork race. The child only performs async-signal-safe work
-//! (`setsid`, `dup2`, `chdir`, `execve`, `write`, `_exit`), which makes this
+//! (`prctl`, `setsid`, `dup2`, `fcntl`, `chdir`, `execve`, `write`, `_exit`), which makes this
 //! safe inside a multi-threaded Tokio process: no heap allocation, no locks and
 //! no destructors run in the child.
 //!
@@ -64,6 +64,8 @@ struct ChildPlan {
     stdout_fd: RawFd,
     stderr_fd: RawFd,
     error_fd: RawFd,
+    parent_pid: Option<libc::pid_t>,
+    fd_limit: RawFd,
 }
 
 /// Spawn `spec` directly into `cgroup_dir` using clone3.
@@ -160,6 +162,9 @@ pub fn spawn_into_cgroup(cgroup_dir: &Path, spec: &SpawnSpec) -> CgroupResult<Cl
         stdout_fd,
         stderr_fd,
         error_fd: error_write_raw,
+        // SAFETY: getpid takes no arguments and has no side effects.
+        parent_pid: spec.pdeathsig.then(|| unsafe { libc::getpid() }),
+        fd_limit: fd_limit(),
     };
     let args = CloneArgs {
         flags: CLONE_INTO_CGROUP,
@@ -188,12 +193,13 @@ pub fn spawn_into_cgroup(cgroup_dir: &Path, spec: &SpawnSpec) -> CgroupResult<Cl
         unsafe { child_exec(&plan) }
     }
 
+    // Capture clone3's errno before any close changes the thread's errno.
+    let clone_error = (pid_raw < 0).then(std::io::Error::last_os_error);
     // Parent: close the child-side descriptors before observing the exec pipe.
     drop(stdin_child);
     let error_read = unsafe { File::from_raw_fd(error_read_raw) };
     close_raw(error_write_raw);
-    if pid_raw < 0 {
-        let error = std::io::Error::last_os_error();
+    if let Some(error) = clone_error {
         let errno = error.raw_os_error().unwrap_or(0);
         drop(error_read);
         drop(cgroup);
@@ -207,13 +213,19 @@ pub fn spawn_into_cgroup(cgroup_dir: &Path, spec: &SpawnSpec) -> CgroupResult<Cl
     drop(cgroup);
 
     // EOF on the CLOEXEC pipe means execve succeeded.
-    let exec_error = read_exec_error(error_read)?;
-    if let Some(error) = exec_error {
-        let _ = crate::linux::spawn::kill_pid(pid);
-        return Err(CgroupError::Spawn(format!(
-            "execve {} failed: {error}",
-            spec.program.display()
-        )));
+    match read_exec_error(error_read) {
+        Ok(None) => {}
+        Ok(Some(error)) => {
+            reap_failed_spawn(pid);
+            return Err(CgroupError::Spawn(format!(
+                "execve {} failed: {error}",
+                spec.program.display()
+            )));
+        }
+        Err(error) => {
+            reap_failed_spawn(pid);
+            return Err(error);
+        }
     }
 
     Ok(Clone3Attempt::Spawned(SpawnedProcess {
@@ -231,7 +243,14 @@ pub fn spawn_into_cgroup(cgroup_dir: &Path, spec: &SpawnSpec) -> CgroupResult<Cl
 /// # Safety
 /// Must only be called in the forked child of `clone3`; never returns.
 unsafe fn child_exec(plan: &ChildPlan) -> ! {
-    let _ = libc::setsid();
+    if let Some(parent_pid) = plan.parent_pid {
+        if set_parent_death_signal(parent_pid).is_err() {
+            fail(plan.error_fd, 126);
+        }
+    }
+    if libc::setsid() < 0 {
+        fail(plan.error_fd, 126);
+    }
     if plan.stdin_fd >= 0 && libc::dup2(plan.stdin_fd, libc::STDIN_FILENO) < 0 {
         fail(plan.error_fd, 126);
     }
@@ -241,11 +260,82 @@ unsafe fn child_exec(plan: &ChildPlan) -> ! {
     if plan.stderr_fd >= 0 && libc::dup2(plan.stderr_fd, libc::STDERR_FILENO) < 0 {
         fail(plan.error_fd, 126);
     }
+    if mark_inherited_fds_cloexec(plan.fd_limit).is_err() {
+        fail(plan.error_fd, 126);
+    }
     if !plan.cwd.is_null() && libc::chdir(plan.cwd) != 0 {
         fail(plan.error_fd, 126);
     }
     libc::execve(plan.program, plan.argv, plan.envp);
     fail(plan.error_fd, 127)
+}
+
+/// Install SIGKILL on parent death and check whether the parent already vanished.
+///
+/// SAFETY: called only in a forked child before exec.
+pub(super) unsafe fn set_parent_death_signal(parent_pid: libc::pid_t) -> std::io::Result<()> {
+    if libc::prctl(
+        libc::PR_SET_PDEATHSIG,
+        libc::SIGKILL as libc::c_ulong,
+        0 as libc::c_ulong,
+        0 as libc::c_ulong,
+        0 as libc::c_ulong,
+    ) < 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    if libc::getppid() != parent_pid {
+        *libc::__errno_location() = libc::ESRCH;
+        return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+    }
+    Ok(())
+}
+
+pub(super) fn fd_limit() -> RawFd {
+    static LIMIT: std::sync::OnceLock<RawFd> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::fs::read_to_string("/proc/sys/fs/nr_open")
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+            .filter(|limit| *limit >= 3)
+            .unwrap_or(1_048_576)
+    })
+}
+
+/// Mark everything above stderr CLOEXEC, preserving the exec-error pipe
+/// until exec succeeds. Older kernels use only fcntl in the child.
+///
+/// SAFETY: called only in a forked child before exec.
+pub(super) unsafe fn mark_inherited_fds_cloexec(fd_limit: RawFd) -> std::io::Result<()> {
+    const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+    if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, CLOSE_RANGE_CLOEXEC) == 0 {
+        return Ok(());
+    }
+    for fd in 3..fd_limit {
+        if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EBADF) {
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reap_failed_spawn(pid: u32) {
+    let _ = crate::linux::spawn::kill_pid(pid);
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return;
+    };
+    loop {
+        // SAFETY: pid identifies the child just created by clone3. We only
+        // need to reap it, so no status storage is required.
+        if unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) } >= 0
+            || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+        {
+            break;
+        }
+    }
 }
 
 /// Write the current `errno` to the CLOEXEC error pipe then `_exit`.
@@ -296,7 +386,13 @@ fn read_exec_error(mut file: File) -> CgroupResult<Option<std::io::Error>> {
     let mut filled = 0usize;
     loop {
         match file.read(&mut buffer[filled..]) {
-            Ok(0) => return Ok(None),
+            Ok(0) if filled == 0 => return Ok(None),
+            Ok(0) => {
+                return Err(CgroupError::io(
+                    "clone3 exec-error pipe",
+                    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated exec error"),
+                ));
+            }
             Ok(read) => {
                 filled += read;
                 if filled == 4 {

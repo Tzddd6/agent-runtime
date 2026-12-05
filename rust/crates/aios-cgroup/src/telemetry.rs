@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use aios_proto::{PressureLevel, PsiMetrics, PsiResource, PsiStall, PsiThresholds};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -385,6 +386,89 @@ fn system_time_seconds() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |elapsed| elapsed.as_secs_f64())
+}
+
+/// Sample host Linux pressure stall information without fabricating pressure
+/// measurements on systems without PSI.
+pub fn sample_host_pressure(thresholds: &PsiThresholds) -> PsiMetrics {
+    sample_pressure(Path::new("/proc/pressure"), "", "proc_pressure", thresholds)
+}
+
+/// Sample pressure reported by the delegated cgroup rather than the entire host.
+pub fn sample_cgroup_pressure(root: &Path, thresholds: &PsiThresholds) -> PsiMetrics {
+    sample_pressure(root, ".pressure", "cgroup_v2", thresholds)
+}
+
+fn sample_pressure(
+    root: &Path,
+    suffix: &str,
+    source: &str,
+    thresholds: &PsiThresholds,
+) -> PsiMetrics {
+    let read = |resource: &str| {
+        std::fs::read_to_string(root.join(format!("{resource}{suffix}")))
+            .ok()
+            .and_then(|text| parse_pressure(&text))
+    };
+    let cpu = read("cpu");
+    let memory = read("memory");
+    let io = read("io");
+    let critical = cpu.is_some_and(|sample| sample.some.avg10 >= thresholds.cpu_some_critical)
+        || memory
+            .and_then(|sample| sample.full)
+            .is_some_and(|full| full.avg10 >= thresholds.mem_full_critical)
+        || io
+            .and_then(|sample| sample.full)
+            .is_some_and(|full| full.avg10 >= thresholds.io_full_critical);
+    let elevated = cpu.is_some_and(|sample| sample.some.avg10 >= thresholds.cpu_some_elevated)
+        || memory.is_some_and(|sample| sample.some.avg10 >= thresholds.mem_some_elevated);
+    PsiMetrics {
+        source: if cpu.is_some() || memory.is_some() || io.is_some() {
+            source.to_owned()
+        } else {
+            "unavailable".to_owned()
+        },
+        cpu,
+        memory,
+        io,
+        pressure_level: if critical {
+            PressureLevel::Critical
+        } else if elevated {
+            PressureLevel::Elevated
+        } else {
+            PressureLevel::Nominal
+        },
+        sampled_at: system_time_seconds(),
+    }
+}
+
+fn parse_pressure(text: &str) -> Option<PsiResource> {
+    let parse = |name| {
+        let line = text.lines().find_map(|line| {
+            let (class, fields) = line.split_once(char::is_whitespace)?;
+            (class == name).then_some(fields)
+        })?;
+        let field = |key| {
+            line.split_whitespace().find_map(|item| {
+                let (name, value) = item.split_once('=')?;
+                (name == key).then_some(value)
+            })
+        };
+        let average = |key| {
+            let value: f64 = field(key)?.parse().ok()?;
+            (0.0..=100.0).contains(&value).then_some(value)
+        };
+        Some(PsiStall {
+            avg10: average("avg10")?,
+            avg60: average("avg60")?,
+            avg300: average("avg300")?,
+            total_usec: field("total")?.parse().ok()?,
+        })
+    };
+    Some(PsiResource {
+        some: parse("some")?,
+        full: parse("full"),
+    })
 }
 
 /// Host document from `/proc/stat` + `/proc/meminfo`, degrading to

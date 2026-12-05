@@ -5,6 +5,14 @@ use pyo3::types::PyBytes;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+#[cfg(target_os = "linux")]
+mod shared;
+
+#[cfg(target_os = "linux")]
+pub fn register_shared(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    shared::register(module)
+}
+
 fn python_error(py: Python<'_>, e: Error) -> PyErr {
     match e {
         Error::Missing(s) => PyKeyError::new_err(s),
@@ -110,6 +118,17 @@ impl NativeContextStore {
     ) -> PyResult<Bound<'py, PyBytes>> {
         let raw = self.run(py, |store| store.get(&id, &reader))?;
         Ok(PyBytes::new(py, &raw))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn share(
+        &self,
+        py: Python<'_>,
+        id: String,
+        reader: String,
+    ) -> PyResult<shared::NativeSharedContext> {
+        self.run(py, |store| store.shared_arena(&id, &reader))
+            .map(shared::NativeSharedContext::local)
     }
 
     fn budget_view(

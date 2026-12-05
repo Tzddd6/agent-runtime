@@ -3,4 +3,5 @@ pub mod cgroup_v2;
 pub mod clone3;
 pub mod inotify;
 pub mod proc_fs;
+pub mod sandbox;
 pub mod spawn;

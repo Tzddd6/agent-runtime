@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 from functools import cache
+from types import SimpleNamespace
 import json
 import threading
 import time
@@ -102,17 +103,26 @@ class _LiveAgentControlBlock(AgentControlBlock):
             _LiveResourceVector(lambda: self._allocated_tuple()),
         )
 
-    def _snapshot(self) -> Dict[str, Any]:
+    def _snapshot(self):
         rust_ctrl = object.__getattribute__(self, "_rust")
         name = object.__getattribute__(self, "_name")
-        raw = rust_ctrl.get_agent_state(name)
-        if raw is None:
+        if hasattr(rust_ctrl, "agent_snapshot"):
+            result = rust_ctrl.agent_snapshot(name)
+        else:
+            raw = rust_ctrl.get_agent_state(name)
+            result = None
+            if raw is not None:
+                fields = json.loads(raw)
+                for name_key in ("allocated", "resource_limit"):
+                    vector = fields[name_key]
+                    fields[name_key] = tuple(vector[key] for key in ("cpu_milli", "memory_bytes", "pids"))
+                result = SimpleNamespace(**fields)
+        if result is None:
             raise KeyError(name)
-        return json.loads(raw)
+        return result
 
     def _allocated_tuple(self) -> Tuple[int, int, int]:
-        alloc = self._snapshot()["allocated"]
-        return (int(alloc["cpu_milli"]), int(alloc["memory_bytes"]), int(alloc["pids"]))
+        return self._snapshot().allocated
 
     @property
     def agent_name(self) -> str:
@@ -120,7 +130,7 @@ class _LiveAgentControlBlock(AgentControlBlock):
 
     @property
     def state(self) -> str:
-        return self._snapshot()["state"]
+        return self._snapshot().state
 
     @property
     def allocated(self) -> ResourceVector:
@@ -128,52 +138,47 @@ class _LiveAgentControlBlock(AgentControlBlock):
 
     @property
     def active_tasks(self) -> int:
-        return int(self._snapshot()["active_tasks"])
+        return int(self._snapshot().active_tasks)
 
     @property
     def resource_limit(self) -> ResourceVector:
-        rl = self._snapshot()["resource_limit"]
-        return ResourceVector(
-            cpu_milli=int(rl["cpu_milli"]),
-            memory_bytes=int(rl["memory_bytes"]),
-            pids=int(rl["pids"]),
-        )
+        return ResourceVector(*self._snapshot().resource_limit)
 
     @property
     def max_concurrent(self) -> int:
-        return int(self._snapshot()["max_concurrent"])
+        return int(self._snapshot().max_concurrent)
 
     @property
     def total_syscalls(self) -> int:
-        return int(self._snapshot()["total_syscalls"])
+        return int(self._snapshot().total_syscalls)
 
     @property
     def model_calls_used(self) -> int:
-        return int(self._snapshot()["model_calls_used"])
+        return int(self._snapshot().model_calls_used)
 
     @property
     def max_model_calls(self) -> int:
-        return int(self._snapshot()["max_model_calls"])
+        return int(self._snapshot().max_model_calls)
 
     @property
     def tokens_used(self) -> int:
-        return int(self._snapshot()["tokens_used"])
+        return int(self._snapshot().tokens_used)
 
     @property
     def input_tokens_used(self) -> int:
-        return int(self._snapshot()["input_tokens_used"])
+        return int(self._snapshot().input_tokens_used)
 
     @property
     def output_tokens_used(self) -> int:
-        return int(self._snapshot()["output_tokens_used"])
+        return int(self._snapshot().output_tokens_used)
 
     @property
     def max_tokens(self) -> int:
-        return int(self._snapshot()["max_tokens"])
+        return int(self._snapshot().max_tokens)
 
     @property
     def dominant_share(self) -> float:
-        return float(self._snapshot()["dominant_share"])
+        return float(self._snapshot().dominant_share)
 
     @property
     def cgroup_slices(self) -> List[Dict[str, Any]]:
@@ -181,11 +186,11 @@ class _LiveAgentControlBlock(AgentControlBlock):
 
     @property
     def state_history(self) -> List[str]:
-        return list(self._snapshot()["state_history"])
+        return list(self._snapshot().state_history)
 
     @property
     def last_scheduled_at(self) -> float:
-        stamp = float(self._snapshot()["last_scheduled_at"])
+        stamp = float(self._snapshot().last_scheduled_at)
         return _native_clock_offset() + stamp
 
     def transition_to(self, new_state: str) -> None:
@@ -209,18 +214,23 @@ class _LiveAgentsMap:
     def __init__(self, rust_ctrl: Any):
         self._rust = rust_ctrl
 
+    def _has_agent(self, name: str) -> bool:
+        if hasattr(self._rust, "has_agent"):
+            return self._rust.has_agent(name)
+        return self._rust.get_agent_state(name) is not None
+
     def __contains__(self, name: object) -> bool:
         if not isinstance(name, str):
             return False
-        return self._rust.get_agent_state(name) is not None
+        return self._has_agent(name)
 
     def __getitem__(self, name: str) -> AgentControlBlock:
-        if self._rust.get_agent_state(name) is None:
+        if not self._has_agent(name):
             raise KeyError(name)
         return _LiveAgentControlBlock(self._rust, name)
 
     def get(self, name: str, default: Any = None) -> Any:
-        if self._rust.get_agent_state(name) is None:
+        if not self._has_agent(name):
             return default
         return _LiveAgentControlBlock(self._rust, name)
 

@@ -8,6 +8,8 @@ publish.workspace = true
 [dependencies]
 aios-cgroup = { path = "../aios-cgroup" }
 aios-harmony = { path = "../aios-harmony" }
+aios-ipc = { path = "../aios-ipc" }
+parking_lot.workspace = true
 aios-memory = { path = "../aios-memory" }
 aios-model-service = { path = "../aios-model-service", default-features = false, features = ["client"] }
 aios-proto = { path = "../aios-proto" }

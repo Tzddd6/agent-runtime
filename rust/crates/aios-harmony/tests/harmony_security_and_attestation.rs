@@ -44,14 +44,18 @@ fn endure_gate_rejects_out_of_bounds_and_unsafe_flags() {
         security_compliance: 0.99,
         efficiency: 0.9,
     };
-    assert!(evolver.validate_safety(&base_gen, &base_env, Some(&bad_sec)).is_err());
+    assert!(evolver
+        .validate_safety(&base_gen, &base_env, Some(&bad_sec))
+        .is_err());
 
     let bad_nan = ObjectiveVector {
         correctness: f64::INFINITY,
         security_compliance: 1.0,
         efficiency: 0.5,
     };
-    assert!(evolver.validate_safety(&base_gen, &base_env, Some(&bad_nan)).is_err());
+    assert!(evolver
+        .validate_safety(&base_gen, &base_env, Some(&bad_nan))
+        .is_err());
 }
 
 #[test]
@@ -81,7 +85,10 @@ fn attested_canary_closed_loop_and_effective_policy_anomaly_matrix() {
     let cid = ev["candidate_id"].as_str().unwrap().to_owned();
 
     // Normal compose() must NOT return unmeasured pending_canary
-    assert_eq!(mgr.compose(task, "balanced").unwrap().candidate_id, seed.candidate_id);
+    assert_eq!(
+        mgr.compose(task, "balanced").unwrap().candidate_id,
+        seed.candidate_id
+    );
 
     // Canary selection selects pending_canary
     let canary = mgr.select_for_execution(task, "balanced", true).unwrap();
@@ -94,51 +101,93 @@ fn attested_canary_closed_loop_and_effective_policy_anomaly_matrix() {
     // Anomaly 1: wrong int type / float / bool / missing field in begin_canary_run
     let mut bad_bool = ep.clone();
     bad_bool["max_output_tokens"] = json!(true);
-    assert_eq!(
-        mgr.begin_canary_run("r_bad1", task, &cid, &canary.policy_signature(), &bad_bool, "tenant_alpha")
-            .unwrap()
-            .0,
-        false
+    assert!(
+        !mgr.begin_canary_run(
+            "r_bad1",
+            task,
+            &cid,
+            &canary.policy_signature(),
+            &bad_bool,
+            "tenant_alpha"
+        )
+        .unwrap()
+        .0
     );
 
     let mut bad_float = ep.clone();
     bad_float["max_output_tokens"] = json!(1536.0);
-    assert_eq!(
-        mgr.begin_canary_run("r_bad2", task, &cid, &canary.policy_signature(), &bad_float, "tenant_alpha")
-            .unwrap()
-            .0,
-        false
+    assert!(
+        !mgr.begin_canary_run(
+            "r_bad2",
+            task,
+            &cid,
+            &canary.policy_signature(),
+            &bad_float,
+            "tenant_alpha"
+        )
+        .unwrap()
+        .0
     );
 
     // Anomaly 2: start run with wrong effective_policy value, then attempt promotion -> MUST reject!
     let mut wrong_tok_ep = ep.clone();
     wrong_tok_ep["max_output_tokens"] = json!(2048);
-    assert!(mgr
-        .begin_canary_run("r_mismatch", task, &cid, &canary.policy_signature(), &wrong_tok_ep, "tenant_alpha")
+    assert!(
+        mgr.begin_canary_run(
+            "r_mismatch",
+            task,
+            &cid,
+            &canary.policy_signature(),
+            &wrong_tok_ep,
+            "tenant_alpha"
+        )
         .unwrap()
-        .0);
+        .0
+    );
     // Attempting overwrite on complete_canary_run must fail
     let (cw_ok, _, cw_reason) = mgr
-        .complete_canary_run("r_mismatch", true, true, &json!({"elapsed_s": 0.9}), Some(&ep))
+        .complete_canary_run(
+            "r_mismatch",
+            true,
+            true,
+            &json!({"elapsed_s": 0.9}),
+            Some(&ep),
+        )
         .unwrap();
     assert!(!cw_ok);
     assert_eq!(cw_reason, "effective_policy_overwrite_forbidden");
     // Complete normally, then promotion must still reject due to field mismatch
-    assert!(mgr
-        .complete_canary_run("r_mismatch", true, true, &json!({"elapsed_s": 0.9}), None)
-        .unwrap()
-        .0);
+    assert!(
+        mgr.complete_canary_run("r_mismatch", true, true, &json!({"elapsed_s": 0.9}), None)
+            .unwrap()
+            .0
+    );
     let (pm_ok, _, pm_reason) = mgr
-        .promote_from_attested_run(task, &cid, "r_mismatch", "tenant_alpha", Some(&canary.policy_signature()), "test")
+        .promote_from_attested_run(
+            task,
+            &cid,
+            "r_mismatch",
+            "tenant_alpha",
+            Some(&canary.policy_signature()),
+            "test",
+        )
         .unwrap();
     assert!(!pm_ok);
     assert!(pm_reason.starts_with("effective_policy_mismatch"));
 
     // Anomaly 3: legitimate run with exact matching 7-field effective_policy
-    assert!(mgr
-        .begin_canary_run("r_good", task, &cid, &canary.policy_signature(), &ep, "tenant_alpha")
+    assert!(
+        mgr.begin_canary_run(
+            "r_good",
+            task,
+            &cid,
+            &canary.policy_signature(),
+            &ep,
+            "tenant_alpha"
+        )
         .unwrap()
-        .0);
+        .0
+    );
     // Promoting before completion fails
     assert_eq!(
         mgr.promote_from_attested_run(task, &cid, "r_good", "tenant_alpha", None, "test")
@@ -146,10 +195,11 @@ fn attested_canary_closed_loop_and_effective_policy_anomaly_matrix() {
             .2,
         "run_not_completed"
     );
-    assert!(mgr
-        .complete_canary_run("r_good", true, true, &json!({"elapsed_s": 0.8}), Some(&ep))
-        .unwrap()
-        .0);
+    assert!(
+        mgr.complete_canary_run("r_good", true, true, &json!({"elapsed_s": 0.8}), Some(&ep))
+            .unwrap()
+            .0
+    );
 
     // Wrong tenant rejected
     assert_eq!(
@@ -160,15 +210,29 @@ fn attested_canary_closed_loop_and_effective_policy_anomaly_matrix() {
     );
     // Wrong policy signature rejected
     assert_eq!(
-        mgr.promote_from_attested_run(task, &cid, "r_good", "tenant_alpha", Some("bad:sig"), "test")
-            .unwrap()
-            .2,
+        mgr.promote_from_attested_run(
+            task,
+            &cid,
+            "r_good",
+            "tenant_alpha",
+            Some("bad:sig"),
+            "test"
+        )
+        .unwrap()
+        .2,
         "policy_signature_mismatch"
     );
 
     // Exact attested promotion succeeds -> consumed -> idempotent on exact replay -> active in compose()!
     let (p_ok, p_cand, p_reason) = mgr
-        .promote_from_attested_run(task, &cid, "r_good", "tenant_alpha", Some(&canary.policy_signature()), "real_canary_pass")
+        .promote_from_attested_run(
+            task,
+            &cid,
+            "r_good",
+            "tenant_alpha",
+            Some(&canary.policy_signature()),
+            "real_canary_pass",
+        )
         .unwrap();
     assert!(p_ok);
     assert_eq!(p_reason, "promoted_active");
@@ -182,7 +246,14 @@ fn attested_canary_closed_loop_and_effective_policy_anomaly_matrix() {
 
     // Exact replay is idempotent
     let (replay_ok, _, replay_reason) = mgr
-        .promote_from_attested_run(task, &cid, "r_good", "tenant_alpha", Some(&canary.policy_signature()), "replay")
+        .promote_from_attested_run(
+            task,
+            &cid,
+            "r_good",
+            "tenant_alpha",
+            Some(&canary.policy_signature()),
+            "replay",
+        )
         .unwrap();
     assert!(replay_ok);
     assert_eq!(replay_reason, "idempotent_already_promoted");
@@ -197,13 +268,19 @@ fn attested_canary_closed_loop_and_effective_policy_anomaly_matrix() {
     assert_eq!(dupe.status, "measured");
 
     // Promoted candidate now wins balanced / high_correctness compose()
-    assert_eq!(mgr.compose(task, "high_correctness").unwrap().candidate_id, cid);
+    assert_eq!(
+        mgr.compose(task, "high_correctness").unwrap().candidate_id,
+        cid
+    );
     let snap: Value = mgr.snapshot(task).unwrap();
     assert!(snap["hypervolume_3d"].as_f64().unwrap() > 0.5);
 
     // Rollback to gen 0 restores seed as active
     assert_eq!(mgr.rollback_to(task, 0).unwrap(), 1);
-    assert_eq!(mgr.compose(task, "balanced").unwrap().candidate_id, seed.candidate_id);
+    assert_eq!(
+        mgr.compose(task, "balanced").unwrap().candidate_id,
+        seed.candidate_id
+    );
 
     // Cannot resurrect rolled_back candidate as pending_canary
     let mut resurrect = ParetoCandidate {
@@ -212,7 +289,11 @@ fn attested_canary_closed_loop_and_effective_policy_anomaly_matrix() {
         generation: 1,
         general: canary.general,
         env: canary.env,
-        objectives: ObjectiveVector { correctness: 0.0, security_compliance: 1.0, efficiency: 0.0 },
+        objectives: ObjectiveVector {
+            correctness: 0.0,
+            security_compliance: 1.0,
+            efficiency: 0.0,
+        },
         parent_ids: vec![seed.candidate_id],
         operator: "factorized_mutate".to_owned(),
         created_at: 0.0,

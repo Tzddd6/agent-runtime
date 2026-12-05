@@ -3,7 +3,8 @@
 use crate::mock::run_mock;
 use crate::profiles::{ActiveCallGuard, Broker, ResolvedModelConfig};
 use crate::protocol::{ClientFrame, ServerFrame, DEFAULT_TIMEOUT_MS};
-use crate::upstream::UpstreamClient;
+use crate::routing::{prefix_key, PrefixLatencyRouter, PrefixLease};
+use crate::upstream::{StreamTiming, UpstreamClient};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -31,7 +32,7 @@ impl Drop for InflightGuard {
 
 enum CompletionTarget {
     Mock { model_name: String },
-    Upstream(ResolvedModelConfig),
+    Upstream(ResolvedModelConfig, PrefixLease),
 }
 
 pub(crate) struct Completion {
@@ -49,6 +50,7 @@ pub struct Engine {
     semaphore: Arc<Semaphore>,
     inflight: Inflight,
     admission: Mutex<()>,
+    routing: PrefixLatencyRouter,
 }
 
 impl Default for Engine {
@@ -65,6 +67,7 @@ impl Engine {
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_COMPLETIONS)),
             inflight: Arc::new(Mutex::new(HashMap::new())),
             admission: Mutex::new(()),
+            routing: PrefixLatencyRouter::default(),
         })
     }
 
@@ -143,6 +146,21 @@ impl Engine {
         let _order = self.admission.lock().expect("admission lock poisoned");
         let requested_model = frame.value.get("model").and_then(Value::as_str);
         let is_mock_requested = requested_model == Some("mock-aios-core");
+        let allowed_profiles = match frame.value.get("routing_profiles") {
+            Some(Value::Array(profiles))
+                if (1..=8).contains(&profiles.len()) && profiles.iter().all(Value::is_string) =>
+            {
+                Some(profiles.as_slice())
+            }
+            Some(_) => {
+                return Err(ServerFrame::error(
+                    frame.id,
+                    "INVALID_ROUTING_PROFILES",
+                    "Invalid model routing profile list",
+                ))
+            }
+            None => None,
+        };
         let configured = self
             .broker
             .status()
@@ -150,7 +168,7 @@ impl Engine {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        if !is_mock_requested && !configured {
+        if !is_mock_requested && !configured && allowed_profiles.is_none() {
             return Err(ServerFrame::error(
                 frame.id,
                 "MODEL_NOT_CONFIGURED",
@@ -162,11 +180,56 @@ impl Engine {
             CompletionTarget::Mock {
                 model_name: "mock-aios-core".to_string(),
             }
-        } else if let Some(cfg) = self.broker.resolve_selected(requested_model) {
-            CompletionTarget::Upstream(cfg)
         } else {
-            CompletionTarget::Mock {
-                model_name: "mock-aios-core".to_string(),
+            let candidates = self
+                .broker
+                .routing_candidates(requested_model, allowed_profiles);
+            if candidates.is_empty() {
+                if allowed_profiles.is_some() {
+                    return Err(ServerFrame::error(
+                        frame.id,
+                        "MODEL_ROUTE_NOT_CONFIGURED",
+                        "No matching configured routing profile",
+                    ));
+                }
+                CompletionTarget::Mock {
+                    model_name: "mock-aios-core".to_owned(),
+                }
+            } else {
+                let profiles = candidates
+                    .iter()
+                    .map(|(profile, _)| profile.clone())
+                    .collect::<Vec<_>>();
+                let prefix = prefix_key(&frame.value);
+                let lease = self
+                    .routing
+                    .reserve(&profiles, prefix.as_deref())
+                    .ok_or_else(|| {
+                        ServerFrame::result(
+                            frame.id,
+                            json!({
+                                "response_message": Value::Null,
+                                "tool_calls": Value::Null,
+                                "finished": true,
+                                "error": "Model routing profiles are temporarily cooling down",
+                                "status_code": 503,
+                                "finish_reason": "error",
+                                "metadata": {"routing_cooldown": true},
+                                "usage": {},
+                            }),
+                        )
+                    })?;
+                let (_, config) = candidates
+                    .into_iter()
+                    .find(|(profile, _)| *profile == lease.profile)
+                    .ok_or_else(|| {
+                        ServerFrame::error(
+                            frame.id,
+                            "MODEL_ROUTE_NOT_CONFIGURED",
+                            "Model service operation failed",
+                        )
+                    })?;
+                CompletionTarget::Upstream(config, lease)
             }
         };
 
@@ -221,14 +284,21 @@ impl Engine {
         } = completion;
         let work = async {
             match target {
-                CompletionTarget::Upstream(cfg) => {
+                CompletionTarget::Upstream(cfg, route) => {
                     let _permit = self
                         .semaphore
                         .acquire()
                         .await
                         .expect("engine semaphore closed");
-                    match self.upstream.complete(&cfg, &frame.value, sink).await {
+                    let mut timing = StreamTiming::start();
+                    let upstream = self
+                        .upstream
+                        .complete_measured(&cfg, &frame.value, sink, &mut timing)
+                        .await;
+                    let first_token_ms = timing.first_token.map(|ttft| ttft.as_secs_f64() * 1000.0);
+                    match upstream {
                         Ok(outcome) => {
+                            route.observe(timing.first_token, 200, None);
                             if outcome.finish_reason != "stop"
                                 && outcome.finish_reason != "tool_calls"
                             {
@@ -243,6 +313,7 @@ impl Engine {
                                         "finish_reason": outcome.finish_reason,
                                         "model": outcome.model,
                                         "usage": outcome.usage,
+                                        "first_token_ms": first_token_ms,
                                     }),
                                 )
                             } else {
@@ -257,13 +328,18 @@ impl Engine {
                                         "finish_reason": outcome.finish_reason,
                                         "model": outcome.model,
                                         "usage": outcome.usage,
+                                        "first_token_ms": first_token_ms,
                                     }),
                                 )
                             }
                         }
-                        Err(err) => ServerFrame::result(
-                            frame.id,
-                            json!({
+                        Err(err) => {
+                            route.observe(
+                                timing.first_token,
+                                err.status_code,
+                                err.retry_after_seconds,
+                            );
+                            let mut result = json!({
                                 "response_message": Value::Null,
                                 "tool_calls": Value::Null,
                                 "finished": true,
@@ -272,8 +348,12 @@ impl Engine {
                                 "finish_reason": "error",
                                 "metadata": err.metadata,
                                 "usage": {},
-                            }),
-                        ),
+                            });
+                            if let Some(seconds) = err.retry_after_seconds {
+                                result["metadata"]["retry_after_seconds"] = json!(seconds);
+                            }
+                            ServerFrame::result(frame.id, result)
+                        }
                     }
                 }
                 CompletionTarget::Mock { model_name } => {
@@ -288,7 +368,8 @@ impl Engine {
                         .and_then(Value::as_f64)
                         .unwrap_or(0.0);
                     let stream = frame.value["stream"].as_bool().unwrap_or(false);
-                    let resp = run_mock(&frame.value, &model_name, delay, stream.then_some(&sink)).await;
+                    let resp =
+                        run_mock(&frame.value, &model_name, delay, stream.then_some(&sink)).await;
                     ServerFrame::result(frame.id, resp)
                 }
             }

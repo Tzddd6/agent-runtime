@@ -47,7 +47,9 @@ impl ConsoleIndex {
         // Directory timestamps can coalesce updates, especially during rapid
         // maintenance. Periodic reconciliation bounds the age of those entries.
         if self.directory_mtime == Some(stamp)
-            && self.last_scan.is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+            && self
+                .last_scan
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
         {
             return Ok(());
         }
@@ -203,8 +205,13 @@ impl JobStore {
         let paths = {
             let mut index = self.console_index.lock().unwrap_or_else(|e| e.into_inner());
             index.refresh(&self.root)?;
-            index.by_time.iter().rev().take(limit)
-                .map(|(_, path)| path.clone()).collect::<Vec<_>>()
+            index
+                .by_time
+                .iter()
+                .rev()
+                .take(limit)
+                .map(|(_, path)| path.clone())
+                .collect::<Vec<_>>()
         };
         let mut jobs = Vec::new();
         for path in paths.into_iter().rev() {
@@ -235,14 +242,22 @@ mod tests {
         let store = JobStore::open(temp.path(), JobLayout::Console).unwrap();
         let writer = store.clone();
         assert!(store.load(1).unwrap().is_empty());
-        writer.save(&json!({"id":"first00","status":"running"})).unwrap();
+        writer
+            .save(&json!({"id":"first00","status":"running"}))
+            .unwrap();
         assert_eq!(store.load(1).unwrap()[0]["status"], "interrupted");
-        writer.save(&json!({"id":"second0","status":"succeeded"})).unwrap();
+        writer
+            .save(&json!({"id":"second0","status":"succeeded"}))
+            .unwrap();
         assert_eq!(store.load(2).unwrap().len(), 2);
         let newest = temp.path().join("unfinished.json");
         fs::write(&newest, b"{").unwrap();
-        fs::File::options().write(true).open(&newest).unwrap()
-            .set_modified(SystemTime::now() + std::time::Duration::from_secs(10)).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&newest)
+            .unwrap()
+            .set_modified(SystemTime::now() + std::time::Duration::from_secs(10))
+            .unwrap();
         store.console_index.lock().unwrap().last_scan = None;
         assert!(store.load(1).unwrap().is_empty());
         let restored = JobStore::open(temp.path(), JobLayout::Console).unwrap();

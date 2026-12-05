@@ -174,7 +174,8 @@ async fn interrupted_replayable_node_reuses_committed_predecessor() {
             DRFAdmissionController::new(4000, 1024 * 1024 * 1024, 128, 2.0, 1000, 2_000_000),
             Arc::new(AtomicBool::new(true)),
             Some(dir.path().into()),
-        ).unwrap()
+        )
+        .unwrap()
     };
     let effect = DagNodeSpec::new("effect");
     let mut pure = DagNodeSpec::new("pure");
@@ -187,43 +188,70 @@ async fn interrupted_replayable_node_reuses_committed_predecessor() {
         let plan = plan.clone();
         let active = Arc::clone(&active);
         tokio::spawn(async move {
-            engine.run_workflow(
-                "wf",
-                plan,
-                WorkflowRunOptions { replayable_tasks: &["pure"], ..Default::default() },
-                Arc::new(move |task: DagNodeSpec, _: BTreeMap<String, Value>, _: u32| -> TaskFuture {
-                    let active = Arc::clone(&active);
-                    Box::pin(async move {
-                        if task.id == "pure" {
-                            active.notify_one();
-                            std::future::pending::<()>().await;
-                        }
-                        Ok(json!("committed"))
-                    })
-                }),
-            ).await
+            engine
+                .run_workflow(
+                    "wf",
+                    plan,
+                    WorkflowRunOptions {
+                        replayable_tasks: &["pure"],
+                        ..Default::default()
+                    },
+                    Arc::new(
+                        move |task: DagNodeSpec,
+                              _: BTreeMap<String, Value>,
+                              _: u32|
+                              -> TaskFuture {
+                            let active = Arc::clone(&active);
+                            Box::pin(async move {
+                                if task.id == "pure" {
+                                    active.notify_one();
+                                    std::future::pending::<()>().await;
+                                }
+                                Ok(json!("committed"))
+                            })
+                        },
+                    ),
+                )
+                .await
         })
     };
-    tokio::time::timeout(std::time::Duration::from_secs(5), active.notified()).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), active.notified())
+        .await
+        .unwrap();
     interrupted.abort();
     assert!(interrupted.await.unwrap_err().is_cancelled());
 
     let engine = make_engine();
-    let snapshot = engine.checkpoint_store().load_checkpoint("wf").unwrap().unwrap();
+    let snapshot = engine
+        .checkpoint_store()
+        .load_checkpoint("wf")
+        .unwrap()
+        .unwrap();
     assert_eq!(snapshot.states["effect"], "succeeded");
-    assert!(!snapshot.states.contains_key("pure"));
-    let report = engine.run_workflow(
-        "wf",
-        plan,
-        WorkflowRunOptions { resume: true, replayable_tasks: &["pure"], ..Default::default() },
-        Arc::new(|task: DagNodeSpec, upstream: BTreeMap<String, Value>, _: u32| -> TaskFuture {
-            Box::pin(async move {
-                assert_eq!(task.id, "pure");
-                assert_eq!(upstream["effect"], json!("committed"));
-                Ok(json!("recomputed"))
-            })
-        }),
-    ).await.unwrap();
+    assert_eq!(snapshot.states["pure"], "running");
+    assert!(snapshot.leases["pure"].idempotent);
+    assert_eq!(snapshot.attempts["pure"], 1);
+    let report = engine
+        .run_workflow(
+            "wf",
+            plan,
+            WorkflowRunOptions {
+                resume: true,
+                replayable_tasks: &["pure"],
+                ..Default::default()
+            },
+            Arc::new(
+                |task: DagNodeSpec, upstream: BTreeMap<String, Value>, _: u32| -> TaskFuture {
+                    Box::pin(async move {
+                        assert_eq!(task.id, "pure");
+                        assert_eq!(upstream["effect"], json!("committed"));
+                        Ok(json!("recomputed"))
+                    })
+                },
+            ),
+        )
+        .await
+        .unwrap();
     assert_eq!(report.results["effect"], json!("committed"));
     assert_eq!(report.results["pure"], json!("recomputed"));
 }

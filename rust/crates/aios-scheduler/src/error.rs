@@ -8,6 +8,9 @@ pub enum SchedulerError {
     #[error("Budget charges must be nonnegative integers")]
     InvalidBudgetCharge,
 
+    #[error("Tenant scheduling weight must be positive and finite")]
+    InvalidTenantWeight,
+
     #[error("Agent is {0}")]
     AgentInactive(String),
 
@@ -16,6 +19,13 @@ pub enum SchedulerError {
 
     #[error("Terminated agent '{agent}' cannot transition to '{target}'")]
     TerminatedTransition { agent: String, target: String },
+
+    #[error("Could not {action} agent '{agent}' in the kernel: {reason}")]
+    FreezeTransitionFailed {
+        agent: String,
+        action: String,
+        reason: String,
+    },
 
     #[error("Agent '{0}' not found")]
     AgentNotFound(String),

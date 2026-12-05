@@ -26,7 +26,8 @@
 //! rejected by [`NativeExecutor::new`] (fail-closed, Python raises
 //! `RuntimeError`).
 
-use std::collections::BTreeMap;
+use std::cmp::{Ordering as CmpOrdering, Reverse};
+use std::collections::{BTreeMap, BinaryHeap};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -37,11 +38,11 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use aios_cgroup::{
-    AttemptGroup, CgroupError, CgroupManager, SpawnMethod, SpawnSpec, SpawnedProcess,
+    AttemptGroup, CgroupError, CgroupManager, OrphanPolicy, SpawnMethod, SpawnSpec, SpawnedProcess,
 };
 use aios_proto::{
     IsolationMode, Operation, ResourceLimits, ResourceUsage, Ticket, WorkerOutcome,
-    RESULT_MAX_BYTES, TICKET_FILE_MAX_BYTES,
+    OP_PROJECT_ZIP_VERIFY, RESULT_MAX_BYTES, TICKET_FILE_MAX_BYTES,
 };
 use parking_lot::{Condvar, Mutex};
 use serde_json::Value;
@@ -424,7 +425,6 @@ impl LaunchHandle {
 /// Internal shared state of one launch. Kept behind an `Arc` so the deadline
 /// timer can hold only a [`Weak`] reference (no reference cycle).
 struct HandleInner {
-    id: String,
     pid: u32,
     payload_path: PathBuf,
     result_path: PathBuf,
@@ -438,24 +438,12 @@ struct HandleInner {
     expired: AtomicBool,
     reclaimed: AtomicBool,
     fallback_errno: Option<i32>,
-    timer_state: Arc<TimerSignal>,
-    timer: Mutex<Option<std::thread::JoinHandle<()>>>,
+    deadline_cancelled: AtomicBool,
+    deadline_signal: Mutex<()>,
     cleanup_result: Mutex<Option<CleanupReport>>,
 }
 
 impl HandleInner {
-    /// Mark the deadline timer as cancelled and wait for its thread to finish.
-    fn cancel_timer(&self) {
-        {
-            let mut cancelled = self.timer_state.cancelled.lock();
-            *cancelled = true;
-            self.timer_state.signal.notify_all();
-        }
-        if let Some(thread) = self.timer.lock().take() {
-            let _ = thread.join();
-        }
-    }
-
     /// Non-blocking reap. Returns the cached/observed exit code, if any.
     ///
     /// The code is cached in `exit_code`, so repeated `poll`/`wait`/`cleanup`
@@ -564,17 +552,159 @@ impl HandleInner {
     }
 }
 
-/// Cancellation channel shared between a cleanup and the deadline thread.
+/// One entry ordered by its absolute deadline, then by insertion sequence.
+struct DeadlineEntry {
+    deadline: Instant,
+    sequence: u64,
+    handle: Weak<HandleInner>,
+}
+
+impl PartialEq for DeadlineEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == CmpOrdering::Equal
+    }
+}
+
+impl Eq for DeadlineEntry {}
+
+impl PartialOrd for DeadlineEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for DeadlineEntry {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        (self.deadline, self.sequence).cmp(&(other.deadline, other.sequence))
+    }
+}
+
+impl DeadlineEntry {
+    fn is_pending(&self) -> bool {
+        self.handle
+            .upgrade()
+            .is_some_and(|handle| !handle.deadline_cancelled.load(Ordering::Acquire))
+    }
+}
+
 #[derive(Default)]
-struct TimerSignal {
-    cancelled: Mutex<bool>,
-    signal: Condvar,
+struct DeadlineQueue {
+    entries: BinaryHeap<Reverse<DeadlineEntry>>,
+    next_sequence: u64,
+    cancelled: usize,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct DeadlineSignal {
+    queue: Mutex<DeadlineQueue>,
+    changed: Condvar,
+}
+
+/// One sleeping deadline thread shared by all attempts of an executor.
+struct DeadlineWheel {
+    signal: Arc<DeadlineSignal>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DeadlineWheel {
+    fn new() -> std::io::Result<Self> {
+        let signal = Arc::new(DeadlineSignal::default());
+        let worker_signal = Arc::clone(&signal);
+        let thread = std::thread::Builder::new()
+            .name("aios-worker-deadlines".to_owned())
+            .spawn(move || worker_signal.run())?;
+        Ok(Self {
+            signal,
+            thread: Some(thread),
+        })
+    }
+
+    fn schedule(&self, handle: &Arc<HandleInner>, deadline: Instant) {
+        let mut queue = self.signal.queue.lock();
+        let sequence = queue.next_sequence;
+        queue.next_sequence = queue.next_sequence.wrapping_add(1);
+        queue.entries.push(Reverse(DeadlineEntry {
+            deadline,
+            sequence,
+            handle: Arc::downgrade(handle),
+        }));
+        self.signal.changed.notify_one();
+    }
+
+    fn cancel(&self, handle: &HandleInner) {
+        {
+            let _signal = handle.deadline_signal.lock();
+            if handle.deadline_cancelled.swap(true, Ordering::AcqRel) {
+                return;
+            }
+        }
+        let mut queue = self.signal.queue.lock();
+        queue.cancelled += 1;
+        if queue.cancelled >= 64 && queue.cancelled >= queue.entries.len() / 2 {
+            queue.entries.retain(|Reverse(entry)| entry.is_pending());
+            queue.cancelled = 0;
+        }
+        self.signal.changed.notify_one();
+    }
+}
+
+impl Drop for DeadlineWheel {
+    fn drop(&mut self) {
+        {
+            let mut queue = self.signal.queue.lock();
+            queue.closed = true;
+            self.signal.changed.notify_one();
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl DeadlineSignal {
+    fn run(&self) {
+        let mut queue = self.queue.lock();
+        while !queue.closed {
+            let Some(Reverse(first)) = queue.entries.peek() else {
+                self.changed.wait(&mut queue);
+                continue;
+            };
+            if !first.is_pending() {
+                queue.entries.pop();
+                queue.cancelled = queue.cancelled.saturating_sub(1);
+                continue;
+            }
+            let delay = first.deadline.saturating_duration_since(Instant::now());
+            if !delay.is_zero() {
+                self.changed.wait_for(&mut queue, delay);
+                continue;
+            }
+            let entry = queue.entries.pop();
+            drop(queue);
+            if let Some(handle) = entry.and_then(|Reverse(entry)| entry.handle.upgrade()) {
+                let _signal = handle.deadline_signal.lock();
+                if !handle.deadline_cancelled.load(Ordering::Acquire) {
+                    handle.expired.store(true, Ordering::SeqCst);
+                    tracing::warn!(
+                        pid = handle.pid,
+                        "worker deadline exceeded; killing attempt tree"
+                    );
+                    let _ = handle.signal();
+                }
+            }
+            queue = self.queue.lock();
+        }
+    }
 }
 
 /// A launched attempt backed by a native attempt group.
 pub struct NativeExecutor {
-    manager: CgroupManager,
+    manager: Arc<CgroupManager>,
     config: ExecutorConfig,
+    deadlines: DeadlineWheel,
+    retain_attempt_dirs: bool,
+    sandbox_policy: Option<aios_proto::SandboxPolicy>,
     stats: Mutex<ExecutorStats>,
     python_fixture_only: bool,
 }
@@ -621,7 +751,7 @@ impl NativeExecutor {
                     )));
                 }
                 let resolved = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-                CgroupManager::new(Some(resolved), true)?
+                CgroupManager::new_with_policy(Some(resolved), true, OrphanPolicy::ReapAiosOrphans)?
             }
             None => CgroupManager::new(None, false)?,
         };
@@ -631,9 +761,12 @@ impl NativeExecutor {
             config.backend.clone()
         };
         Ok(Self {
-            manager,
+            manager: Arc::new(manager),
             config,
             python_fixture_only,
+            deadlines: DeadlineWheel::new()?,
+            retain_attempt_dirs: false,
+            sandbox_policy: None,
             stats: Mutex::new(ExecutorStats {
                 backend,
                 ..ExecutorStats::default()
@@ -641,10 +774,30 @@ impl NativeExecutor {
         })
     }
 
+    /// Keep the completed attempt's result and worker log on disk.
+    #[must_use]
+    pub fn with_retained_attempt_dirs(mut self, retain: bool) -> Self {
+        self.retain_attempt_dirs = retain;
+        self
+    }
+
+    /// Override the worker's default OS sandbox policy.
+    #[must_use]
+    pub fn with_sandbox_policy(mut self, policy: aios_proto::SandboxPolicy) -> Self {
+        self.sandbox_policy = Some(policy);
+        self
+    }
+
     /// The delegated cgroup root, when one was configured.
     #[must_use]
     pub fn root(&self) -> Option<&Path> {
         self.manager.root()
+    }
+
+    /// Share the manager with admission control and resident workers so both
+    /// paths observe the same real agent cgroup.
+    pub fn cgroup_manager(&self) -> Arc<CgroupManager> {
+        Arc::clone(&self.manager)
     }
 
     /// The isolation mode provided by the underlying platform manager.
@@ -700,6 +853,15 @@ impl NativeExecutor {
         limits: ResourceLimits,
     ) -> Result<Arc<LaunchHandle>, ExecutorError> {
         let started = Instant::now();
+        let delay = if request.timeout.is_finite() && request.timeout > 0.0 {
+            Duration::try_from_secs_f64(request.timeout)
+                .map_err(|error| ExecutorError::InvalidRequest(error.to_string()))?
+        } else {
+            Duration::ZERO
+        };
+        let deadline = started
+            .checked_add(delay)
+            .ok_or_else(|| ExecutorError::InvalidRequest("deadline is out of range".to_owned()))?;
         limits
             .validate()
             .map_err(|error| ExecutorError::InvalidRequest(error.to_string()))?;
@@ -727,7 +889,14 @@ impl NativeExecutor {
             }
         };
         let enforcement = group.mode().enforcement();
-        let spec = self.spawn_spec(&request, &payload_path, &result_path, &log_path);
+        let spec = match self.spawn_spec(&request, &payload_path, &result_path, &log_path) {
+            Ok(spec) => spec,
+            Err(error) => {
+                let _ = group.remove();
+                let _ = std::fs::remove_file(&payload_path);
+                return Err(error);
+            }
+        };
         let spawn_started = Instant::now();
         let spawned = match group.spawn(&spec) {
             Ok(spawned) => spawned,
@@ -755,7 +924,6 @@ impl NativeExecutor {
         let gate = stdin;
 
         let inner = Arc::new(HandleInner {
-            id: request.id.clone(),
             pid,
             payload_path,
             result_path,
@@ -767,8 +935,8 @@ impl NativeExecutor {
             expired: AtomicBool::new(false),
             reclaimed: AtomicBool::new(false),
             fallback_errno,
-            timer_state: Arc::new(TimerSignal::default()),
-            timer: Mutex::new(None),
+            deadline_cancelled: AtomicBool::new(false),
+            deadline_signal: Mutex::new(()),
             cleanup_result: Mutex::new(None),
         });
         let handle = Arc::new(LaunchHandle {
@@ -782,15 +950,9 @@ impl NativeExecutor {
             inner: Arc::clone(&inner),
         });
 
-        // Deadline timer: fire at `started + timeout`, exactly like the Python
-        // `threading.Timer(max(0, started + timeout - monotonic()))`.
-        match start_deadline_timer(&inner, started, request.timeout) {
-            Ok(timer) => *inner.timer.lock() = Some(timer),
-            Err(error) => {
-                let _ = self.cleanup(&handle);
-                return Err(error);
-            }
-        }
+        // Register before opening the Go-gate so launch time counts toward
+        // the same absolute deadline as execution.
+        self.deadlines.schedule(&inner, deadline);
 
         let Some(mut gate) = gate else {
             let _ = self.cleanup(&handle);
@@ -885,7 +1047,7 @@ impl NativeExecutor {
             return Ok(report.clone());
         }
 
-        inner.cancel_timer();
+        self.deadlines.cancel(inner);
         let mut diagnostics = Vec::new();
         let mut usage = ResourceUsage::new();
         let mut failure: Option<String> = None;
@@ -899,15 +1061,12 @@ impl NativeExecutor {
                 failure = Some("worker process did not exit within 5s".to_owned());
             }
             if failure.is_none() {
-                if let Err(error) = inner.group.wait_empty(CLEANUP_GRACE) {
-                    failure = Some(error.to_string());
-                } else {
-                    usage = inner.group.capture_usage();
-                    if let Err(error) = inner.group.remove() {
-                        failure = Some(error.to_string());
-                    } else {
+                match inner.group.remove() {
+                    Ok(captured_usage) => {
+                        usage = captured_usage;
                         inner.reclaimed.store(true, Ordering::SeqCst);
                     }
+                    Err(error) => failure = Some(error.to_string()),
                 }
             }
         }
@@ -933,19 +1092,43 @@ impl NativeExecutor {
                 String::new()
             }
         };
+        if let Some(message) = failure {
+            return Err(ExecutorError::CleanupFailed(message));
+        }
+
+        if !self.retain_attempt_dirs {
+            for file in [&inner.result_path, &inner.log_path] {
+                if let Err(error) = std::fs::remove_file(file) {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        diagnostics.push(format!("could not remove {}: {error}", file.display()));
+                    }
+                }
+            }
+            // Only remove the launch's empty attempt directory. Preserve
+            // unrelated caller-owned contents and never traverse subtrees.
+            if handle
+                .directory
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("attempt-"))
+            {
+                if let Err(error) = std::fs::remove_dir(&handle.directory) {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        diagnostics.push(format!(
+                            "could not remove {}: {error}",
+                            handle.directory.display()
+                        ));
+                    }
+                }
+            }
+        }
         if !diagnostics.is_empty() {
             log_tail.push('\n');
             log_tail.push_str(&diagnostics.join("\n"));
         }
 
-        if let Some(message) = failure {
-            return Err(ExecutorError::CleanupFailed(message));
-        }
-
-        let exit_code = inner
-            .exit_code
-            .lock()
-            .expect("worker exit code recorded before a successful cleanup");
+        let exit_code = inner.exit_code.lock().ok_or_else(|| {
+            ExecutorError::CleanupFailed("worker exit code was not recorded".to_owned())
+        })?;
         let report = CleanupReport {
             exit_code,
             log_tail,
@@ -964,7 +1147,8 @@ impl NativeExecutor {
     /// [`ExecutorError::ResultIdentityMismatch`] when the document belongs to
     /// another attempt.
     pub fn read_outcome(&self, handle: &Arc<LaunchHandle>) -> Result<WorkerOutcome, ExecutorError> {
-        self.read_profiled_outcome(handle).map(|(outcome, _)| outcome)
+        self.read_profiled_outcome(handle)
+            .map(|(outcome, _)| outcome)
     }
 
     pub fn read_profiled_outcome(
@@ -1034,7 +1218,7 @@ impl NativeExecutor {
         payload_path: &Path,
         result_path: &Path,
         log_path: &Path,
-    ) -> SpawnSpec {
+    ) -> Result<SpawnSpec, ExecutorError> {
         let mut environment: BTreeMap<OsString, OsString> = BTreeMap::new();
         // Allow-list only: the worker never inherits provider keys, proxy
         // settings or SSH agent sockets from the coordinator.
@@ -1062,7 +1246,31 @@ impl NativeExecutor {
             }
         }
 
-        let (program, args) = if request.operation.is_native() {
+        let verify_zip = request.operation.as_str() == OP_PROJECT_ZIP_VERIFY;
+        if let Some(policy) = self.sandbox_for(request, verify_zip)? {
+            if verify_zip
+                && self.manager.root().is_some()
+                && policy.landlock.enabled
+                && policy.landlock.strict
+                && std::env::var_os(crate::ZIP_ALLOW_LANDLOCK_ENOSYS_ENV).as_deref()
+                    == Some(std::ffi::OsStr::new("1"))
+            {
+                environment.insert(
+                    OsString::from(crate::ZIP_ALLOW_LANDLOCK_ENOSYS_ENV),
+                    OsString::from("1"),
+                );
+            }
+            let document = serde_json::to_string(&policy)
+                .map_err(|error| ExecutorError::InvalidRequest(error.to_string()))?;
+            environment.insert(OsString::from(crate::SANDBOX_POLICY_ENV), document.into());
+        }
+        if verify_zip {
+            environment.insert(
+                OsString::from(crate::project_zip::PYTHON_ENV),
+                self.config.python.as_os_str().to_owned(),
+            );
+        }
+        let (program, args) = if request.operation.is_native() || verify_zip {
             let args = vec![
                 OsString::from("--once"),
                 OsString::from("--ticket"),
@@ -1092,18 +1300,78 @@ impl NativeExecutor {
             (self.config.python.clone(), args)
         };
 
-        SpawnSpec {
+        Ok(SpawnSpec {
             program,
             args,
             env: environment,
             cwd: Some(self.config.project_root.clone()),
             stdin_pipe: true,
+            pdeathsig: false,
             // Python merges stderr into the same log file descriptor; the cgroup
             // layer opens both with O_APPEND (and shares one handle when the
             // paths are equal), so no pump thread is needed here.
             stdout_log: Some(log_path.to_path_buf()),
             stderr_log: Some(log_path.to_path_buf()),
+        })
+    }
+
+    fn sandbox_for(
+        &self,
+        request: &LaunchRequest,
+        verify_zip: bool,
+    ) -> Result<Option<aios_proto::SandboxPolicy>, ExecutorError> {
+        if let Some(policy) = &self.sandbox_policy {
+            return Ok(Some(policy.clone()));
         }
+        if !verify_zip || self.manager.root().is_none() {
+            return Ok(None);
+        }
+        // The online delivery path runs archive tests with a strict Landlock
+        // policy. Only the owned attempt workspace is writable; the
+        // interpreter and loader can be read/executed from system paths.
+        let mut policy = aios_proto::SandboxPolicy::default();
+        policy.landlock.enabled = true;
+        policy.landlock.strict = true;
+        let workspace = request.directory.canonicalize()?;
+        let interpreter = self.config.python.canonicalize()?;
+        policy
+            .landlock
+            .read_write_paths
+            .push(workspace.display().to_string());
+        policy
+            .landlock
+            .read_write_paths
+            .push("/dev/null".to_owned());
+        policy
+            .landlock
+            .read_only_paths
+            .push("/dev/urandom".to_owned());
+        for path in ["/usr", "/lib", "/lib64"] {
+            if Path::new(path).is_dir() {
+                policy.landlock.exec_paths.push(path.to_owned());
+            }
+        }
+        if Path::new("/etc/ld.so.cache").is_file() {
+            policy
+                .landlock
+                .read_only_paths
+                .push("/etc/ld.so.cache".to_owned());
+        }
+        if let Some(prefix) = interpreter.parent().and_then(Path::parent) {
+            policy
+                .landlock
+                .exec_paths
+                .push(prefix.display().to_string());
+        }
+        if let Some(prefix) = self.config.python.parent().and_then(Path::parent) {
+            if prefix.is_dir() {
+                policy
+                    .landlock
+                    .read_only_paths
+                    .push(prefix.display().to_string());
+            }
+        }
+        Ok(Some(policy))
     }
 }
 
@@ -1177,63 +1445,6 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), ExecutorError> {
     Ok(())
 }
 
-/// Start the deadline timer thread.
-///
-/// The thread holds only a [`Weak`] handle, so it exits when the launch is
-/// dropped. On expiry it flips the `expired` flag (so the Python facade raises
-/// `TimeoutError`) and kills the attempt tree.
-fn start_deadline_timer(
-    inner: &Arc<HandleInner>,
-    started: Instant,
-    timeout_seconds: f64,
-) -> Result<std::thread::JoinHandle<()>, ExecutorError> {
-    let delay = if timeout_seconds.is_finite() && timeout_seconds > 0.0 {
-        Duration::from_secs_f64(timeout_seconds)
-    } else {
-        Duration::ZERO
-    };
-    let deadline = started + delay;
-    let signal = Arc::clone(&inner.timer_state);
-    let weak: Weak<HandleInner> = Arc::downgrade(inner);
-    let name = format!("aios-worker-deadline-{}", inner.id);
-    std::thread::Builder::new()
-        .name(name)
-        .spawn(move || {
-            {
-                let mut cancelled = signal.cancelled.lock();
-                loop {
-                    if *cancelled {
-                        return;
-                    }
-                    let now = Instant::now();
-                    if now >= deadline {
-                        break;
-                    }
-                    signal.signal.wait_for(&mut cancelled, deadline - now);
-                }
-            }
-            let Some(inner) = weak.upgrade() else {
-                return;
-            };
-            if inner.reclaimed.load(Ordering::SeqCst) {
-                return;
-            }
-            inner.expired.store(true, Ordering::SeqCst);
-            tracing::warn!(
-                pid = inner.pid,
-                "worker deadline exceeded; killing attempt tree"
-            );
-            let _ = inner.group.kill();
-            let mut guard = inner.child.lock();
-            if let Some(child) = guard.as_mut() {
-                if !matches!(child.try_wait(), Ok(Some(_))) {
-                    let _ = child.kill();
-                }
-            }
-        })
-        .map_err(ExecutorError::Io)
-}
-
 /// Read at most [`LOG_TAIL_BYTES`] from the end of `worker.log`.
 fn read_log_tail(path: &Path) -> std::io::Result<String> {
     let mut file = File::open(path)?;
@@ -1255,7 +1466,7 @@ fn exit_code_of(status: &ExitStatus) -> i32 {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
-        return -status.signal().unwrap_or(0);
+        -status.signal().unwrap_or(0)
     }
     #[cfg(not(unix))]
     {

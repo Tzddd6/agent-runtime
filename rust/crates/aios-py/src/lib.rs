@@ -1,21 +1,21 @@
 #![deny(unsafe_code)]
 
 mod cgroup;
-mod convert;
-mod error;
-mod executor;
-mod supervisor;
-mod telemetry;
 mod context_store;
+mod convert;
 mod documents;
 mod engineering;
+mod error;
+mod executor;
 mod ipc;
 mod memory;
+mod model_service;
 mod records;
 mod scheduler;
-mod workflow;
-mod model_service;
+mod supervisor;
+mod telemetry;
 mod web;
+mod workflow;
 
 use std::path::PathBuf;
 
@@ -155,7 +155,9 @@ mod _aios_native {
     use pyo3::prelude::*;
 
     #[pymodule_export]
-    use super::{context_store::NativeContextStore, model_service::ModelServiceClient, web::AxumServerHandle};
+    use super::{
+        context_store::NativeContextStore, model_service::ModelServiceClient, web::AxumServerHandle,
+    };
 
     #[pymodule_export]
     use super::cgroup::{
@@ -179,6 +181,8 @@ mod _aios_native {
             module.py().get_type::<super::TimeoutExpired>(),
         )?;
         module.add("NATIVE_API_VERSION", 1)?;
+        #[cfg(target_os = "linux")]
+        super::context_store::register_shared(module)?;
         super::records::register(module)?;
         super::documents::register(module)?;
         super::engineering::register(module)?;

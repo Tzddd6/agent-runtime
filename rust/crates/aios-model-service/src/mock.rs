@@ -24,8 +24,12 @@ fn stringify_content(value: Option<&Value>) -> String {
     }
 }
 
-pub async fn run_mock(query: &Value, model_name: &str, per_token_delay_secs: f64,
-                      sink: Option<&tokio::sync::mpsc::Sender<String>>) -> Value {
+pub async fn run_mock(
+    query: &Value,
+    model_name: &str,
+    per_token_delay_secs: f64,
+    sink: Option<&tokio::sync::mpsc::Sender<String>>,
+) -> Value {
     let action_type = query
         .get("action_type")
         .and_then(Value::as_str)

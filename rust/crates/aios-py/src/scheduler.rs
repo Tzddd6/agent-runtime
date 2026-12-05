@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use aios_scheduler::drf::{AdmitOutcome, DRFAdmissionController};
+use aios_scheduler::drf::{AdmitOutcome, AgentControlBlock, DRFAdmissionController};
 use aios_scheduler::error::SchedulerError;
 use aios_scheduler::resource::ResourceVector;
 use aios_scheduler::scheduler::{NativeCloudGate, NativeSyscallTracker};
@@ -84,6 +84,49 @@ fn parse_duration_secs(secs: f64) -> PyResult<Duration> {
         .map_err(|_| PyValueError::new_err("timeout duration out of range"))
 }
 
+#[pyclass(frozen, get_all, module = "_aios_native.scheduler")]
+struct AgentSnapshot {
+    state: String,
+    allocated: (u64, u64, u64),
+    resource_limit: (u64, u64, u64),
+    active_tasks: usize,
+    max_concurrent: usize,
+    total_syscalls: u64,
+    model_calls_used: u64,
+    max_model_calls: u64,
+    tokens_used: u64,
+    input_tokens_used: u64,
+    output_tokens_used: u64,
+    max_tokens: u64,
+    dominant_share: f64,
+    state_history: Vec<String>,
+    last_scheduled_at: f64,
+}
+
+impl From<AgentControlBlock> for AgentSnapshot {
+    fn from(agent: AgentControlBlock) -> Self {
+        let resource_tuple =
+            |resource: ResourceVector| (resource.cpu_milli, resource.memory_bytes, resource.pids);
+        Self {
+            state: agent.state.as_str().to_owned(),
+            allocated: resource_tuple(agent.allocated),
+            resource_limit: resource_tuple(agent.resource_limit),
+            active_tasks: agent.active_tasks,
+            max_concurrent: agent.max_concurrent,
+            total_syscalls: agent.total_syscalls,
+            model_calls_used: agent.model_calls_used,
+            max_model_calls: agent.max_model_calls,
+            tokens_used: agent.tokens_used,
+            input_tokens_used: agent.input_tokens_used,
+            output_tokens_used: agent.output_tokens_used,
+            max_tokens: agent.max_tokens,
+            dominant_share: agent.dominant_share,
+            state_history: agent.state_history.into_iter().collect(),
+            last_scheduled_at: agent.last_scheduled_at,
+        }
+    }
+}
+
 /// Python-facing wrapper around `aios_scheduler::drf::DRFAdmissionController`.
 #[pyclass(name = "PyDRFController", module = "_aios_native.scheduler")]
 pub struct PyDRFController {
@@ -156,6 +199,14 @@ impl PyDRFController {
     fn get_or_create_agent(&self, agent_name: &str) -> PyResult<String> {
         let acb = self.inner.get_or_create_agent(agent_name);
         serde_json::to_string(&acb).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    fn agent_snapshot(&self, py: Python<'_>, agent_name: &str) -> Option<AgentSnapshot> {
+        py.detach(|| self.inner.get_agent(agent_name).map(AgentSnapshot::from))
+    }
+
+    fn has_agent(&self, agent_name: &str) -> bool {
+        self.inner.get_agent(agent_name).is_some()
     }
 
     fn get_agent_state(&self, agent_name: &str) -> PyResult<Option<String>> {
@@ -418,15 +469,21 @@ impl PyDRFController {
         self.inner.agent_names()
     }
 
-    fn set_agent_cgroup_slices(&self, agent_name: &str, slices_json: Vec<String>) -> PyResult<()> {
-        let mut parsed = Vec::with_capacity(slices_json.len());
-        for raw in slices_json {
-            let val: serde_json::Value = serde_json::from_str(&raw)
-                .map_err(|e| PyValueError::new_err(format!("Invalid cgroup slice JSON: {e}")))?;
-            parsed.push(val);
-        }
-        self.inner.set_agent_cgroup_slices(agent_name, parsed);
-        Ok(())
+    fn set_agent_cgroup_slices(
+        &self,
+        py: Python<'_>,
+        agent_name: &str,
+        slices_json: Vec<String>,
+    ) -> PyResult<()> {
+        py.detach(|| {
+            let parsed = slices_json
+                .iter()
+                .map(|raw| serde_json::from_str(raw))
+                .collect::<Result<Vec<_>, _>>()?;
+            self.inner.set_agent_cgroup_slices(agent_name, parsed);
+            Ok::<(), serde_json::Error>(())
+        })
+        .map_err(|e| PyValueError::new_err(format!("Invalid cgroup slice JSON: {e}")))
     }
 
     fn cgroup_handles(&self, py: Python<'_>, agent: &str) -> Py<PyList> {
@@ -645,11 +702,13 @@ impl PySyscallTracker {
         self.inner.current_id()
     }
 
-    fn record_json(&self, json_str: &str) -> PyResult<()> {
-        let val: serde_json::Value = serde_json::from_str(json_str)
-            .map_err(|e| PyValueError::new_err(format!("Invalid syscall record JSON: {e}")))?;
-        self.inner.record(val);
-        Ok(())
+    fn record_json(&self, py: Python<'_>, json_str: &str) -> PyResult<()> {
+        py.detach(|| {
+            let val = serde_json::from_str(json_str)?;
+            self.inner.record(val);
+            Ok::<(), serde_json::Error>(())
+        })
+        .map_err(|e| PyValueError::new_err(format!("Invalid syscall record JSON: {e}")))
     }
 
     #[pyo3(signature = (limit = 100))]
@@ -663,6 +722,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<round_robin::NativeRoundRobinContext>()?;
     m.add_class::<dispatch::PySchedulerEngine>()?;
     m.add_class::<PyDRFController>()?;
+    m.add_class::<AgentSnapshot>()?;
     m.add_class::<PyCloudGate>()?;
     m.add_class::<PyNativeQueue>()?;
     m.add_class::<PySyscallTracker>()?;

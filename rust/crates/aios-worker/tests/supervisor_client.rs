@@ -324,22 +324,29 @@ mod unix_transport {
             let (stream, _) = listener.accept().expect("accept");
             let mut reader = BufReader::new(stream.try_clone().expect("clone"));
             let mut writer = stream;
-            let line = read_request_line(&mut reader);
-            assert_eq!(decode_request(&line).0, "ping");
-            writer
-                .write_all(&response_frame(
-                    &ResidentResponse::pong(99, Some(2048), 3.0),
-                    false,
-                ))
-                .expect("write pong");
+            for _ in 0..2 {
+                let line = read_request_line(&mut reader);
+                assert_eq!(decode_request(&line).0, "ping");
+                writer
+                    .write_all(&response_frame(
+                        &ResidentResponse::pong(99, Some(2048), 3.0),
+                        false,
+                    ))
+                    .expect("write pong");
+            }
         });
         let mut client = ResidentClient::connect_unix(&socket_path).expect("connect");
         let response = client
-            .ping(Duration::from_secs(2))
+            .ping(Duration::from_millis(200))
             .expect("ping over af_unix");
         assert_eq!(response.pid, Some(99));
         // The pid is learned from the ping answer.
         assert_eq!(client.pid(), 99);
+        // The cloned socket's idle read must outlive the first request timeout.
+        std::thread::sleep(Duration::from_millis(300));
+        client
+            .ping(Duration::from_secs(2))
+            .expect("ping after the previous request timeout elapsed");
         server.join().expect("scripted daemon");
         let _ = std::fs::remove_dir_all(&directory);
     }

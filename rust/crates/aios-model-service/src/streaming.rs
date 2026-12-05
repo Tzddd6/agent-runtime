@@ -15,6 +15,34 @@ pub struct ErrorMetadata {
     pub error_param: u8,
 }
 
+fn normalize_cache_usage(source: &Map<String, Value>, usage: &mut Map<String, Value>) {
+    let cached_tokens = source
+        .get("cached_tokens")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            source
+                .get("prompt_cache_hit_tokens")
+                .and_then(Value::as_u64)
+        })
+        .or_else(|| source.get("input_tokens_details")?["cached_tokens"].as_u64())
+        .or_else(|| source.get("prompt_tokens_details")?["cached_tokens"].as_u64());
+    if let Some(tokens) = cached_tokens {
+        usage.insert("cached_tokens".to_owned(), json!(tokens));
+    }
+    if let Some(tokens) = source
+        .get("prompt_cache_hit_tokens")
+        .and_then(Value::as_u64)
+    {
+        usage.insert("prompt_cache_hit_tokens".to_owned(), json!(tokens));
+    }
+}
+
+fn normalize_chat_usage(source: &Map<String, Value>) -> Value {
+    let mut usage = source.clone();
+    normalize_cache_usage(source, &mut usage);
+    Value::Object(usage)
+}
+
 /// Sanitized stream/protocol error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamError {
@@ -414,6 +442,7 @@ pub fn decode_responses_output(
             .ok_or_else(|| StreamError::new("MODEL_STREAM_ERROR", "Missing Responses usage"))?;
         norm_usage.insert(dst.to_string(), Value::Number(num.into()));
     }
+    normalize_cache_usage(usage_obj, &mut norm_usage);
 
     let finish_reason = if status == "incomplete" {
         "length"
@@ -465,8 +494,8 @@ pub fn parse_chat_json_body(
         .to_string();
     let usage = body_obj
         .get("usage")
-        .filter(|v| v.is_object())
-        .cloned()
+        .and_then(Value::as_object)
+        .map(normalize_chat_usage)
         .unwrap_or_else(|| json!({}));
 
     let choice = body_obj
@@ -585,8 +614,8 @@ impl ChatStreamState {
         if let Some(m) = chunk_obj.get("model").and_then(|v| v.as_str()) {
             self.model = m.to_string();
         }
-        if let Some(u) = chunk_obj.get("usage").filter(|v| v.is_object()) {
-            self.usage = u.clone();
+        if let Some(u) = chunk_obj.get("usage").and_then(Value::as_object) {
+            self.usage = normalize_chat_usage(u);
         }
 
         let choices = match chunk_obj.get("choices") {

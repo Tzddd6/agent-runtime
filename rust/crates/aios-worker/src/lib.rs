@@ -16,11 +16,18 @@
 //!   bounded restarts and no silent replay of in-flight work.
 #![deny(unsafe_code)]
 
+/// Trusted JSON sandbox configuration inherited by a launched worker.
+pub const SANDBOX_POLICY_ENV: &str = "AIOS_SANDBOX_POLICY";
+
+/// Trusted launch opt-in scoped to the strict cgroup delivery ZIP verifier.
+pub const ZIP_ALLOW_LANDLOCK_ENOSYS_ENV: &str = "AIOS_PROJECT_ZIP_ALLOW_LANDLOCK_ENOSYS";
+
 pub mod client;
 pub mod daemon;
 pub mod executor;
 pub mod oneshot;
 pub mod process_service;
+mod project_zip;
 pub mod supervisor;
 pub mod tools;
 
@@ -28,5 +35,7 @@ pub use client::ResidentClient;
 pub use executor::{
     CleanupReport, ExecutorConfig, ExecutorError, LaunchHandle, LaunchRequest, NativeExecutor,
 };
-pub use process_service::{ProcessService, ProcessServiceConfig, ProcessServiceError, QuarantineEntry};
+pub use process_service::{
+    ProcessService, ProcessServiceConfig, ProcessServiceError, QuarantineEntry,
+};
 pub use supervisor::{ResidentWorker, SupervisorConfig, WorkerSupervisor};
