@@ -544,6 +544,8 @@ impl NativeWorkflowEngine {
                 _ => decisions.push((task_id.clone(), lease.attempt, decision)),
             }
         }
+        let mut batch_records = Vec::new();
+        let mut batch_updates = Vec::new();
         for (task_id, attempt, decision) in decisions {
             let (state, failure) = match &decision {
                 ReconcileDecision::Replay { .. } => (TaskState::Waiting, None),
@@ -561,25 +563,34 @@ impl NativeWorkflowEngine {
                 "reconciliation": decision,
                 "time": now_unix_secs(),
             });
+            batch_records.push(crate::checkpoint::transition_record(
+                workflow_id,
+                Some(plan_sig),
+                &task_id,
+                state,
+                failure.as_ref(),
+                None,
+                &event,
+                &[],
+                &[],
+                None,
+            ));
+            batch_updates.push((task_id, state, failure, event));
+        }
+        if !batch_records.is_empty() {
             self.checkpoint_store
-                .append_terminal_async(
-                    workflow_id,
-                    Some(plan_sig),
-                    &task_id,
-                    state,
-                    failure.as_ref(),
-                    None,
-                    &event,
-                )
+                .append_batch_async(workflow_id, batch_records)
                 .await?;
-            saved.leases.remove(&task_id);
-            saved
-                .states
-                .insert(task_id.clone(), state.as_str().to_owned());
-            if let Some(failure) = failure {
-                saved.results.insert(task_id, failure);
+            for (task_id, state, failure, event) in batch_updates {
+                saved.leases.remove(&task_id);
+                saved
+                    .states
+                    .insert(task_id.clone(), state.as_str().to_owned());
+                if let Some(failure) = failure {
+                    saved.results.insert(task_id, failure);
+                }
+                saved.events.push(event);
             }
-            saved.events.push(event);
         }
         Ok(())
     }
@@ -602,6 +613,7 @@ impl NativeWorkflowEngine {
         loop {
             let skipped = dag.propagate_fault_isolation();
             if !skipped.is_empty() {
+                let mut skipped_records = Vec::with_capacity(skipped.len());
                 for tid in skipped {
                     let agent_name = dag
                         .get(&tid)
@@ -615,19 +627,23 @@ impl NativeWorkflowEngine {
                         "reason": "upstream_dependency_failed",
                         "time": now_unix_secs(),
                     });
-                    events.push(ev.clone());
-                    self.checkpoint_store
-                        .append_terminal_async(
-                            workflow_id,
-                            Some(plan_sig),
-                            &tid,
-                            TaskState::IsolatedSkipped,
-                            None,
-                            None,
-                            &ev,
-                        )
-                        .await?;
+                    skipped_records.push(crate::checkpoint::transition_record(
+                        workflow_id,
+                        Some(plan_sig),
+                        &tid,
+                        TaskState::IsolatedSkipped,
+                        None,
+                        None,
+                        &ev,
+                        &[],
+                        &[],
+                        None,
+                    ));
+                    events.push(ev);
                 }
+                self.checkpoint_store
+                    .append_batch_async(workflow_id, skipped_records)
+                    .await?;
                 self.graph_store.publish(dag.graph_snapshot());
                 continue;
             }
@@ -1034,12 +1050,17 @@ impl NativeWorkflowEngine {
         join_set: &mut InFlightTasks,
         executor: &Arc<dyn WorkflowTaskExecutor>,
     ) -> Result<(), String> {
+        // Validate admission delegation for every task before durably writing Running records.
+        let mut delegated_flags = Vec::with_capacity(batch.tasks.len());
+        for task in &batch.tasks {
+            delegated_flags.push(executor.delegates_admission(&task.spec)?);
+        }
         // Any error during this barrier drops all prepared reservations and
         // launches no side effect from this batch.
         self.checkpoint_store
             .append_batch_async(workflow_id, batch.records)
             .await?;
-        for task in batch.tasks {
+        for (task, delegates) in batch.tasks.into_iter().zip(delegated_flags) {
             let PendingDispatch {
                 spec,
                 upstream_views,
@@ -1048,7 +1069,7 @@ impl NativeWorkflowEngine {
             } = task;
             let task_id = spec.id.clone();
             let exec = Arc::clone(executor);
-            let guard_for_task = if executor.delegates_admission(&spec)? {
+            let guard_for_task = if delegates {
                 // A nested syscall owns its reservation until process cleanup is confirmed.
                 drop(release_guard);
                 None

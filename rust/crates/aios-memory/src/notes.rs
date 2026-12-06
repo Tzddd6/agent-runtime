@@ -496,6 +496,9 @@ impl MemoryStore {
         let mut ids = Vec::new();
         let mut seen = HashSet::new();
         for (_, _, id) in ranked.into_iter().take(k) {
+            if ids.len() >= k {
+                break;
+            }
             if seen.insert(id.clone()) {
                 ids.push(id.clone());
             }

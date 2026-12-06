@@ -942,7 +942,7 @@ impl HarmonyHarnessManager {
                 .unwrap_or_else(|| format!("canary_{task_type}_{}", now_micros()));
             let existing_run = self.archive.get_canary_run(&effective_run_id)?;
             if existing_run.is_none() {
-                self.archive.begin_canary_run(
+                let (b_ok, b_reason) = self.archive.begin_canary_run(
                     &effective_run_id,
                     task_type,
                     &policy.candidate_id,
@@ -950,18 +950,40 @@ impl HarmonyHarnessManager {
                     &ParetoArchive::expected_effective_policy(&policy.general, &policy.env),
                     tenant_id,
                 )?;
+                if !b_ok {
+                    return Ok(json!({
+                        "action": "canary_begin_rejected",
+                        "accepted": false,
+                        "promoted_active": false,
+                        "executed_canary_promoted": false,
+                        "reason": b_reason,
+                        "run_id": effective_run_id,
+                        "candidate_id": policy.candidate_id,
+                    }));
+                }
             }
             let is_started = existing_run
                 .as_ref()
                 .is_none_or(|r| r["state"] == "started");
             if is_started {
-                self.archive.complete_canary_run(
+                let (c_ok, _, c_reason) = self.archive.complete_canary_run(
                     &effective_run_id,
                     succeeded,
                     security_ok,
                     telemetry,
                     None,
                 )?;
+                if !c_ok {
+                    return Ok(json!({
+                        "action": "canary_complete_rejected",
+                        "accepted": false,
+                        "promoted_active": false,
+                        "executed_canary_promoted": false,
+                        "reason": c_reason,
+                        "run_id": effective_run_id,
+                        "candidate_id": policy.candidate_id,
+                    }));
+                }
             }
             if succeeded && security_ok {
                 if auto_promote_canary {

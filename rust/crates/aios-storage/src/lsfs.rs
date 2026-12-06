@@ -90,6 +90,7 @@ impl Lsfs {
             reject_link(&dir.join(suffix))?;
         }
         let db = Connection::open(index).map_err(sql)?;
+        db.busy_timeout(std::time::Duration::from_secs(3)).map_err(sql)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS versions(path TEXT, rev INTEGER, content TEXT NOT NULL, PRIMARY KEY(path,rev));
             CREATE TABLE IF NOT EXISTS pending(path TEXT PRIMARY KEY, rev INTEGER NOT NULL, content TEXT NOT NULL);").map_err(sql)?;

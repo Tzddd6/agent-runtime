@@ -478,9 +478,13 @@ impl Backend for ConsoleRuntime {
                     .unwrap_or_default()
                     .into_iter()
                     .map(|job| {
-                        let live = job["id"]
-                            .as_str()
-                            .and_then(|id| self.engineering.as_ref()?.status(id));
+                        let live = if job["status"] == "interrupted" && job["finished"].is_null() {
+                            job["id"]
+                                .as_str()
+                                .and_then(|id| self.engineering.as_ref()?.status(id))
+                        } else {
+                            None
+                        };
                         let selected = live.as_ref().unwrap_or(&job);
                         json!({"id": selected["id"], "preset": selected["preset"],
                                "project": selected["project"],

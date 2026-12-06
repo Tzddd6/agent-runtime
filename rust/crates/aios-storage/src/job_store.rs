@@ -127,15 +127,17 @@ impl JobStore {
     pub fn save(&self, job: &Value) -> io::Result<()> {
         let path = self.path(job["id"].as_str().unwrap_or(""))?;
         if self.layout == JobLayout::Console {
+            write_json(&path, job, self.limit())?;
+            let mtime = fs::symlink_metadata(&path).and_then(|m| m.modified()).ok();
+            let dir_mtime = fs::metadata(&self.root).and_then(|m| m.modified()).ok();
             let mut index = self.console_index.lock().unwrap_or_else(|e| e.into_inner());
             index.refresh(&self.root)?;
-            write_json(&path, job, self.limit())?;
             // The directory has a single daemon writer. If auxiliary maintenance changes
             // directory entries, the next read reconciles against the directory timestamp.
             index.directory_mtime = None;
-            if let Ok(mtime) = fs::symlink_metadata(&path).and_then(|m| m.modified()) {
+            if let Some(mtime) = mtime {
                 index.record(path, mtime);
-                index.directory_mtime = fs::metadata(&self.root).and_then(|m| m.modified()).ok();
+                index.directory_mtime = dir_mtime;
             }
             return Ok(());
         }
@@ -178,7 +180,7 @@ impl JobStore {
                     .enumerate()
                     .min_by(|(_, (left, _)), (_, (right, _))| left.total_cmp(right))
                     .unwrap();
-                candidates.remove(oldest);
+                candidates.swap_remove(oldest);
             }
         }
         candidates.sort_by(|a, b| b.0.total_cmp(&a.0));

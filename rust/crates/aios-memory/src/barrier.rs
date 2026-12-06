@@ -32,7 +32,10 @@ impl WriteBarrier {
         let mut writes = entry.writes.lock();
         writes.sequence += 1;
         let seq = writes.sequence;
-        writes.by_token.insert(token, seq);
+        if let Some(old_seq) = writes.by_token.insert(token, seq) {
+            writes.pending.remove(&old_seq);
+            entry.completed.notify_all();
+        }
         writes.pending.insert(seq);
         seq
     }

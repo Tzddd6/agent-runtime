@@ -311,7 +311,9 @@ pub fn structural_budget_view(
             Value::Array(omitted_keys.iter().cloned().map(Value::String).collect()),
         );
         let candidate = display_json(&Value::Object(out.clone()).to_string());
-        if candidate.len() > effective_budget {
+        if candidate.len() > effective_budget
+            || !token_budget.is_none_or(|t| estimate_tokens_fast(&candidate) <= t)
+        {
             out.remove("_compacted_keys");
         }
     }

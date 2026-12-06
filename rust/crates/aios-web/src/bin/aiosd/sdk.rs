@@ -195,34 +195,30 @@ impl Sdk {
     }
 
     pub fn query(&self, body: Value) -> Reply {
-        let name = body["agent_name"].as_str().unwrap_or("anonymous_agent");
-        let kind = body["query_type"].as_str().unwrap_or("");
-        let target = match kind {
+        let name = body["agent_name"]
+            .as_str()
+            .unwrap_or("anonymous_agent")
+            .to_owned();
+        let kind = body["query_type"].as_str().unwrap_or("").to_owned();
+        let target = match kind.as_str() {
             "tool" => SyscallTarget::Tool,
             "storage" => SyscallTarget::Storage,
             "memory" => SyscallTarget::Memory,
             "llm" => SyscallTarget::Llm,
             _ => return Reply::json(400, json!({"error":"Unsupported query type"})),
         };
-        if !valid_name(name) || !body["query_data"].is_object() {
+        if !valid_name(&name) || !body["query_data"].is_object() {
             return Reply::json(400, json!({"error":"Invalid agent or query data"}));
         }
         if let Some(raw) = body.get("priority_class") {
             let Ok(class) = serde_json::from_value::<aios_proto::PriorityClass>(raw.clone()) else {
                 return Reply::json(400, json!({"error":"Unsupported priority class"}));
             };
-            if let Err(error) = self.services.budgets.set_agent_priority(name, class, 1.0) {
+            if let Err(error) = self.services.budgets.set_agent_priority(&name, class, 1.0) {
                 return Reply::json(503, json!({"error":error.to_string()}));
             }
         }
         let id = self.scheduler.tracker().next_id();
-        {
-            let mut pending = self.services.pending.lock();
-            if pending.len() >= MAX_PENDING {
-                return Reply::json(503, json!({"error":"Syscall queue is full"}));
-            }
-            pending.insert(id, body.clone());
-        }
         let began = now();
         let resources = matches!(target, SyscallTarget::Tool)
             .then(|| ResourceVector::new(250, 64 * 1024 * 1024, 4));
@@ -232,9 +228,16 @@ impl Sdk {
         } else {
             CONTROL_DEADLINE
         };
+        {
+            let mut pending = self.services.pending.lock();
+            if pending.len() >= MAX_PENDING {
+                return Reply::json(503, json!({"error":"Syscall queue is full"}));
+            }
+            pending.insert(id, body);
+        }
         let outcome = self
             .scheduler
-            .submit_identified(id, name, target, cloud, resources, Some(deadline))
+            .submit_identified(id, &name, target, cloud, resources, Some(deadline))
             .ok()
             .and_then(|rx| rx.blocking_recv().ok());
         self.services.pending.lock().remove(&id);

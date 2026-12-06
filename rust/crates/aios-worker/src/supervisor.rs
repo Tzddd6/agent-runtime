@@ -555,6 +555,7 @@ impl ResidentWorker {
         let mut child = self.spawn_listener_process(&socket_path)?;
         let pid = child.pid;
         let deadline = Instant::now() + CONNECT_TIMEOUT;
+        let mut backoff = Duration::from_micros(200);
         loop {
             match ResidentClient::connect_unix(&socket_path) {
                 Ok(mut client) => {
@@ -587,7 +588,8 @@ impl ResidentWorker {
                             source: error,
                         });
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(Duration::from_millis(10));
                 }
             }
         }

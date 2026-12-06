@@ -253,7 +253,7 @@ impl FactorizedEvolver {
             .unwrap_or(false)
         {
             timeout_s = ((timeout_s * 1.5) * 10.0).round() / 10.0;
-            timeout_s = timeout_s.min(60.0);
+            timeout_s = timeout_s.clamp(c.min_worker_timeout_s, c.max_worker_timeout_s);
         }
 
         EnvAdaptation {

@@ -352,6 +352,7 @@ pub fn verify_delivery_zip_bytes(
     let mut sums = None;
     let mut evidence: Option<Value> = None;
 
+    let mut remaining_expanded: u64 = 64 * 1024 * 1024;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
         let name = entry.name().to_owned();
@@ -367,24 +368,29 @@ pub fn verify_delivery_zip_bytes(
         if directory {
             continue;
         }
+        let mut raw = Vec::new();
+        let read_bytes = io::Read::read_to_end(
+            &mut (&mut entry).take(remaining_expanded + 1),
+            &mut raw,
+        )? as u64;
+        if read_bytes > remaining_expanded {
+            return Err(invalid("Delivery ZIP expanded size exceeds 64 MiB limit"));
+        }
+        remaining_expanded -= read_bytes;
         if name == SUMS {
-            let mut text = String::new();
-            entry.read_to_string(&mut text)?;
+            let text = String::from_utf8(raw)
+                .map_err(|_| invalid("Delivery ZIP SHA256SUMS is not valid UTF-8"))?;
             sums = Some(text);
         } else if name == EVIDENCE {
-            let mut raw_ev = Vec::new();
-            entry.read_to_end(&mut raw_ev)?;
-            digests.insert(name, sha256(&raw_ev));
-            evidence = Some(serde_json::from_slice(&raw_ev)?);
+            digests.insert(name, sha256(&raw));
+            evidence = Some(serde_json::from_slice(&raw)?);
         } else if let Some(relative) = name.strip_prefix("src/") {
-            let mut source = String::new();
-            entry.read_to_string(&mut source)?;
+            let source = String::from_utf8(raw)
+                .map_err(|_| invalid("Delivery ZIP source file is not valid UTF-8"))?;
             digests.insert(name.clone(), sha256(source.as_bytes()));
             files.insert(relative.to_owned(), source);
         } else {
-            let mut hash = Sha256::new();
-            io::copy(&mut entry, &mut hash)?;
-            digests.insert(name, format!("{:x}", hash.finalize()));
+            digests.insert(name, sha256(&raw));
         }
     }
 

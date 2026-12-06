@@ -310,12 +310,23 @@ async fn update_snapshots(state: Arc<HttpState>, mut stop: watch::Receiver<bool>
     let mut interval = tokio::time::interval(SNAPSHOT_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     interval.tick().await;
+    let mut last_refresh = std::time::Instant::now() - Duration::from_secs(1);
     loop {
-        tokio::select! {
+        let from_notify = tokio::select! {
             _ = stop.wait_for(|value| *value) => return,
-            _ = interval.tick() => {},
-            _ = state.refresh.notified() => {},
+            _ = interval.tick() => false,
+            _ = state.refresh.notified() => true,
+        };
+        if from_notify {
+            let elapsed = last_refresh.elapsed();
+            if elapsed < Duration::from_millis(50) {
+                tokio::select! {
+                    _ = stop.wait_for(|value| *value) => return,
+                    _ = tokio::time::sleep(Duration::from_millis(50) - elapsed) => {},
+                }
+            }
         }
+        last_refresh = std::time::Instant::now();
         let backend = state.backend.clone();
         let mode = state.mode;
         if let Ok(snapshots) =
@@ -692,7 +703,8 @@ fn streaming(state: Arc<HttpState>, value: Value) -> Response {
         let observer_channel = producer.clone();
         let observer: EventSink = Arc::new(move |event, value| {
             if matches!(event, "delta" | "snapshot" | "started" | "rejected") {
-                if let Some(channel) = observer_channel.lock().as_ref() {
+                let channel = observer_channel.lock().clone();
+                if let Some(channel) = channel {
                     let name = match event {
                         "started" => "started",
                         "rejected" => "rejected",

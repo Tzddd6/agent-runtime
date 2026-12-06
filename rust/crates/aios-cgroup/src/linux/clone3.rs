@@ -179,12 +179,19 @@ pub fn spawn_into_cgroup(cgroup_dir: &Path, spec: &SpawnSpec) -> CgroupResult<Cl
     // SAFETY: `args` points at a fully initialised clone_args and the size is
     // exactly its size. The child only runs `child_exec` and never returns, so
     // no destructor or allocator runs in the child.
-    let pid_raw = unsafe {
-        libc::syscall(
-            libc::SYS_clone3,
-            std::ptr::addr_of!(args),
-            std::mem::size_of::<CloneArgs>(),
-        )
+    let pid_raw = loop {
+        // SAFETY: `args` points to a valid `CloneArgs` struct of the exact passed size.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_clone3,
+                std::ptr::addr_of!(args),
+                std::mem::size_of::<CloneArgs>(),
+            )
+        };
+        if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break rc;
     };
 
     if pid_raw == 0 {
@@ -202,10 +209,16 @@ pub fn spawn_into_cgroup(cgroup_dir: &Path, spec: &SpawnSpec) -> CgroupResult<Cl
         let errno = error.raw_os_error().unwrap_or(0);
         drop(error_read);
         drop(cgroup);
-        return Ok(Clone3Attempt::Unsupported {
+        if matches!(
             errno,
-            message: error.to_string(),
-        });
+            libc::ENOSYS | libc::EINVAL | libc::EPERM | libc::EACCES | libc::EOPNOTSUPP
+        ) {
+            return Ok(Clone3Attempt::Unsupported {
+                errno,
+                message: error.to_string(),
+            });
+        }
+        return Err(CgroupError::Spawn(format!("clone3 failed: {error}")));
     }
     let pid = u32::try_from(pid_raw)
         .map_err(|_| CgroupError::Spawn("clone3 returned an invalid pid".to_owned()))?;

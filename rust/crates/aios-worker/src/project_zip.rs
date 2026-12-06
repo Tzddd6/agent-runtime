@@ -83,16 +83,19 @@ pub(crate) fn verify(interpreter: &Path) -> Result<Value, ToolError> {
 
 // Fixed command, no shell or model-supplied arguments. Do not call
 // extractall: validate entry types and paths and bound expanded data first.
+// Executes tests in-process inside this already-isolated `-I -S -B` Python
+// worker to eliminate a redundant second interpreter cold start.
 const PYTHON_VERIFY: &str = r#"
 import os
 from pathlib import Path
-import shutil
+import runpy
 import stat
-import subprocess
 import sys
 import tempfile
+import unittest
 import zipfile
 
+orig_cwd = os.getcwd()
 with tempfile.TemporaryDirectory(prefix="verify-", dir=".") as temporary:
     workspace = Path(temporary).resolve()
     seen = set()
@@ -120,29 +123,44 @@ with tempfile.TemporaryDirectory(prefix="verify-", dir=".") as temporary:
                 continue
             if entry.file_size > remaining:
                 raise ValueError("delivery archive expanded beyond 64 MiB")
-            remaining -= entry.file_size
             filename.parent.mkdir(parents=True, exist_ok=True)
             with archive.open(entry) as source, filename.open("xb") as destination:
-                shutil.copyfileobj(source, destination)
+                while True:
+                    chunk = source.read(min(65536, remaining + 1))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                    if remaining < 0:
+                        raise ValueError("delivery archive expanded beyond 64 MiB")
+                    destination.write(chunk)
 
     src = workspace / "src"
     tests = workspace / "tests"
     public_test = tests / "test_public.py"
     if not src.is_dir() or not tests.is_dir():
         raise ValueError("delivery archive is missing source or tests")
-    arguments = [sys.executable, "-S", "-B", "-X", "utf8"]
-    if public_test.is_file():
-        arguments.extend([str(public_test), "-v"])
-    else:
-        if not any(tests.glob("test*.py")):
-            raise ValueError("delivery archive contains no public tests")
-        arguments.extend(["-m", "unittest", "discover", "-s", str(tests), "-v"])
-    environment = {
-        "PYTHONPATH": str(src),
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "LANG": "C.UTF-8",
-    }
-    if "SystemRoot" in os.environ:
-        environment["SystemRoot"] = os.environ["SystemRoot"]
-    subprocess.run(arguments, cwd=workspace, env=environment, check=True)
+
+    sys_root = os.environ.get("SystemRoot")
+    os.environ.clear()
+    os.environ["PYTHONPATH"] = str(src)
+    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+    os.environ["LANG"] = "C.UTF-8"
+    if sys_root is not None:
+        os.environ["SystemRoot"] = sys_root
+
+    sys.path.insert(0, str(src))
+    os.chdir(workspace)
+    try:
+        if public_test.is_file():
+            sys.argv = [str(public_test), "-v"]
+            runpy.run_path(str(public_test), run_name="__main__")
+        else:
+            if not any(tests.glob("test*.py")):
+                raise ValueError("delivery archive contains no public tests")
+            suite = unittest.defaultTestLoader.discover(str(tests))
+            result = unittest.TextTestRunner(verbosity=2).run(suite)
+            if not result.wasSuccessful():
+                sys.exit(1)
+    finally:
+        os.chdir(orig_cwd)
 "#;

@@ -83,7 +83,11 @@ impl ParetoArchive {
                  hypervolume_before REAL NOT NULL,
                  hypervolume_after REAL NOT NULL,
                  promoted_at REAL NOT NULL
-             );",
+             );
+             CREATE INDEX IF NOT EXISTS idx_candidates_task_active
+                 ON candidates(task_type, active, generation, created_at);
+             CREATE INDEX IF NOT EXISTS idx_promotion_events_task_id
+                 ON promotion_events(task_type, id DESC);",
         )?;
         Ok(Self {
             db_path,

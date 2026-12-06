@@ -64,11 +64,13 @@ impl RuntimeDatabase {
         }
         let writer = Connection::open(&path)?;
         writer.busy_timeout(Duration::from_secs(3))?;
-        writer.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
+        writer.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000;",
+        )?;
         writer.execute_batch(SCHEMA)?;
         writer.execute_batch(PRUNE_TELEMETRY)?;
         let mut readers = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..4 {
             let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             db.busy_timeout(Duration::from_secs(3))?;
             readers.push(Mutex::new(db));
@@ -82,8 +84,14 @@ impl RuntimeDatabase {
     }
 
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let idx = self.next_reader.fetch_add(1, Ordering::Relaxed) % self.readers.len();
-        let db = self.readers[idx]
+        let start = self.next_reader.fetch_add(1, Ordering::Relaxed) % self.readers.len();
+        for offset in 0..self.readers.len() {
+            let idx = (start + offset) % self.readers.len();
+            if let Ok(db) = self.readers[idx].try_lock() {
+                return f(&db);
+            }
+        }
+        let db = self.readers[start]
             .lock()
             .map_err(|_| "runtime database reader unavailable")?;
         f(&db)

@@ -1156,13 +1156,10 @@ impl NativeExecutor {
         handle: &Arc<LaunchHandle>,
     ) -> Result<(WorkerOutcome, Option<Value>), ExecutorError> {
         let path = &handle.inner.result_path;
-        let metadata = std::fs::metadata(path).map_err(|_| ExecutorError::InvalidResult)?;
-        if metadata.len() > RESULT_MAX_BYTES as u64 {
-            return Err(ExecutorError::ResultTooLarge {
-                limit: RESULT_MAX_BYTES,
-            });
-        }
-        let bytes = std::fs::read(path).map_err(|_| ExecutorError::InvalidResult)?;
+        let file = std::fs::File::open(path).map_err(|_| ExecutorError::InvalidResult)?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file.take(RESULT_MAX_BYTES as u64 + 1), &mut bytes)
+            .map_err(|_| ExecutorError::InvalidResult)?;
         if bytes.len() > RESULT_MAX_BYTES {
             return Err(ExecutorError::ResultTooLarge {
                 limit: RESULT_MAX_BYTES,
@@ -1358,17 +1355,29 @@ impl NativeExecutor {
                 .push("/etc/ld.so.cache".to_owned());
         }
         if let Some(prefix) = interpreter.parent().and_then(Path::parent) {
-            policy
-                .landlock
-                .exec_paths
-                .push(prefix.display().to_string());
+            if prefix == Path::new("/") {
+                return Err(ExecutorError::InvalidRequest(
+                    "delivery verification python prefix cannot be filesystem root".to_owned(),
+                ));
+            }
+            let text = prefix.display().to_string();
+            if !policy.landlock.exec_paths.contains(&text) {
+                policy.landlock.exec_paths.push(text);
+            }
         }
         if let Some(prefix) = self.config.python.parent().and_then(Path::parent) {
+            if prefix == Path::new("/") {
+                return Err(ExecutorError::InvalidRequest(
+                    "delivery verification python prefix cannot be filesystem root".to_owned(),
+                ));
+            }
             if prefix.is_dir() {
-                policy
-                    .landlock
-                    .read_only_paths
-                    .push(prefix.display().to_string());
+                let text = prefix.display().to_string();
+                if !policy.landlock.exec_paths.contains(&text)
+                    && !policy.landlock.read_only_paths.contains(&text)
+                {
+                    policy.landlock.read_only_paths.push(text);
+                }
             }
         }
         Ok(Some(policy))

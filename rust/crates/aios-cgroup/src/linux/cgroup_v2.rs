@@ -150,10 +150,13 @@ impl LinuxManager {
         attempt: &str,
         limits: ResourceLimits,
     ) -> CgroupResult<LinuxAttempt> {
-        let mut agents = self.agents.lock();
-        self.ensure_open()?;
-        let name = agent_dir_name(agent);
-        let slot = self.ensure_agent_slot(&mut agents, name.clone())?;
+        let (agent_path, name) = {
+            let mut agents = self.agents.lock();
+            self.ensure_open()?;
+            let name = agent_dir_name(agent);
+            let slot = self.ensure_agent_slot(&mut agents, name.clone())?;
+            (slot.path.clone(), name)
+        };
         let key = sanitize_component(attempt);
         let sequence = {
             let mut counters = self.next_attempt.lock();
@@ -162,7 +165,7 @@ impl LinuxManager {
             *counter
         };
         let name = format!("{key}-attempt-{sequence}");
-        let path = slot.path.join(&name);
+        let path = agent_path.join(&name);
         std::fs::create_dir(&path).map_err(|error| CgroupError::io(&path, error))?;
         if let Err(error) = apply_limits(&path, &limits, true) {
             // Never leave a half-configured attempt group behind.
@@ -245,15 +248,20 @@ impl LinuxManager {
     }
 
     pub fn preempt_background(&self) -> CgroupResult<u64> {
-        let agents = self.agents.lock();
-        self.ensure_open()?;
+        let targets: Vec<(PathBuf, Arc<Mutex<FreezeOwners>>)> = {
+            let agents = self.agents.lock();
+            self.ensure_open()?;
+            let background = aios_proto::CpuWeightPolicy::default().background_weight;
+            agents
+                .values()
+                .filter(|slot| slot.cpu_weight == Some(background))
+                .map(|slot| (slot.path.clone(), Arc::clone(&slot.freeze)))
+                .collect()
+        };
         let mut frozen = 0;
-        for slot in agents.values() {
-            if slot.cpu_weight != Some(aios_proto::CpuWeightPolicy::default().background_weight) {
-                continue;
-            }
-            let mut owners = slot.freeze.lock();
-            if !owners.manual && owners.psi.start(&slot.path)? == FreezeOutcome::Confirmed {
+        for (path, freeze) in targets {
+            let mut owners = freeze.lock();
+            if !owners.manual && owners.psi.start(&path)? == FreezeOutcome::Confirmed {
                 frozen += 1;
             }
         }
@@ -261,18 +269,24 @@ impl LinuxManager {
     }
 
     pub fn restore_background(&self) -> CgroupResult<u64> {
-        let agents = self.agents.lock();
+        let targets: Vec<(PathBuf, Arc<Mutex<FreezeOwners>>)> = {
+            let agents = self.agents.lock();
+            agents
+                .values()
+                .map(|slot| (slot.path.clone(), Arc::clone(&slot.freeze)))
+                .collect()
+        };
         let mut restored = 0;
         let mut failure = None;
-        for slot in agents.values() {
-            let mut owners = slot.freeze.lock();
+        for (path, freeze) in targets {
+            let mut owners = freeze.lock();
             if !owners.psi.is_owned() {
                 continue;
             }
             if owners.manual {
                 owners.psi = FreezePulse::default();
             } else {
-                match owners.psi.release(&slot.path) {
+                match owners.psi.release(&path) {
                     Ok(confirmed) => restored += u64::from(confirmed),
                     Err(error) => {
                         failure.get_or_insert(error);

@@ -187,11 +187,37 @@ fn model_gate() -> Option<&'static ModelConcurrencyGate> {
 }
 
 fn configured_slot_capacity() -> usize {
-    std::env::var("AIOS_MAX_CONCURRENT_JOBS")
+    let configured = std::env::var("AIOS_MAX_CONCURRENT_JOBS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .map(|n| n.clamp(1, 16))
-        .unwrap_or(MAX_CONCURRENT_JOBS)
+        .unwrap_or(MAX_CONCURRENT_JOBS);
+    #[cfg(target_os = "linux")]
+    if let Ok(membership) = fs::read_to_string("/proc/self/cgroup") {
+        if let Some(path) = membership.lines().find_map(|line| line.strip_prefix("0::/")) {
+            let root = Path::new("/sys/fs/cgroup");
+            return root
+                .join(path)
+                .ancestors()
+                .take_while(|dir| dir.starts_with(root))
+                .filter_map(|dir| fs::read_to_string(dir.join("cpu.max")).ok())
+                .filter_map(|quota| engineering_slots_from_quota(&quota))
+                .fold(configured, usize::min);
+        }
+    }
+    configured
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn engineering_slots_from_quota(limit: &str) -> Option<usize> {
+    let mut fields = limit.split_whitespace();
+    let quota = fields.next()?.parse::<u64>().ok()?;
+    let period = fields.next()?.parse::<u64>().ok()?;
+    if quota == 0 || period == 0 || fields.next().is_some() {
+        return None;
+    }
+    // Keep room to overlap CPU-bound tests with model I/O within the quota.
+    Some(quota.saturating_mul(2).div_ceil(period).clamp(1, 16) as usize)
 }
 
 struct PendingJob {
@@ -419,17 +445,13 @@ impl WorkflowTaskExecutor for EngineeringExecutor {
                         snapshot["fixture_reused"] = json!(true);
                         return Ok(snapshot);
                     }
+                    let spec = cfg.spec;
                     let outcome = tokio::task::spawn_blocking(move || {
                         execute(&worker, &task, &upstream, proposer.as_ref(), slot, &cfg)
                     })
                     .await
                     .map_err(|_| "工程基线节点异常结束".to_owned())??;
-                    *saved = Some(json!({
-                        "success": outcome["success"],
-                        "source": outcome["source"],
-                        "source_sha256": outcome["source_sha256"],
-                        "public": outcome["public"],
-                    }));
+                    *saved = fixture_snapshot(spec, &outcome);
                     return Ok(outcome);
                 }
             }
@@ -722,8 +744,8 @@ impl NativeEngineering {
                     runtime.block_on(async {
                         let wake = queue_ready.notified();
                         if let Some(deadline) = deadline {
-                            let wait =
-                                (deadline - now() - MIN_DISPATCH_BUDGET.as_secs_f64()).max(0.005);
+                            let wait = (deadline - now() - MIN_DISPATCH_BUDGET.as_secs_f64())
+                                .clamp(0.005, 0.5);
                             let _ = tokio::time::timeout(Duration::from_secs_f64(wait), wake).await;
                         } else {
                             wake.await;
@@ -740,6 +762,16 @@ impl NativeEngineering {
             slot.as_ref()
                 .is_none_or(|job| job.finished.load(Ordering::Acquire))
         });
+        let has_online = has_slot && {
+            let pending = self.pending.lock();
+            if pending.is_empty() {
+                return false;
+            }
+            pending
+                .iter()
+                .any(|job| job.request["deterministic_stub"] == false)
+        };
+        let model_ready = has_online && self.model_ready.as_ref().is_some_and(|ready| ready());
         let mut selected: Option<(usize, String, Value, String, bool)> = None;
         {
             let pending = self.pending.lock();
@@ -748,11 +780,6 @@ impl NativeEngineering {
             }
             let now_ts = now();
             let min_budget = MIN_DISPATCH_BUDGET.as_secs_f64();
-            let has_online = has_slot
-                && pending
-                    .iter()
-                    .any(|job| job.request["deterministic_stub"] == false);
-            let model_ready = has_online && self.model_ready.as_ref().is_some_and(|ready| ready());
             if let Some(idx) = pending
                 .iter()
                 .enumerate()
@@ -1269,20 +1296,6 @@ impl NativeEngineering {
                 job["error"] = json!(error);
             }
             job["finished"] = json!(now());
-            let final_save_started = Instant::now();
-            if inner.persist(&job).is_err() {
-                eprintln!("aiosd: failed to persist engineering result");
-                return;
-            }
-            let final_wal_ms = final_save_started.elapsed().as_secs_f64() * 1000.0;
-            if job["status"] == "succeeded" {
-                if let Some(id) = job["id"].as_str() {
-                    let _ = inner.engine.checkpoint_store().purge_workflow(id);
-                    if job["round2_used"] != true {
-                        let _ = fs::remove_file(RoundTwoLedger::for_job(&inner.jobs_root, id).0);
-                    }
-                }
-            }
             if let Some(timings) = job
                 .get_mut("stage_timings_ms")
                 .and_then(Value::as_object_mut)
@@ -1293,10 +1306,32 @@ impl NativeEngineering {
                     .unwrap_or(0.0);
                 timings.insert(
                     "wal_write_ms".to_owned(),
-                    json!(((prev + initial_wal_ms + final_wal_ms) * 1000.0).round() / 1000.0),
+                    json!(((prev + initial_wal_ms) * 1000.0).round() / 1000.0),
                 );
-                if inner.persist(&job).is_err() {
-                    eprintln!("aiosd: failed to persist engineering timing");
+            }
+            let persist_inner = Arc::clone(&inner);
+            let persist_job = job.clone();
+            let persisted = tokio::task::spawn_blocking(move || persist_inner.persist(&persist_job))
+                .await
+                .map_err(|_| io::Error::other("persist task panicked"))
+                .and_then(|res| res);
+            if persisted.is_err() {
+                eprintln!("aiosd: failed to persist engineering result");
+                return;
+            }
+            if job["status"] == "succeeded" {
+                if let Some(id) = job["id"].as_str().map(str::to_owned) {
+                    let round2_used = job["round2_used"] == true;
+                    let cleanup_inner = Arc::clone(&inner);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = cleanup_inner.engine.checkpoint_store().purge_workflow(&id);
+                        if !round2_used {
+                            let _ = fs::remove_file(
+                                RoundTwoLedger::for_job(&cleanup_inner.jobs_root, &id).0,
+                            );
+                        }
+                    })
+                    .await;
                 }
             }
         });
@@ -1316,26 +1351,29 @@ impl NativeEngineering {
         {
             return None;
         }
-        let active = self.active.read();
         let mut job = self.inner.jobs.read_console_job(id).ok()?;
         if job["native_offline_engineering"] != true && job["native_online_engineering"] != true {
             return None;
         }
-        let is_running = active
-            .iter()
-            .flatten()
-            .any(|job| job.id == id && !job.finished.load(Ordering::Acquire));
-        if is_running && job["status"] == "interrupted" && job["finished"].is_null() {
-            job["status"] = json!("running");
-            if let Some(graph) = self.inner.engine.graph(id) {
-                job["graph"] = json!(graph.nodes);
-                job["states"] = Value::Object(
-                    graph
-                        .nodes
-                        .iter()
-                        .map(|node| (node.id.clone(), json!(node.state)))
-                        .collect(),
-                );
+        if job["status"] == "interrupted" && job["finished"].is_null() {
+            let is_running = self
+                .active
+                .read()
+                .iter()
+                .flatten()
+                .any(|job| job.id == id && !job.finished.load(Ordering::Acquire));
+            if is_running {
+                job["status"] = json!("running");
+                if let Some(graph) = self.inner.engine.graph(id) {
+                    job["graph"] = json!(graph.nodes);
+                    job["states"] = Value::Object(
+                        graph
+                            .nodes
+                            .iter()
+                            .map(|node| (node.id.clone(), json!(node.state)))
+                            .collect(),
+                    );
+                }
             }
         }
         Some(job)
@@ -1764,7 +1802,7 @@ impl Inner {
     }
 
     async fn run(
-        &self,
+        self: &Arc<Self>,
         job: &mut Value,
         workers: usize,
         resume: bool,
@@ -1803,12 +1841,11 @@ impl Inner {
         let run_started = Instant::now();
         self.pressure_sample();
         let timing = Arc::new(StageTiming::default());
-        // Only the embedded, unchanged starter single-file project is reusable per tenant.
+        // Only verified starter fixtures are reusable, scoped to one tenant.
         // Every proposed patch still enters its own isolated verifier and produces fresh receipts.
         let fixture = if online
             && !resume
             && job["admission_request"].is_object()
-            && !cfg.spec.multi_file
             && cfg.harmony_policy.is_none()
         {
             let key = (cfg.tenant_id.clone(), cfg.spec.id);
@@ -2246,27 +2283,41 @@ impl Inner {
                 artifact
             } else {
                 zip_publish_count = 1;
-                self.deliver(
-                    &id,
-                    &checked,
-                    &cfg,
-                    slot,
-                    Some(&execution_evidence),
-                    |artifact| {
-                        let started = Instant::now();
-                        let proposal = round2_proposal.as_ref().unwrap_or(&Value::Null);
-                        ledger
-                            .write_full(
-                                "publication_ready",
-                                proposal,
-                                Some(&checked),
-                                Some(artifact),
-                            )
-                            .map_err(|_| "无法保存交付包发布意图")?;
-                        extra_wal_us += started.elapsed().as_micros() as u64;
-                        Ok(())
-                    },
-                )?
+                let deliver_inner = Arc::clone(self);
+                let deliver_id = id.clone();
+                let deliver_checked = checked.clone();
+                let deliver_cfg = cfg.clone();
+                let deliver_evidence = execution_evidence.clone();
+                let deliver_ledger = RoundTwoLedger::for_job(&self.jobs_root, &id);
+                let deliver_proposal = round2_proposal.clone().unwrap_or(Value::Null);
+                let (delivered, wal_delta_us) = tokio::task::spawn_blocking(move || {
+                    let mut delta_us = 0u64;
+                    let artifact = deliver_inner.deliver(
+                        &deliver_id,
+                        &deliver_checked,
+                        &deliver_cfg,
+                        slot,
+                        Some(&deliver_evidence),
+                        |artifact| {
+                            let started = Instant::now();
+                            deliver_ledger
+                                .write_full(
+                                    "publication_ready",
+                                    &deliver_proposal,
+                                    Some(&deliver_checked),
+                                    Some(artifact),
+                                )
+                                .map_err(|_| "无法保存交付包发布意图")?;
+                            delta_us += started.elapsed().as_micros() as u64;
+                            Ok(())
+                        },
+                    )?;
+                    Ok::<(Value, u64), &'static str>((artifact, delta_us))
+                })
+                .await
+                .map_err(|_| "交付打包任务异常结束")??;
+                extra_wal_us += wal_delta_us;
+                delivered
             };
             if should_trigger_fault(&id, "after_publish_zip") {
                 return Err("注入中断点：交付打包后模拟进程中断");
@@ -2565,7 +2616,7 @@ impl Inner {
         });
         record_artifact(&metadata)?;
         let hash = metadata["zip_sha256"].as_str().ok_or("交付包缺少哈希")?;
-        publish_zip(&destination, &bytes, hash, source_sha256, spec.multi_file)
+        publish_staged_zip(staged, &destination, hash)
             .map_err(|_| "未能确认交付包落盘完整")?;
         metadata["timing"]["publish_us"] = json!(publish_started.elapsed().as_micros() as u64);
         Ok(metadata)
@@ -2925,7 +2976,9 @@ fn build_round2_query(
 }
 
 fn propose_online(proposer: &ProposePatch, agent: &str, query: &Value, multi_file: bool) -> Value {
-    let prompt_bytes = query["messages"].to_string().len() as u64;
+    let messages_json = query["messages"].to_string();
+    let prompt_bytes = messages_json.len() as u64;
+    let prompt_sha256 = digest(messages_json.as_bytes());
     let mut recorded = json!({
         "model_calls": 1,
         "model_usage": Value::Null,
@@ -2939,7 +2992,7 @@ fn propose_online(proposer: &ProposePatch, agent: &str, query: &Value, multi_fil
         "model_returned_model": Value::Null,
         "model_failure_kind": "unconfirmed",
         "truncation_502": false,
-        "model_prompt_sha256": digest(query["messages"].to_string().as_bytes()),
+        "model_prompt_sha256": prompt_sha256,
         "error": "模型请求未确认，未自动重试",
     });
     let _gate_guard = model_gate().map(ModelConcurrencyGate::acquire);
@@ -3089,6 +3142,43 @@ fn parse_model_source(text: &str) -> Option<String> {
     Some(src.to_owned())
 }
 
+// Only these immutable starter bytes qualify for multi-file baseline reuse.
+// Deploy a new frozen source tree with a fresh process to invalidate snapshots.
+const ORDER_STARTER_TREE_SHA256: &str =
+    "bb7696a92c4a8d4f1be5360a429c3617799da12a7660390190af01227b8f92de";
+const ORDER_HIDDEN_TEST_SHA256: &str =
+    "59af35282569347f4a83e76d8a1f1a845cb44f13d791b2bcee6c233a2d9d7e64";
+
+fn fixture_snapshot(spec: ProjectSpec, outcome: &Value) -> Option<Value> {
+    let mut snapshot = json!({
+        "success": outcome["success"],
+        "source": outcome["source"],
+        "source_sha256": outcome["source_sha256"],
+        "public": outcome["public"],
+    });
+    if spec.multi_file {
+        let files = source_tree(&outcome["files"]).ok()?;
+        if spec.id != ORDER_PROJECT
+            || outcome["success"] != false
+            || positive(&outcome["public"]["failed"]).is_none()
+            || outcome["public"]["errors"] != 0
+            || outcome["public"]["timed_out"] != false
+            || outcome["heldout"]["timed_out"] != false
+            || outcome["tests_intact"] != true
+            || outcome["source_sha256"] != ORDER_STARTER_TREE_SHA256
+            || compute_tree_sha256(&files) != ORDER_STARTER_TREE_SHA256
+            || outcome["test_hashes"]["tests/test_public.py"] != digest(PUBLIC_TEST.as_bytes())
+            || outcome["test_hashes"]["tests/test_hidden.py"] != ORDER_HIDDEN_TEST_SHA256
+        {
+            return None;
+        }
+        snapshot["files"] = outcome["files"].clone();
+        snapshot["tests_intact"] = json!(true);
+        snapshot["test_hashes"] = outcome["test_hashes"].clone();
+    }
+    Some(snapshot)
+}
+
 fn verify_checked(
     baseline: &Value,
     audit: &Value,
@@ -3162,6 +3252,22 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+fn publish_staged_zip(
+    staged: tempfile::NamedTempFile,
+    path: &Path,
+    expected_zip: &str,
+) -> io::Result<()> {
+    staged.as_file().sync_all()?;
+    if let Err(error) = staged.persist_noclobber(path) {
+        if error.error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(error.error);
+        }
+    }
+    read_published_delivery(path, expected_zip)?;
+    sync_delivery_directory(path)
+}
+
+#[allow(dead_code)]
 fn publish_zip(
     path: &Path,
     bytes: &[u8],
@@ -3337,6 +3443,15 @@ if __name__ == '__main__':
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn engineering_slots_follow_finite_ancestor_quota() {
+        assert_eq!(engineering_slots_from_quota("200000 100000"), Some(4));
+        assert_eq!(engineering_slots_from_quota("150000 100000"), Some(3));
+        assert_eq!(engineering_slots_from_quota("25000 100000"), Some(1));
+        assert_eq!(engineering_slots_from_quota("max 100000"), None);
+        assert_eq!(engineering_slots_from_quota("100000 0"), None);
+    }
 
     #[test]
     fn round_two_ledger_replays_only_committed_effects() {
@@ -3719,6 +3834,22 @@ mod tests {
         let saved = eng.status(&jid).unwrap();
         assert_eq!(saved["status"], "expired");
         assert_eq!(saved["error"], "工程任务准入时剩余时间不足");
+    }
+
+    #[test]
+    fn modified_order_fixture_does_not_seed_baseline_reuse() {
+        let altered = json!({
+            "success": false, "tests_intact": true,
+            "files": {"pricing.py": "changed", "shipping.py": "changed", "refunds.py": "changed"},
+            "source_sha256": ORDER_STARTER_TREE_SHA256,
+            "public": {"failed": 1, "errors": 0, "timed_out": false},
+            "heldout": {"timed_out": false},
+            "test_hashes": {
+                "tests/test_public.py": digest(PUBLIC_TEST.as_bytes()),
+                "tests/test_hidden.py": ORDER_HIDDEN_TEST_SHA256,
+            },
+        });
+        assert!(fixture_snapshot(project_spec(ORDER_PROJECT).unwrap(), &altered).is_none());
     }
 
     #[test]

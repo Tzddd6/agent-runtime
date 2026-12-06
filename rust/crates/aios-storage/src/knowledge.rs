@@ -153,6 +153,10 @@ impl RuntimeDatabase {
         );
         let parts = chunks(body)?;
         let title_tokens = terms(title).join(" ");
+        let chunk_tokens: Vec<String> = parts
+            .iter()
+            .map(|(_, _, text)| terms(text).join(" "))
+            .collect();
         self.write(|db| {
             let old: Option<(String,i64)> = db.prepare_cached("SELECT sha256,revision FROM knowledge_docs WHERE id=?")?
                 .query_row([key],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
@@ -170,7 +174,7 @@ impl RuntimeDatabase {
             db.prepare_cached("INSERT INTO knowledge_docs VALUES(?,?,?,?,?,?,?)")?.execute(params![key,title,body,digest,body.len(),revision,now()?])?;
             for (idx,(first,last,text)) in parts.iter().enumerate() {
                 db.prepare_cached("INSERT INTO knowledge_chunks(document,ordinal,line_start,line_end,body) VALUES(?,?,?,?,?)")?.execute(params![key,idx+1,first,last,text])?;
-                db.prepare_cached("INSERT INTO knowledge_fts(rowid,title,tokens) VALUES(?,?,?)")?.execute(params![db.last_insert_rowid(),title_tokens,terms(text).join(" ")])?;
+                db.prepare_cached("INSERT INTO knowledge_fts(rowid,title,tokens) VALUES(?,?,?)")?.execute(params![db.last_insert_rowid(),title_tokens,chunk_tokens[idx]])?;
             }
             Ok(json!({"id":key,"sha256":digest,"revision":revision,"chunks":parts.len(),"reused":false}))
         })

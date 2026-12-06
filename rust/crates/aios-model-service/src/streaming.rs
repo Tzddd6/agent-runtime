@@ -612,7 +612,10 @@ impl ChatStreamState {
         }
 
         if let Some(m) = chunk_obj.get("model").and_then(|v| v.as_str()) {
-            self.model = m.to_string();
+            if self.model != m {
+                self.model.clear();
+                self.model.push_str(m);
+            }
         }
         if let Some(u) = chunk_obj.get("usage").and_then(Value::as_object) {
             self.usage = normalize_chat_usage(u);

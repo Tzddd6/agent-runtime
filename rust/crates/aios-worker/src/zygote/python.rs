@@ -153,6 +153,7 @@ impl Interpreter {
         let result = (|| {
             ready()?;
             let (stream, _) = listener.accept()?;
+            drop(listener);
             let report_json = serde_json::to_string(sandbox)?;
             self.eval(&format!(
                 "aios_resident_serve({}, {})",
