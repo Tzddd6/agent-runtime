@@ -20,12 +20,35 @@ AIOS-Rust DeepOpt 是面向多智能体的操作系统级运行时。它把模�
 | `aios-storage`、`aios-memory` 与 `aios-ipc` | 持久化并授权访问上下文，通过本机 IPC 传递引用或只读共享句柄 |
 | `aios-model-service` | 在独立进程管理模型配置和请求，支持本地固定响应与云端模型 |
 
+### 运行流程
+
+```mermaid
+flowchart LR
+    In["Web 控制台 / SDK"] --> Web["aiosd"]
+    Web --> Workflow["工作流与资源调度"]
+    Workflow --> Broker["独立模型服务"]
+    Workflow --> Context["上下文存储与本机 IPC"]
+    Workflow --> Worker["cgroup v2 隔离 Worker"]
+    Workflow --> Wal["WAL 检查点"]
+    Wal -->|重启后恢复已提交节点| Workflow
+    Worker --> Judge["ZIP 解包与独立判题"]
+```
+
 ## 实测结果
+
+![订单工程 A/B 对照图，包含按时通过数、P95 和 ZIP 发布耗时](docs/figures/deepopt-order-ab.png)
 
 - **同条件订单对照。** openEuler NUC 上，2 核、1 GiB、每秒 8 项、4 秒截止，480 项交错 A/B。与原 V3+Q2 相比，16/32 并发按时通过分别由 **78/120、80/120 提升至 86/120**，P95 分别下降约 **339 ms、204 ms**。两档各有 **34 次队列满 HTTP 429**。
 - **受控中断恢复。** 第二轮补丁或验证结果可从已提交的记录复用。本地模型服务端请求计数 **2→2**，ZIP 只发布一次，独立复判 **3 项公开加 2 项隐藏测试**通过。
 - **真实模型工程闭环。** DeepSeek 在四个受控项目上完成 30 次独立解包判题，**30/30 通过**。
 - **离线复验。** 随包提供冻结源码、5 个 Linux ELF、原始 JSON 和命令。目标 NUC 的 Landlock 返回 `ENOSYS`，ZIP 复测使用随包说明的只读根命名空间隔离。不同负载下的历史 Runtime 数据在技术报告中单列测试条件。
+
+<details>
+<summary>查看 IPC 读回与真实模型判题数据</summary>
+
+![Unix socket 传输字节、不同载荷读回延迟和真实工程独立判题结果](docs/figures/deepopt-ipc-and-engineering.png)
+
+</details>
 
 ## 从 GitHub 源码构建
 
@@ -44,7 +67,7 @@ cargo build --offline --locked --release -p aios-web --bin aiosd -p aios-worker 
 - 完整交付 ZIP SHA-256 为 `596e2d947f66cd7eed6b2e64ab19dda8209484d1b3ea7302141af216805728b2`。
 - 交付 ZIP 内冻结源码归档 SHA-256 为 `aa2351f72cff13a6a461024cfa0e304ff7b7f6241a6a89fbc8265f6dc5843b30`。
 - 交付 ZIP 内 Linux 二进制归档 SHA-256 为 `c3143afa68f2c64f24d2a6d51396d03aaabcdbc2e2fbc83aa7d5dc61efe1ecb8`。
-- 本分支导入冻结源码，更新本 README 及其清单条目。归档内原始文件与校验清单可在 Release ZIP 中获取。
+- 本分支导入冻结源码，更新本 README，并附两张随包实测图及其校验条目。归档内原始文件与校验清单可在 Release ZIP 中获取。
 - 源码树中的 `release_manifest.json` 与 `build-state.txt` 随冻结源码保留，记录历史构建状态。本次验收见交付包的 `02_acceptance/STATUS.md`。
 - 随包 20.57 秒 NUC 解包日志对应上一外层封板 `bda6e5de…`，其冻结源码和运行二进制与本次一致。
 
