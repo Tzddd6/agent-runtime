@@ -3721,12 +3721,12 @@ mod tests {
             candidate_id: "review-fixture".into(),
             preference_name: "review".into(),
             preference_weights: [1.0, 0.0, 0.0],
-            general: GeneralHarness::default(),
+            general: aios_harmony::GeneralHarness::default(),
             env: aios_harmony::EnvAdaptation {
                 cpu_milli: 750,
                 ..aios_harmony::EnvAdaptation::default()
             },
-            objectives: ObjectiveVector {
+            objectives: aios_harmony::ObjectiveVector {
                 correctness: 1.0,
                 security_compliance: 1.0,
                 efficiency: 1.0,
