@@ -10,6 +10,16 @@ from aios.tool import engineering
 
 
 class IsolatedSuites(unittest.TestCase):
+    def test_process_identity_is_receipt_only(self):
+        from runtime.engineering_protocol import stable_context
+        original = {"public": {"failed": 2, "evaluator_pid": 1001},
+                    "nested": [{"evaluator_pid": 1002, "tests_run": 2}]}
+        public_view = stable_context(original)
+        self.assertEqual(public_view, {"public": {"failed": 2}, "nested": [{"tests_run": 2}]})
+        self.assertEqual(original["public"]["evaluator_pid"], 1001)
+        self.assertEqual(original["nested"][0]["evaluator_pid"], 1002)
+        self.assertEqual(stable_context(public_view), public_view)
+
     def test_same_work_and_verdict_with_and_without_preload(self):
         for switches in ("B5", ""):
             with self.subTest(switches=switches), patch.dict(os.environ, AIOS_NN_DISABLE=switches):

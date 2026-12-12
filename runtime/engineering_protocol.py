@@ -12,7 +12,10 @@ from aios.tool.engineering import sanitize_context_for_model
 def stable_context(value):
     value = sanitize_context_for_model(value)
     if isinstance(value, dict):
-        return {key: stable_context(item) for key, item in value.items()}
+        # Keep process identities in evaluator receipts only. They vary even
+        # for byte-identical checks and must never affect a repair request.
+        return {key: stable_context(item) for key, item in value.items()
+                if key != "evaluator_pid"}
     if isinstance(value, list):
         return [stable_context(item) for item in value]
     if isinstance(value, str):
