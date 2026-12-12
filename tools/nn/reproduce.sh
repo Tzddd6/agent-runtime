@@ -393,10 +393,12 @@ case "$mode" in
                         *) echo "DELEGATION_FAILED available $controller" >&2; exit 92 ;;
                     esac
                 done
-                mkdir "$coordinator" "$leaf"
+                mkdir "$coordinator"
                 printf "%s\n" "$$" > "$coordinator/cgroup.procs" || { echo "N3_CGROUP migrate failed" >&2; exit 93; }
                 echo "N3_CGROUP migrated root_procs=$(cat "$unit/cgroup.procs")" >&2
+                test -z "$(cat "$unit/cgroup.procs")" || { echo "N3_CGROUP root not empty" >&2; exit 93; }
                 printf "+cpu +memory +pids\n" > "$unit/cgroup.subtree_control" || { echo "N3_CGROUP enable unit controllers failed" >&2; exit 93; }
+                mkdir "$leaf"
                 printf "+cpu +memory +pids\n" > "$leaf/cgroup.subtree_control" || { echo "N3_CGROUP enable leaf controllers failed" >&2; exit 93; }
                 echo "N3_CGROUP leaf_subtree=$(cat "$leaf/cgroup.subtree_control")" >&2
                 for controller in cpu memory pids; do

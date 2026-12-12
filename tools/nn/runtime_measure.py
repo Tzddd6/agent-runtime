@@ -853,7 +853,10 @@ def qos_layout(cpus):
         coordinator.mkdir()
     # cgroup v2 no-internal-process: migrate self out before enabling +cpu.
     _enable_cpu_after_migration(parent, coordinator, os.getpid())
-    group = coordinator / f"rt0-{uuid.uuid4().hex[:12]}"
+    # The coordinator contains this process, so it cannot enable subtree
+    # controllers. Create the empty measurement group directly under the
+    # delegated root, where cpu/memory/pids are already enabled.
+    group = parent / f"rt0-{uuid.uuid4().hex[:12]}"
     group.mkdir()
     workers = []
     try:
