@@ -276,6 +276,20 @@ class ProductionContractTests(unittest.TestCase):
         for name in ("pricing.py", "refunds.py", "shipping.py"):
             self.assertTrue((workspace / name).is_file())
 
+    def test_c4_flags_cwd_env_match_executor(self):
+        case = self.cases["C4"]
+        command = case["command"]
+        self.assertEqual(command[1:5], ["-S", "-B", "-X", "utf8"])
+        self.assertNotIn("-I", command)
+        self.assertEqual(case["cwd"], self.root)
+        self.assertEqual(case["env"]["AIOS_BACKEND"], "python")
+        self.assertNotIn("PYTHONPATH", case["env"])
+        executor = (self.root / "rust/crates/aios-worker/src/executor.rs").read_text()
+        self.assertIn('args.push(OsString::from("-S"))', executor)
+        self.assertIn('OsString::from("AIOS_BACKEND")', executor)
+        self.assertIn('"python".to_owned()', executor)
+        self.assertIn("cwd: Some(self.config.project_root.clone())", executor)
+
     def test_c6_c12_judge_environment_matches_production(self):
         for case_id in ("C6", "C12_judge"):
             env = self.cases[case_id]["env"]

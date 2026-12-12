@@ -367,6 +367,7 @@ case "$mode" in
                 coordinator="$unit/n3-coordinator"
                 leaf="$unit/n3-aiosd"
                 original=$(cat "$unit/cgroup.subtree_control")
+                echo "N3_CGROUP unit=$unit controllers=$(cat "$unit/cgroup.controllers") subtree=$original" >&2
                 cleanup() {
                     status=$?
                     cleanup_status=0
@@ -393,9 +394,11 @@ case "$mode" in
                     esac
                 done
                 mkdir "$coordinator" "$leaf"
-                printf "%s\n" "$$" > "$coordinator/cgroup.procs"
-                printf "+cpu +memory +pids\n" > "$unit/cgroup.subtree_control"
-                printf "+cpu +memory +pids\n" > "$leaf/cgroup.subtree_control"
+                printf "%s\n" "$$" > "$coordinator/cgroup.procs" || { echo "N3_CGROUP migrate failed" >&2; exit 93; }
+                echo "N3_CGROUP migrated root_procs=$(cat "$unit/cgroup.procs")" >&2
+                printf "+cpu +memory +pids\n" > "$unit/cgroup.subtree_control" || { echo "N3_CGROUP enable unit controllers failed" >&2; exit 93; }
+                printf "+cpu +memory +pids\n" > "$leaf/cgroup.subtree_control" || { echo "N3_CGROUP enable leaf controllers failed" >&2; exit 93; }
+                echo "N3_CGROUP leaf_subtree=$(cat "$leaf/cgroup.subtree_control")" >&2
                 for controller in cpu memory pids; do
                     controls=$(tr "+" " " < "$leaf/cgroup.subtree_control")
                     case " $controls " in

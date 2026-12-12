@@ -28,6 +28,7 @@ import statistics
 import subprocess
 import sys
 import time
+import traceback
 import uuid
 
 REPO = Path(__file__).resolve().parents[2]
@@ -1358,7 +1359,8 @@ def main(argv=None):
         return 0 if status == "measured" else 2
     except Exception as exc:
         error = {"status": "error", "kind": "development-diagnostic",
-                 "error": f"{type(exc).__name__}: {exc}", "at": utc_now()}
+                 "error": f"{type(exc).__name__}: {exc}", "traceback": traceback.format_exc(),
+                 "at": utc_now()}
         try:
             if "out" in locals():
                 _write_json(out / "error.json", error)

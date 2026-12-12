@@ -167,6 +167,7 @@ class IsolatedSuites(unittest.TestCase):
     def test_alarm_after_wait4_reap_cannot_kill_recycled_pid(self):
         source = "import unittest\nclass Fast(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n"
         real_fork_one = engineering._fork_one_suite
+        real_read_receipts = engineering._read_forked_receipts
         real_wait4 = os.wait4
         real_kill = os.kill
         child_pids = []
@@ -193,11 +194,24 @@ class IsolatedSuites(unittest.TestCase):
                 killed_pids.append(pid)
             return real_kill(pid, sig)
 
+        def read_after_children_exit(children, deadline):
+            # Make the race deterministic: both children are zombies before
+            # the first wait4, but remain unreaped so the alarm can pending.
+            for pid, _ in children:
+                while True:
+                    if time.monotonic() >= deadline:
+                        raise engineering._PairedJudgeTimeout()
+                    if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                        break
+                    time.sleep(.001)
+            return real_read_receipts(children, deadline)
+
         stats = {}
         with tempfile.TemporaryDirectory() as root:
             path = Path(root)
             _write_suites(path, source, source)
             with patch.object(engineering, "_fork_one_suite", side_effect=record_fork), \
+                    patch.object(engineering, "_read_forked_receipts", side_effect=read_after_children_exit), \
                     patch.object(engineering.os, "wait4", side_effect=wait4_then_pending_alarm), \
                     patch.object(engineering.os, "kill", side_effect=record_kill):
                 public, hidden = engineering._run_order_suites(path, 2, stats)
