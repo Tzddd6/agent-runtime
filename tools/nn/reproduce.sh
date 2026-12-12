@@ -358,66 +358,13 @@ case "$mode" in
         [[ $blocks =~ ^[1-9][0-9]*$ && $workers =~ ^[1-9][0-9]*$ ]] || exit 64
         out="$D/diagnostic/n3-$label-$(date -Iseconds)-$$"
         rc=0
-        systemd-run --user --quiet --wait --pipe --collect \
+        systemd-run --user --wait --pipe --collect \
             -p Delegate=yes -p PrivateNetwork=yes --working-directory="$src" \
-            bash -c '
-                set -euo pipefail
-                unit=${N3_UNIT_CGROUP:-"/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)"}
-                bench=$1; src=$2; label=$3; aiosd=$4; out=$5; workers=$6; blocks=$7
-                coordinator="$unit/n3-coordinator"
-                leaf="$unit/n3-aiosd"
-                original=$(cat "$unit/cgroup.subtree_control")
-                echo "N3_CGROUP unit=$unit controllers=$(cat "$unit/cgroup.controllers") subtree=$original" >&2
-                cleanup() {
-                    status=$?
-                    cleanup_status=0
-                    trap - EXIT
-                    printf "%s\n" "$$" > "$unit/cgroup.procs" 2>/dev/null || true
-                    if [ -d "$leaf" ]; then
-                        if [ -f "$leaf/cgroup.kill" ]; then printf "1\n" > "$leaf/cgroup.kill" 2>/dev/null || true; fi
-                        for _ in {1..100}; do
-                            if find "$leaf" -depth -type d -exec rmdir {} + 2>/dev/null; then break; fi
-                            sleep 0.05
-                        done
-                        if [ -d "$leaf" ]; then cleanup_status=1; fi
-                    fi
-                    printf "%s\n" "$original" > "$unit/cgroup.subtree_control" 2>/dev/null || cleanup_status=1
-                    if ! rmdir "$coordinator" 2>/dev/null; then cleanup_status=1; fi
-                    if [ "$status" -ne 0 ]; then exit "$status"; fi
-                    exit "$cleanup_status"
-                }
-                trap cleanup EXIT
-                for controller in cpu memory pids; do
-                    case " $(cat "$unit/cgroup.controllers") " in
-                        *" $controller "*) ;;
-                        *) echo "DELEGATION_FAILED available $controller" >&2; exit 92 ;;
-                    esac
-                done
-                mkdir "$coordinator"
-                printf "%s\n" "$$" > "$coordinator/cgroup.procs" || { echo "N3_CGROUP migrate failed" >&2; exit 93; }
-                echo "N3_CGROUP migrated root_procs=$(cat "$unit/cgroup.procs")" >&2
-                test -z "$(cat "$unit/cgroup.procs")" || { echo "N3_CGROUP root not empty" >&2; exit 93; }
-                printf "+cpu +memory +pids\n" > "$unit/cgroup.subtree_control" || { echo "N3_CGROUP enable unit controllers failed" >&2; exit 93; }
-                mkdir "$leaf"
-                printf "+cpu +memory +pids\n" > "$leaf/cgroup.subtree_control" || { echo "N3_CGROUP enable leaf controllers failed" >&2; exit 93; }
-                echo "N3_CGROUP leaf_subtree=$(cat "$leaf/cgroup.subtree_control")" >&2
-                for controller in cpu memory pids; do
-                    controls=$(tr "+" " " < "$leaf/cgroup.subtree_control")
-                    case " $controls " in
-                        *" $controller "*) ;;
-                        *) echo "DELEGATION_FAILED $controller" >&2; exit 92 ;;
-                    esac
-                done
-                test -f "$leaf/cgroup.kill"
-                test -z "$(find "$leaf" -mindepth 1 -maxdepth 1 -type d -print -quit)"
-                "$bench" -I -B "$src/benchmarks_v2/nn/n3_side_by_side.py" run \
-                    --label "$label" --source "$src" --aiosd "$aiosd" \
-                    --cgroup-root "$leaf" --out "$out" --count 160 \
-                    --workers "$workers" --blocks "$blocks" --warmup-blocks 1 \
-                    --cooldown-s 2 --round-timeout-s 120 --route /api/status
-                test -z "$(find "$leaf" -mindepth 1 -maxdepth 1 -type d -print -quit)"
-            ' _ "$bench" "$src" "$label" "$target/release/aiosd" \
-                "$out" "$workers" "$blocks" || rc=$?
+            "$py" -I -B "$root/tools/nn/n3_cgroup_runner.py" \
+                --bench "$bench" --source "$src" --label "$label" \
+                --aiosd "$target/release/aiosd" --out "$out" \
+                --diagnostic-root "$D/diagnostic" \
+                --workers "$workers" --blocks "$blocks" || rc=$?
         verify
         [[ $rc -eq 0 ]] || exit $rc
         printf "%s\n" "$out"

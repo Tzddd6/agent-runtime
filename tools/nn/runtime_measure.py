@@ -584,7 +584,7 @@ def _busy_child(cpus, background):
 
 def _psi_watch_child(scope):
     flags = os.O_RDWR | os.O_NONBLOCK
-    fd = os.open(Path(scope) / "cpu.pressure", flags)
+    fd = os.open(Path("/proc/pressure/cpu"), flags)
     try:
         trigger = b"some 10000 500000\0"
         if os.write(fd, trigger) != len(trigger):
@@ -749,21 +749,41 @@ def _sched_delta(before, after):
 def _wait_flag(path, key, expected, deadline_ns):
     """Return (met_deadline, observed_at); a late matching read is not success."""
     with Path(path).open() as stream:
-        poller = select.poll()
-        poller.register(stream.fileno(), select.POLLPRI)
-        while True:
-            stream.seek(0)
-            values = key_values(stream.read())
-            now = time.perf_counter_ns()
-            if values.get(key) == int(expected):
-                return now <= deadline_ns, now
-            if now >= deadline_ns:
-                return False, now
-            events = poller.poll(max(1, math.ceil((deadline_ns - now) / 1_000_000)))
-            if not events:
-                continue
-            if any(flags & (select.POLLERR | select.POLLHUP | select.POLLNVAL) for _, flags in events):
-                raise OSError(f"unusable event descriptor {path}: {events}")
+        fd = stream.fileno()
+        poller = None
+        try:
+            poller = select.epoll()
+            poller.register(fd, select.EPOLLPRI | select.EPOLLERR | select.EPOLLHUP)
+        except OSError:
+            if poller is not None:
+                poller.close()
+                poller = None
+        try:
+            while True:
+                stream.seek(0)
+                values = key_values(stream.read())
+                now = time.perf_counter_ns()
+                if values.get(key) == int(expected):
+                    return now <= deadline_ns, now
+                if now >= deadline_ns:
+                    return False, now
+                remaining_ms = max(1, math.ceil((deadline_ns - now) / 1_000_000))
+                if poller is not None:
+                    try:
+                        poller.poll(remaining_ms)
+                    except InterruptedError:
+                        continue
+                    except OSError:
+                        # Some cgroupfs/kernel combinations reject epoll for
+                        # cgroup.events. Keep the diagnostic usable with an
+                        # explicitly bounded 1 ms readback fallback.
+                        poller.close()
+                        poller = None
+                else:
+                    time.sleep(min(.001, (deadline_ns - now) / 1_000_000_000))
+        finally:
+            if poller is not None:
+                poller.close()
 
 
 def _preflight_freeze(background):
