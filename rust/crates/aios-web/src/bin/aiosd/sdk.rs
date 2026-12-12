@@ -919,7 +919,6 @@ fn confirmed_usage_accepts_chat_completions_counts_and_rejects_conflicts() {
     assert_eq!(confirmed_model_usage(&bad_status), None);
 }
 
-#[cfg(test)]
 impl Services {
     fn execute(&self, info: SyscallExecInfo) -> SyscallOutcome {
         let body = self.pending.lock().remove(&info.id);
@@ -1131,6 +1130,7 @@ fn mono_ns() -> u64 {
         .min(u64::MAX as u128) as u64
 }
 
+#[cfg(test)]
 mod pycache_tests {
     use super::*;
 
