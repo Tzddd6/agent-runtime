@@ -1,19 +1,23 @@
 """Protocol invariants. No network or built binaries required."""
 import ast
+import contextlib
 import hashlib
+import http.client
 import io
 import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from order_judge import FILES, RESPONSE, SUMS, TREE, TRUSTED, judge, sha, unpack
-from order_ab import DEADLINE_NS, parse_daemon_env, write
+from order_ab import DEADLINE_NS, Telemetry, parse_daemon_env, pressure_totals, tree_pids, write
+import order_matrix
 from order_matrix import completed, hashes, paths, schedule
-from order_stats import cpu_metrics, percentile, status
+from order_stats import cpu_metrics, percentile, pressure_events, status
 
 
 def fixture_zip(extra=False, tamper=False):
@@ -128,6 +132,130 @@ class Protocol(unittest.TestCase):
         self.assertEqual(values["cpu_split.judge_children_ms_per_accepted"], 10.0)
         self.assertIsNone(values["cpu_split.model_service_ms_per_accepted"])
         self.assertIsNone(values["cpu_split.unattributed_ms_per_accepted"])
+
+    def test_cpu_metrics_do_not_reset_a_missing_observation_across_runs(self):
+        def meta(rusage):
+            return {"before": {"cpu_stat": {"usage_usec": 0}, "proc_cpu_ms": {"aiosd": 0.0, "model_service": 0.0},
+                               "rusage_ms": {"driver_self": 0.0, "judge_children": 0.0} if rusage else None},
+                    "after": {"cpu_stat": {"usage_usec": 2_000_000},
+                              "proc_cpu_ms": {"aiosd": 100.0, "model_service": 50.0},
+                              "rusage_ms": {"driver_self": 40.0, "judge_children": 60.0} if rusage else None}}
+        row = {"verified": True, "performance": {}, "artifact": {}}
+        runs = [{"meta": meta(rusage), "rows": [row]} for rusage in (False, True)]
+        values = cpu_metrics(runs)
+        # The cgroup total and both daemon processes were observed in both runs.
+        self.assertEqual(values["cpu_ms_per_accepted"], 2000.0)
+        self.assertEqual(values["cpu_split.aiosd_ms_per_accepted"], 100.0)
+        self.assertEqual(values["cpu_split.model_service_ms_per_accepted"], 50.0)
+        # The driver was observed in one of two runs: its sum would not cover the denominator.
+        for key in ("cpu_split.driver_self_ms_per_accepted", "cpu_split.judge_children_ms_per_accepted",
+                    "judge_worker_ms_per_accepted", "zip_worker_ms_per_accepted",
+                    "cpu_split.unattributed_ms_per_accepted"):
+            self.assertIsNone(values[key], key)
+
+    def test_cpu_metrics_report_each_component_on_its_own(self):
+        meta = {"before": {"cpu_stat": {"usage_usec": 0},
+                           "proc_cpu_ms": {"aiosd": 0.0, "model_service": 0.0},
+                           "rusage_ms": {"driver_self": 0.0, "judge_children": 0.0}},
+                "after": {"cpu_stat": {"usage_usec": 5_000_000},
+                          "proc_cpu_ms": {"aiosd": 1000.0, "model_service": 500.0},
+                          "rusage_ms": {"driver_self": 1000.0, "judge_children": 500.0}}}
+        receipt = {"verified": True, "performance": {"verify_worker_cpu": "usage_usec 500000\n"},
+                   "artifact": {"zip_worker_receipt": {"usage": {"cpu.stat": "usage_usec 500000\n"}}}}
+        values = cpu_metrics([{"meta": meta, "rows": [receipt, {"verified": False}]}])
+        self.assertEqual(values["cpu_ms_per_accepted"], 5000.0)
+        self.assertEqual(values["cpu_split.unattributed_ms_per_accepted"], 1000.0)
+        # A judge receipt missing on an accepted order hides the judge and the remainder only.
+        values = cpu_metrics([{"meta": meta, "rows": [dict(receipt, performance={})]}])
+        self.assertEqual(values["cpu_ms_per_accepted"], 5000.0)
+        self.assertEqual(values["zip_worker_ms_per_accepted"], 500.0)
+        self.assertEqual(values["cpu_split.aiosd_ms_per_accepted"], 1000.0)
+        self.assertIsNone(values["judge_worker_ms_per_accepted"])
+        self.assertIsNone(values["cpu_split.unattributed_ms_per_accepted"])
+        # A ZIP receipt missing on an accepted order likewise leaves the judge figure alone.
+        values = cpu_metrics([{"meta": meta, "rows": [dict(receipt, artifact={})]}])
+        self.assertEqual(values["judge_worker_ms_per_accepted"], 500.0)
+        self.assertIsNone(values["zip_worker_ms_per_accepted"])
+        # An explicit null is a missing observation, not a subtraction error.
+        values = cpu_metrics([{"meta": dict(meta, after=dict(meta["after"], cpu_stat={"usage_usec": None})),
+                               "rows": [receipt]}])
+        self.assertIsNone(values["cpu_ms_per_accepted"])
+        self.assertIsNone(values["cpu_split.unattributed_ms_per_accepted"])
+
+    def test_pressure_events_separate_root_and_subgroups(self):
+        root = {".:cpu.some": 10, ".:cpu.full": 5, "coordinator:memory.some": 1}
+        def run(before, after):
+            return {"meta": {"before": {"pressure_totals": before}, "after": {"pressure_totals": after}}}
+        # A subgroup created inside the interval stalled only inside the interval.
+        values = pressure_events([run(root, dict(root, **{".:cpu.some": 110, ".:cpu.full": 25,
+                                                       "coordinator:memory.some": 2,
+                                                       "attempts/job-1:cpu.some": 700}))])
+        self.assertEqual(values["psi_events"], {"cpu.some": 100, "cpu.full": 20})
+        self.assertEqual(values["psi_leaf_events"], {"memory.some": 1, "cpu.some": 700})
+        # A subgroup that was there before and is gone afterwards leaves its stall unknown.
+        values = pressure_events([run(dict(root, **{"attempts/warmup:cpu.some": 30}),
+                                      dict(root, **{".:cpu.some": 110, ".:cpu.full": 25,
+                                                    "coordinator:memory.some": 2}))])
+        self.assertEqual(values["psi_events"], {"cpu.some": 100, "cpu.full": 20})
+        self.assertIsNone(values["psi_leaf_events"])
+        # An unobserved run hides both, and no pressure files is no observation.
+        self.assertEqual(pressure_events([run(root, dict(root, **{".:cpu.some": 110})),
+                                          run(None, None)]),
+                         {"psi_events": None, "psi_leaf_events": None})
+        self.assertEqual(pressure_events([run({}, {})]), {"psi_events": None, "psi_leaf_events": None})
+
+    def test_tree_reads_visit_each_pid_and_pressure_file_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            group = Path(d)
+            (group / "cgroup.procs").write_text("1\n2\n")
+            (group / "cpu.pressure").write_text("some avg10=0.00 total=5\n")
+            (group / "coordinator").mkdir()
+            (group / "coordinator" / "cgroup.procs").write_text("2 3\n")
+            (group / "coordinator" / "cpu.pressure").write_text(
+                "some avg10=0.00 avg60=0.00 avg300=0.00 total=12\nfull avg10=0.00 total=7\n")
+            (group / "attempts" / "job-1").mkdir(parents=True)
+            (group / "attempts" / "job-1" / "cpu.pressure").write_text("some avg10=1.00 total=40\n")
+            (group / "attempts" / "job-1" / "memory.pressure").write_text("some avg10=0.00 total=3\n")
+            self.assertEqual(tree_pids(group), {"1", "2", "3"})
+            self.assertEqual(pressure_totals(group),
+                             {".:cpu.some": 5, "coordinator:cpu.some": 12, "coordinator:cpu.full": 7,
+                              "attempts/job-1:cpu.some": 40, "attempts/job-1:memory.some": 3})
+
+    def test_optional_telemetry_failure_is_recorded_not_raised(self):
+        def missing():
+            raise FileNotFoundError("gone")
+        def broken():
+            raise http.client.BadStatusLine("x")
+        def bug():
+            raise TypeError("programming error")
+        telemetry = Telemetry()
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "cgroup.procs").write_text("7\n")
+            self.assertEqual(telemetry("ok", tree_pids, Path(d)), {"7"})
+        self.assertEqual(telemetry.errors, {})
+        self.assertIsNone(telemetry("file", missing))
+        self.assertIsNone(telemetry("http", broken))
+        with self.assertRaises(TypeError):
+            telemetry("bug", bug)
+        self.assertEqual(sorted(telemetry.errors), ["file", "http"])
+        self.assertIn("FileNotFoundError", telemetry.errors["file"])
+
+    def test_formal_matrix_launches_with_an_empty_daemon_environment(self):
+        layout = dict(arms={"A": dict(binary="/a/aiosd", source="/a/src", disable=""),
+                            "B": dict(binary="/b/aiosd", source="/b/src", disable="")})
+        launched = []
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(order_matrix, "schedule", return_value=[(16, "measure", Path(d))]), \
+                mock.patch.object(order_matrix, "launch", side_effect=lambda args: launched.append(args)), \
+                mock.patch.object(order_matrix, "collect", return_value={"A": [], "B": []}):
+            with contextlib.redirect_stdout(io.StringIO()):
+                order_matrix.execute(Path(d), layout)
+        self.assertEqual([args.out.name[2] for args in launched], list("ABBA"))
+        for args in launched:
+            self.assertEqual(vars(args)["daemon_env"], {})
+            self.assertEqual(set(vars(args)), {"binary", "source", "width", "size", "disable",
+                                               "out", "daemon_env"})
+        self.assertEqual([str(args.binary) for args in launched], ["/a/aiosd"] + ["/b/aiosd"] * 2 + ["/a/aiosd"])
 
     def test_partial_attempt_never_replaces_completed_block(self):
         with tempfile.TemporaryDirectory() as d:

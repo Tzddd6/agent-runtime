@@ -39,8 +39,10 @@ EXPLANATION = {
     "cpu_split": "Per accepted order: judge worker and ZIP worker from receipts; aiosd, "
                  "model service, driver and external judge from before/after counters. "
                  "Missing observations are None, never zero; unattributed is the remainder.",
-    "psi_events": "Pressure total deltas across the measured interval. Observation only; "
-                  "no threshold or score is derived from them.",
+    "psi_events": "Stall totals of the arm's root cgroup across the measured interval; "
+                  "psi_leaf_events sums its subgroups, a subgroup present before the interval "
+                  "and gone after makes it None. Observation only; no threshold or score is "
+                  "derived from them.",
     "goodput": "On-time verified deliveries / seconds from first planned arrival to last observation.",
     "ci": "95% percentile bootstrap, 2000 resamples of entire paired ABBA blocks, fixed seed. "
           "Block estimates use both runs per arm. Tail quantiles by nearest rank. "
@@ -130,7 +132,8 @@ def execute(out, layout):
             print("Running", path, flush=True)
             arm = layout["arms"][label]
             launch(SimpleNamespace(binary=Path(arm["binary"]), source=Path(arm["source"]),
-                                   width=width, size=SIZE, disable=arm["disable"], out=path))
+                                   width=width, size=SIZE, disable=arm["disable"], out=path,
+                                   daemon_env={}))
         collect(folder, layout, width)
         write(folder / "complete.json", hashes(folder))
 

@@ -174,71 +174,98 @@ def _usage_usec(raw):
     return None
 
 
+def _number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 def _delta(before, after, key):
-    if not isinstance(before, dict) or not isinstance(after, dict) or key not in before or key not in after:
+    if not (isinstance(before, dict) and isinstance(after, dict)
+            and _number(before.get(key)) and _number(after.get(key))):
         return None
     return after[key] - before[key]
 
 
+CPU_KEYS = ("cpu_ms_per_accepted", "judge_worker_ms_per_accepted", "zip_worker_ms_per_accepted",
+            "cpu_split.aiosd_ms_per_accepted", "cpu_split.model_service_ms_per_accepted",
+            "cpu_split.driver_self_ms_per_accepted", "cpu_split.judge_children_ms_per_accepted",
+            "cpu_split.unattributed_ms_per_accepted")
+SPLIT_SOURCES = (("aiosd", "proc_cpu_ms"), ("model_service", "proc_cpu_ms"),
+                 ("driver_self", "rusage_ms"), ("judge_children", "rusage_ms"))
+
+
 def cpu_metrics(runs):
-    """Per-accepted-order CPU split. Missing observations stay None, never zero."""
+    """Per-accepted-order CPU split. Missing observations stay None, never zero.
+
+    A component observed in only some of the runs is None: its sum would cover
+    a different denominator. unattributed needs every component.
+    """
     rows = [row for run in runs for row in run["rows"]]
     accepted = sum(row["verified"] for row in rows)
     if not accepted:
-        return {key: None for key in (
-            "cpu_ms_per_accepted", "judge_worker_ms_per_accepted", "zip_worker_ms_per_accepted",
-            "cpu_split.aiosd_ms_per_accepted", "cpu_split.model_service_ms_per_accepted",
-            "cpu_split.driver_self_ms_per_accepted", "cpu_split.judge_children_ms_per_accepted",
-            "cpu_split.unattributed_ms_per_accepted")}
+        return dict.fromkeys(CPU_KEYS)
     total = judge = zip_worker = 0.0
-    complete = True
-    split = {key: 0.0 for key in ("aiosd", "model_service", "driver_self", "judge_children")}
-    split_seen = {key: True for key in split}
+    complete = dict.fromkeys(("total", "judge", "zip_worker", *(key for key, _ in SPLIT_SOURCES)), True)
+    split = dict.fromkeys((key for key, _ in SPLIT_SOURCES), 0.0)
     for run in runs:
-        before, after = run["meta"].get("before", {}), run["meta"].get("after", {})
+        before, after = run["meta"].get("before") or {}, run["meta"].get("after") or {}
         usage = _delta(before.get("cpu_stat"), after.get("cpu_stat"), "usage_usec")
-        if usage is None:
-            complete = False
-        else:
-            total += usage / 1000.0
-        for key in split:
-            value = _delta(before.get("proc_cpu_ms"), after.get("proc_cpu_ms"), key)
-            if value is None:
-                split_seen[key] = False
-            else:
-                split[key] += value
-        for key in ("driver_self", "judge_children"):
-            value = _delta(before.get("rusage_ms"), after.get("rusage_ms"), key)
-            if value is None:
-                split_seen[key] = False
-            else:
-                split[key] += value
-                split_seen[key] = True
+        total += (usage or 0) / 1000.0
+        complete["total"] &= usage is not None
+        for key, source in SPLIT_SOURCES:
+            value = _delta(before.get(source), after.get(source), key)
+            split[key] += value or 0.0
+            complete[key] &= value is not None
     for row in rows:
         if not row["verified"]:
             continue
         performance = row.get("performance") or {}
         worker = _usage_usec(performance.get("verify_worker_cpu"))
         receipt = ((row.get("artifact") or {}).get("zip_worker_receipt") or {})
-        zip_usage = _usage_usec((receipt.get("usage") or {}).get("cpu.stat"))
-        if worker is None or zip_usage is None:
-            complete = False
-        else:
-            judge += worker / 1000.0
-            zip_worker += zip_usage / 1000.0
-    for key in split:
-        if not split_seen[key]:
-            split[key] = None
-    known = [value for value in [judge, zip_worker, *split.values()] if value is not None]
-    unattributed = total - sum(known) if complete and all(value is not None for value in split.values()) else None
+        usage = _usage_usec((receipt.get("usage") or {}).get("cpu.stat"))
+        judge += (worker or 0) / 1000.0
+        zip_worker += (usage or 0) / 1000.0
+        complete["judge"] &= worker is not None
+        complete["zip_worker"] &= usage is not None
+
+    def per(value, ok):
+        return value / accepted if ok else None
+
     return {
-        "cpu_ms_per_accepted": total / accepted if complete else None,
-        "judge_worker_ms_per_accepted": judge / accepted if complete else None,
-        "zip_worker_ms_per_accepted": zip_worker / accepted if complete else None,
-        **{f"cpu_split.{key}_ms_per_accepted": (value / accepted if value is not None else None)
+        "cpu_ms_per_accepted": per(total, complete["total"]),
+        "judge_worker_ms_per_accepted": per(judge, complete["judge"]),
+        "zip_worker_ms_per_accepted": per(zip_worker, complete["zip_worker"]),
+        **{f"cpu_split.{key}_ms_per_accepted": per(value, complete[key])
            for key, value in split.items()},
-        "cpu_split.unattributed_ms_per_accepted": unattributed / accepted if unattributed is not None else None,
+        "cpu_split.unattributed_ms_per_accepted": per(
+            total - judge - zip_worker - sum(split.values()), all(complete.values())),
     }
+
+
+def pressure_events(runs):
+    """Stall totals in usec across the measured interval: the root cgroup, then its subgroups."""
+    totals = {"psi_events": {}, "psi_leaf_events": {}}
+    complete = dict.fromkeys(totals, True)
+    for run in runs:
+        before = (run["meta"].get("before") or {}).get("pressure_totals")
+        after = (run["meta"].get("after") or {}).get("pressure_totals")
+        if not (isinstance(before, dict) and isinstance(after, dict)):
+            complete = dict.fromkeys(totals, False)
+            continue
+        for path in set(before) | set(after):
+            name = "psi_events" if path.startswith(".:") else "psi_leaf_events"
+            if path not in after or not _number(after[path]):
+                delta = None
+            elif path in before:
+                delta = _delta(before, after, path)
+            else:
+                delta = after[path]  # a subgroup created inside the interval
+            if delta is None:
+                # Unobserved, or a subgroup that vanished: its stall inside the interval is unknown.
+                complete[name] = False
+            else:
+                resource = path.rpartition(":")[2]
+                totals[name][resource] = totals[name].get(resource, 0) + delta
+    return {name: totals[name] if complete[name] and totals[name] else None for name in totals}
 
 
 def summarize(runs):
@@ -287,14 +314,7 @@ def summarize(runs):
         "publication_receipts": sum("zip_publish_count" in (r.get("wal_recovery") or {}) for r in rows),
         "distributions": dist,
     }
-    result.update(cpu_metrics(runs))
-    psi = {}
-    for run in runs:
-        before = (run["meta"].get("before") or {}).get("pressure_totals") or {}
-        after = (run["meta"].get("after") or {}).get("pressure_totals") or {}
-        for key in sorted(set(before) | set(after)):
-            psi[key] = psi.get(key, 0) + (after.get(key, before.get(key)) - before.get(key, 0))
-    result["psi_events"] = psi or None
+    result.update(cpu_metrics(runs), pressure_events(runs))
     return result
 
 

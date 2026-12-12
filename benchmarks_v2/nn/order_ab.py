@@ -66,20 +66,44 @@ DAEMON_ENV_KEYS = ("AIOS_MAX_CONCURRENT_JOBS", "AIOS_ENGINEERING_TESTER_CPU_MILL
                    "AIOS_ENGINEERING_QUEUE_PER_TENANT", "AIOS_NN_DISABLE")
 
 
+class Telemetry:
+    """Optional reads outside the timed path. One that fails stays None and is recorded."""
+
+    def __init__(self):
+        self.errors = {}
+
+    def __call__(self, name, function, *args):
+        try:
+            return function(*args)
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            self.errors[name] = f"{type(exc).__name__}: {exc}"
+            return None
+
+
+def tree_pids(group):
+    """PIDs of every cgroup in the tree, once each, as strings."""
+    pids = set()
+    for procs in group.glob("**/cgroup.procs"):
+        try:
+            pids.update(procs.read_text().split())
+        except OSError:
+            continue  # a subgroup can go away between listing and reading
+    return pids
+
+
 def proc_cpu_ms(group):
     """CPU time of aiosd/model-service in this cgroup tree, outside the timed path."""
     tick = 1000.0 / os.sysconf("SC_CLK_TCK")
     result = {}
-    for procs in [group / "cgroup.procs", *group.glob("**/cgroup.procs")]:
-        for pid in procs.read_text().split():
-            try:
-                exe = os.path.basename(os.readlink(f"/proc/{pid}/exe"))
-                if exe not in ("aiosd", "aios-model-service"):
-                    continue
-                fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-                result[exe] = result.get(exe, 0.0) + (int(fields[11]) + int(fields[12])) * tick
-            except OSError:
+    for pid in tree_pids(group):
+        try:
+            exe = os.path.basename(os.readlink(f"/proc/{pid}/exe"))
+            if exe not in ("aiosd", "aios-model-service"):
                 continue
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            result[exe] = result.get(exe, 0.0) + (int(fields[11]) + int(fields[12])) * tick
+        except OSError:
+            continue
     return result
 
 
@@ -93,15 +117,20 @@ def rusage_ms():
 
 
 def pressure_totals(group):
+    """Stall totals in usec per cgroup, keyed `<relative path>:<resource>.<kind>`."""
     result = {}
-    for path in [group / "pressure", *group.glob("**/pressure")]:
-        for line in path.read_text().splitlines():
-            if line.startswith(("cpu ", "memory ", "io ")):
-                key, _, raw = line.partition(" ")
+    for directory in [group, *group.glob("**/")]:
+        for resource in ("cpu", "memory", "io"):
+            try:
+                lines = (directory / f"{resource}.pressure").read_text().splitlines()
+            except OSError:
+                continue  # not tracked here, or a subgroup that already went away
+            for line in lines:
+                kind, _, raw = line.partition(" ")
                 total = next((int(item.split("=")[1]) for item in raw.split()
                               if item.startswith("total=")), None)
                 if total is not None:
-                    result[f"{path.relative_to(group)}:{key}"] = total
+                    result[f"{directory.relative_to(group)}:{resource}.{kind}"] = total
     return result
 
 
@@ -297,13 +326,14 @@ def arm(args):
                   harness_sha256=harness_hashes(), daemon_env=args.daemon_env,
                   request=REQUEST, response_sha256=sha(ANSWER))
     write(args.out / "config.json", config)
+    telemetry = Telemetry()
     with server(args, attempts) as (port, csrf, watch):
         psi_before = status_psi(port)
         warm = order(port, csrf, -1, CLOCK(), args.out)
         write(args.out / "warmup.json", warm)
         check(warm["verified"], f"warmup failed: {warm.get('error', warm['outcome'])}")
         before = counters(group)
-        before.update(proc_cpu_ms=proc_cpu_ms(group), rusage_ms=rusage_ms(), pressure_totals=pressure_totals(group))  # NN-ORDER-TELEMETRY
+        before.update(proc_cpu_ms=telemetry("proc_cpu_ms", proc_cpu_ms, group), rusage_ms=telemetry("rusage_ms", rusage_ms), pressure_totals=telemetry("pressure_totals", pressure_totals, group))  # NN-ORDER-TELEMETRY
         rows = []
         with ThreadPoolExecutor(max_workers=args.width) as pool:
             started = CLOCK()
@@ -327,14 +357,15 @@ def arm(args):
                 record(args.out / "rows.jsonl", rows[-1])
         duration = (max(r["finished_ns"] for r in rows) - started) / 1e9
         after = counters(group)
-        after.update(proc_cpu_ms=proc_cpu_ms(group), rusage_ms=rusage_ms(), pressure_totals=pressure_totals(group), psi_preemption=status_psi(port))  # NN-ORDER-TELEMETRY
+        after.update(proc_cpu_ms=telemetry("proc_cpu_ms", proc_cpu_ms, group), rusage_ms=telemetry("rusage_ms", rusage_ms), pressure_totals=telemetry("pressure_totals", pressure_totals, group), psi_preemption=telemetry("psi_preemption", status_psi, port))  # NN-ORDER-TELEMETRY
         pss = tree_pss([group])
     summary = dict(total=len(rows), on_time=sum(r["on_time"] for r in rows),
                    strict=sum(r["strict"] for r in rows), duration_s=duration,
                    http_429=sum(r.get("http") == 429 for r in rows),
                    verified=sum(r["verified"] for r in rows), before=before, after=after,
                    tree_pss_after_drain=pss, psi_before=psi_before, post_stop=counters(group),
-                   leftovers=[p.name for p in attempts.iterdir() if p.is_dir()])
+                   leftovers=[p.name for p in attempts.iterdir() if p.is_dir()],
+                   telemetry_errors=telemetry.errors)
     write(args.out / "run.json", summary)
     print(json.dumps({k: v for k, v in summary.items() if not isinstance(v, dict)}))
 
