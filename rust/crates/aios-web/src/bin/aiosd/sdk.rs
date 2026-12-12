@@ -920,196 +920,6 @@ fn confirmed_usage_accepts_chat_completions_counts_and_rejects_conflicts() {
 }
 
 #[cfg(test)]
-mod pycache_tests {
-    use super::*;
-
-    fn fixture(root: &Path) {
-        fs::create_dir_all(root.join("aios/tool")).expect("fixture directories");
-        fs::write(root.join("aios/__init__.py"), "VALUE = 1\n").expect("fixture source");
-        fs::write(root.join("aios/tool/engineering.py"), "VALUE = 2\n").expect("fixture source");
-    }
-
-    #[test]
-    fn cache_directory_is_per_data_dir_and_outside_source() {
-        let temporary = tempfile::tempdir().expect("tempdir");
-        let data = temporary.path().join("data");
-        let source = temporary.path().join("source");
-        fixture(&source);
-        let cache = pycache_directory(&data, &source).expect("cache path");
-        assert_eq!(cache, data.join(PYCACHE_DIR_NAME));
-        assert!(!cache.starts_with(&source));
-
-        let nested_data = source.join("data");
-        assert!(pycache_directory(&nested_data, &source).is_err());
-    }
-
-    #[test]
-    fn d5_skips_precompile_and_records_status() {
-        let temporary = tempfile::tempdir().expect("tempdir");
-        let data = temporary.path().join("data");
-        let source = temporary.path().join("source");
-        fixture(&source);
-        assert!(prepare_python_pycache_inner(&data, Path::new("python3"), &source, true).is_none());
-        assert!(!data.join(PYCACHE_DIR_NAME).exists());
-        let status: Value =
-            serde_json::from_slice(&fs::read(data.join(PYCACHE_STATUS_NAME)).expect("status"))
-                .expect("status json");
-        assert_eq!(status["enabled"], false);
-        assert_eq!(status["reason"], "D5");
-    }
-
-    #[test]
-    fn precompile_failure_is_non_fatal_and_disables_cache() {
-        let temporary = tempfile::tempdir().expect("tempdir");
-        let data = temporary.path().join("data");
-        let source = temporary.path().join("source");
-        fixture(&source);
-        let missing_python = temporary.path().join("missing-python");
-        assert!(prepare_python_pycache_inner(&data, &missing_python, &source, false).is_none());
-        assert!(!data.join(PYCACHE_DIR_NAME).exists());
-        let status: Value =
-            serde_json::from_slice(&fs::read(data.join(PYCACHE_STATUS_NAME)).expect("status"))
-                .expect("status json");
-        assert_eq!(status["enabled"], false);
-        assert_eq!(status["reason"], "precompile_failed");
-    }
-
-    #[test]
-    fn precompile_command_uses_only_the_minimal_environment() {
-        let temporary = tempfile::tempdir().expect("tempdir");
-        let source = temporary.path().join("source");
-        let cache = temporary.path().join("data").join(PYCACHE_DIR_NAME);
-        fixture(&source);
-        let command = precompile_command(Path::new("python3"), &source, &cache);
-        let environment: std::collections::BTreeMap<OsString, OsString> = command
-            .get_envs()
-            .filter_map(|(key, value)| value.map(|value| (key.to_owned(), value.to_owned())))
-            .collect();
-        #[cfg(unix)]
-        assert_eq!(environment.len(), 4);
-        #[cfg(windows)]
-        assert!((4..=5).contains(&environment.len()));
-        for key in [
-            "PATH",
-            "LANG",
-            "PYTHONDONTWRITEBYTECODE",
-            "PYTHONPYCACHEPREFIX",
-        ] {
-            assert!(environment.contains_key(OsString::from(key).as_os_str()));
-        }
-        for key in [
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-            "SSH_AUTH_SOCK",
-            "OPENAI_API_KEY",
-            "DEEPSEEK_API_KEY",
-            "PYTHONPATH",
-        ] {
-            assert!(!environment.contains_key(OsString::from(key).as_os_str()));
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn reset_private_pycache_sets_0700_and_removes_stale_files() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let temporary = tempfile::tempdir().expect("tempdir");
-        let cache = temporary.path().join(PYCACHE_DIR_NAME);
-        reset_private_pycache(&cache).expect("create cache");
-        fs::write(cache.join("stale.pyc"), b"stale").expect("stale cache");
-        reset_private_pycache(&cache).expect("reset cache");
-        let metadata = fs::metadata(&cache).expect("cache metadata");
-        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
-        assert_eq!(fs::read_dir(&cache).expect("cache entries").count(), 0);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn reset_private_pycache_rejects_symlink_without_touching_target() {
-        let temporary = tempfile::tempdir().expect("tempdir");
-        let outside = temporary.path().join("outside");
-        fs::create_dir(&outside).expect("outside directory");
-        fs::write(outside.join("keep"), b"keep").expect("outside file");
-        let cache = temporary.path().join(PYCACHE_DIR_NAME);
-        std::os::unix::fs::symlink(&outside, &cache).expect("cache symlink");
-        assert!(reset_private_pycache(&cache).is_err());
-        assert_eq!(
-            fs::read(outside.join("keep")).expect("outside file"),
-            b"keep".to_vec()
-        );
-    }
-
-    #[test]
-    fn precompile_stdout_requires_typed_object_and_cache_invariants() {
-        let valid = json!({
-            "source_files": 2,
-            "source_bytes": 20,
-            "pyc_files": 2,
-            "pyc_bytes": 400,
-            "peak_written_bytes": 400,
-            "force_rebuild": true,
-        });
-        assert!(validate_precompile_stdout(valid.to_string().as_bytes()).is_ok());
-        for invalid in [
-            b"[]".to_vec(),
-            b"null".to_vec(),
-            b"{}".to_vec(),
-            br#"{"source_files":"2","source_bytes":20,"pyc_files":2,"pyc_bytes":400,"peak_written_bytes":400,"force_rebuild":true}"#.to_vec(),
-            br#"{"source_files":2,"source_bytes":20,"pyc_files":2,"pyc_bytes":400,"peak_written_bytes":401,"force_rebuild":true}"#.to_vec(),
-            br#"{"source_files":2,"source_bytes":20,"pyc_files":2,"pyc_bytes":400,"peak_written_bytes":400,"force_rebuild":false}"#.to_vec(),
-        ] {
-            assert!(validate_precompile_stdout(&invalid).is_err());
-        }
-    }
-
-    #[test]
-    fn successful_precompile_reports_peak_and_private_cache() {
-        let temporary = tempfile::tempdir().expect("tempdir");
-        let source = temporary.path().join("source");
-        let cache = temporary.path().join("data").join(PYCACHE_DIR_NAME);
-        fixture(&source);
-        reset_private_pycache(&cache).expect("create cache");
-        let python = env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
-        let stats = precompile_python_sources(Path::new(&python), &source, &cache)
-            .expect("precompile fixtures");
-        assert_eq!(stats["source_files"], 2);
-        assert_eq!(stats["pyc_files"], 2);
-        assert_eq!(stats["pyc_bytes"], stats["peak_written_bytes"]);
-        assert!(stats["peak_written_bytes"]
-            .as_u64()
-            .is_some_and(|value| value <= PYCACHE_MAX_BYTES));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::metadata(&cache)
-                    .expect("cache metadata")
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o700
-            );
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn precompile_timeout_kills_the_child_process_group() {
-        use std::os::unix::process::CommandExt;
-
-        let mut command = Command::new("/bin/sh");
-        command.args(["-c", "sleep 30 & wait"]);
-        command.process_group(0);
-        let began = Instant::now();
-        let error = run_command_with_timeout(command, Duration::from_millis(50))
-            .expect_err("timeout expected");
-        assert!(error.to_string().contains("timed out"));
-        assert!(began.elapsed() < Duration::from_secs(2));
-    }
-}
-
 impl Services {
     fn execute(&self, info: SyscallExecInfo) -> SyscallOutcome {
         let body = self.pending.lock().remove(&info.id);
@@ -1319,4 +1129,194 @@ fn mono_ns() -> u64 {
         .elapsed()
         .as_nanos()
         .min(u64::MAX as u128) as u64
+}
+
+mod pycache_tests {
+    use super::*;
+
+    fn fixture(root: &Path) {
+        fs::create_dir_all(root.join("aios/tool")).expect("fixture directories");
+        fs::write(root.join("aios/__init__.py"), "VALUE = 1\n").expect("fixture source");
+        fs::write(root.join("aios/tool/engineering.py"), "VALUE = 2\n").expect("fixture source");
+    }
+
+    #[test]
+    fn cache_directory_is_per_data_dir_and_outside_source() {
+        let temporary = tempfile::tempdir().expect("tempdir");
+        let data = temporary.path().join("data");
+        let source = temporary.path().join("source");
+        fixture(&source);
+        let cache = pycache_directory(&data, &source).expect("cache path");
+        assert_eq!(cache, data.join(PYCACHE_DIR_NAME));
+        assert!(!cache.starts_with(&source));
+
+        let nested_data = source.join("data");
+        assert!(pycache_directory(&nested_data, &source).is_err());
+    }
+
+    #[test]
+    fn d5_skips_precompile_and_records_status() {
+        let temporary = tempfile::tempdir().expect("tempdir");
+        let data = temporary.path().join("data");
+        let source = temporary.path().join("source");
+        fixture(&source);
+        assert!(prepare_python_pycache_inner(&data, Path::new("python3"), &source, true).is_none());
+        assert!(!data.join(PYCACHE_DIR_NAME).exists());
+        let status: Value =
+            serde_json::from_slice(&fs::read(data.join(PYCACHE_STATUS_NAME)).expect("status"))
+                .expect("status json");
+        assert_eq!(status["enabled"], false);
+        assert_eq!(status["reason"], "D5");
+    }
+
+    #[test]
+    fn precompile_failure_is_non_fatal_and_disables_cache() {
+        let temporary = tempfile::tempdir().expect("tempdir");
+        let data = temporary.path().join("data");
+        let source = temporary.path().join("source");
+        fixture(&source);
+        let missing_python = temporary.path().join("missing-python");
+        assert!(prepare_python_pycache_inner(&data, &missing_python, &source, false).is_none());
+        assert!(!data.join(PYCACHE_DIR_NAME).exists());
+        let status: Value =
+            serde_json::from_slice(&fs::read(data.join(PYCACHE_STATUS_NAME)).expect("status"))
+                .expect("status json");
+        assert_eq!(status["enabled"], false);
+        assert_eq!(status["reason"], "precompile_failed");
+    }
+
+    #[test]
+    fn precompile_command_uses_only_the_minimal_environment() {
+        let temporary = tempfile::tempdir().expect("tempdir");
+        let source = temporary.path().join("source");
+        let cache = temporary.path().join("data").join(PYCACHE_DIR_NAME);
+        fixture(&source);
+        let command = precompile_command(Path::new("python3"), &source, &cache);
+        let environment: std::collections::BTreeMap<OsString, OsString> = command
+            .get_envs()
+            .filter_map(|(key, value)| value.map(|value| (key.to_owned(), value.to_owned())))
+            .collect();
+        #[cfg(unix)]
+        assert_eq!(environment.len(), 4);
+        #[cfg(windows)]
+        assert!((4..=5).contains(&environment.len()));
+        for key in [
+            "PATH",
+            "LANG",
+            "PYTHONDONTWRITEBYTECODE",
+            "PYTHONPYCACHEPREFIX",
+        ] {
+            assert!(environment.contains_key(OsString::from(key).as_os_str()));
+        }
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "SSH_AUTH_SOCK",
+            "OPENAI_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "PYTHONPATH",
+        ] {
+            assert!(!environment.contains_key(OsString::from(key).as_os_str()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reset_private_pycache_sets_0700_and_removes_stale_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temporary = tempfile::tempdir().expect("tempdir");
+        let cache = temporary.path().join(PYCACHE_DIR_NAME);
+        reset_private_pycache(&cache).expect("create cache");
+        fs::write(cache.join("stale.pyc"), b"stale").expect("stale cache");
+        reset_private_pycache(&cache).expect("reset cache");
+        let metadata = fs::metadata(&cache).expect("cache metadata");
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::read_dir(&cache).expect("cache entries").count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reset_private_pycache_rejects_symlink_without_touching_target() {
+        let temporary = tempfile::tempdir().expect("tempdir");
+        let outside = temporary.path().join("outside");
+        fs::create_dir(&outside).expect("outside directory");
+        fs::write(outside.join("keep"), b"keep").expect("outside file");
+        let cache = temporary.path().join(PYCACHE_DIR_NAME);
+        std::os::unix::fs::symlink(&outside, &cache).expect("cache symlink");
+        assert!(reset_private_pycache(&cache).is_err());
+        assert_eq!(
+            fs::read(outside.join("keep")).expect("outside file"),
+            b"keep".to_vec()
+        );
+    }
+
+    #[test]
+    fn precompile_stdout_requires_typed_object_and_cache_invariants() {
+        let valid = json!({
+            "source_files": 2,
+            "source_bytes": 20,
+            "pyc_files": 2,
+            "pyc_bytes": 400,
+            "peak_written_bytes": 400,
+            "force_rebuild": true,
+        });
+        assert!(validate_precompile_stdout(valid.to_string().as_bytes()).is_ok());
+        for invalid in [
+            b"[]".to_vec(),
+            b"null".to_vec(),
+            b"{}".to_vec(),
+            br#"{"source_files":"2","source_bytes":20,"pyc_files":2,"pyc_bytes":400,"peak_written_bytes":400,"force_rebuild":true}"#.to_vec(),
+            br#"{"source_files":2,"source_bytes":20,"pyc_files":2,"pyc_bytes":400,"peak_written_bytes":401,"force_rebuild":true}"#.to_vec(),
+            br#"{"source_files":2,"source_bytes":20,"pyc_files":2,"pyc_bytes":400,"peak_written_bytes":400,"force_rebuild":false}"#.to_vec(),
+        ] {
+            assert!(validate_precompile_stdout(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn successful_precompile_reports_peak_and_private_cache() {
+        let temporary = tempfile::tempdir().expect("tempdir");
+        let source = temporary.path().join("source");
+        let cache = temporary.path().join("data").join(PYCACHE_DIR_NAME);
+        fixture(&source);
+        reset_private_pycache(&cache).expect("create cache");
+        let python = env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+        let stats = precompile_python_sources(Path::new(&python), &source, &cache)
+            .expect("precompile fixtures");
+        assert_eq!(stats["source_files"], 2);
+        assert_eq!(stats["pyc_files"], 2);
+        assert_eq!(stats["pyc_bytes"], stats["peak_written_bytes"]);
+        assert!(stats["peak_written_bytes"]
+            .as_u64()
+            .is_some_and(|value| value <= PYCACHE_MAX_BYTES));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&cache)
+                    .expect("cache metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn precompile_timeout_kills_the_child_process_group() {
+        use std::os::unix::process::CommandExt;
+
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 30 & wait"]);
+        command.process_group(0);
+        let began = Instant::now();
+        let error = run_command_with_timeout(command, Duration::from_millis(50))
+            .expect_err("timeout expected");
+        assert!(error.to_string().contains("timed out"));
+        assert!(began.elapsed() < Duration::from_secs(2));
+    }
 }
