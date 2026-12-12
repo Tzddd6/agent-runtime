@@ -53,6 +53,21 @@ verify() {
         cmp "$dest/bin/$f" "$target/release/$f"
     done
 }
+# The harness, judges and helper modules are part of the frozen input.
+if [[ $mode != baseline && $mode != candidate && $mode != help ]]; then
+    test -s "$D/frozen/$label/commit"
+    if [[ "$root" != "$src" ]]; then
+        (cd "$src"; sha256sum -c --quiet ../source.sha256)
+        for relative in benchmarks_v2/nn tools/nn; do
+            diff -qr --exclude=__pycache__ "$root/$relative" "$src/$relative" || exit 1
+        done
+        if [[ $mode != accept ]]; then
+            cd "$src"
+            root="$src"
+            h="$root/benchmarks_v2/nn"
+        fi
+    fi
+fi
 case "$mode" in
     baseline|candidate)
         if [[ $mode == baseline ]]; then
@@ -90,6 +105,18 @@ case "$mode" in
         artifacts "$target/release" "$D/frozen/$label/artifacts"
         (cd "$D/frozen/$label"; sha256sum bin/* > binaries.sha256)
         verify
+        ;;
+    demo|recovery)
+        verify
+        if [[ $mode == recovery ]]; then
+            dest=$(mktemp -d "$D/diagnostic/recovery-$label.XXXXXX")
+            echo "$dest"
+            bash "$root/tools/nn/recovery.sh" "$src" "$D/frozen/$label/artifacts" "$dest"
+        else
+            (label=baseline; src="$D/frozen/baseline/src"; target="$D/build/baseline"; verify)
+            dest=$(mktemp -d "$D/diagnostic/demo-$label.XXXXXX")
+            bash "$src/benchmarks_v2/nn/demo.sh" "$dest/data" "$D/frozen/$label/artifacts" "$D/frozen/baseline/artifacts" "$D/frozen/baseline/src"
+        fi
         ;;
     orders|resume)
         verify
@@ -169,6 +196,7 @@ case "$mode" in
         printf '%s\n' "$acc" > "$D/formal/accepted-$label"
         ;;
     system|diagnostic-system)
+        verify
         # Root's isolated Docker socket is needed for B1, no host network.
         image=python@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
         test "$(docker image inspect --format '{{.Id}}' "$image")" = "${image#*@}"
@@ -182,7 +210,7 @@ case "$mode" in
             args=(--artifacts "$D/frozen/$label/artifacts")
         fi
         mkdir -p "$output/scratch"
-        systemd-run --user --quiet --collect --wait --pipe -p Delegate=yes --working-directory="$src" \
+        systemd-run --user --quiet --collect --wait --pipe -p Delegate=yes -p PrivateNetwork=yes --working-directory="$src" \
             --setenv="PATH=$PATH" --setenv="DOCKER_HOST=$DOCKER_HOST" --setenv=RAY_USAGE_STATS_ENABLED=0 \
             --setenv=PYTHONDONTWRITEBYTECODE=1 "$bench" -B "$src/benchmarks_v2/run_all.py" \
             --v3 --source "$src" --tag "$tag" --output-root "$output" --scratch "$output/scratch" \
@@ -193,6 +221,6 @@ case "$mode" in
         "$bench" -B "$h/report.py" --root "$D" --label "$label"
         ;;
     *)
-        echo "source /var/tmp/nn-bcae/env, then $0 {baseline|candidate LABEL|paired LABEL|orders LABEL|resume LABEL|probe LABEL [--disable B7 --track B4]|single LABEL|ablate LABEL B1|scale LABEL|matrix LABEL jobs|matrix LABEL dag|accept LABEL|system LABEL|diagnostic-system LABEL|report LABEL}"
+        echo "source /var/tmp/nn-bcae/env, then $0 {baseline|candidate LABEL|paired LABEL|orders LABEL|resume LABEL|probe LABEL [--disable B7 --track B4]|single LABEL|ablate LABEL B1|scale LABEL|matrix LABEL jobs|matrix LABEL dag|accept LABEL|system LABEL|diagnostic-system LABEL|report LABEL|demo LABEL|recovery LABEL}"
         ;;
 esac

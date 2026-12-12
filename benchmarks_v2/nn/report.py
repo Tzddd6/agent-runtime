@@ -32,7 +32,7 @@ def q95(xs):
 def canvas(index, title, subtitle, *, wide=False):
     fig = plt.figure(figsize=(12, 6.75), facecolor=BG)
     fig.text(.066, .913, f"AGENT RUNTIME    /    NN    /    {index:02d}", color=TEAL, weight="bold", size=11)
-    fig.text(.937, .913, scope if index <= 3 else "ISOLATED DIAGNOSTIC", color=GRAY,
+    fig.text(.937, .913, scope if index <= 3 else scale_scope if index == 7 else "ISOLATED DIAGNOSTIC", color=GRAY,
              ha="right", size=10, weight="bold")
     fig.text(.066, .806, title, size=24, weight="bold")
     fig.text(.066, .75, subtitle, size=12, color=GRAY)
@@ -47,7 +47,7 @@ def canvas(index, title, subtitle, *, wide=False):
 def save(fig, name, note, legend=True):
     if legend:
         for i, (arm, color) in enumerate(zip(ARMS, COLORS)):
-            fig.text(.68 + i * .132, .69, "■  " + arm.title(), color=color, weight="bold", size=11)
+            fig.text(.385 + i * .132, .913, "■  " + arm.title(), color=color, weight="bold", size=11)
     fig.text(.066, .062, note, size=10, color=GRAY)
     for ext in ["svg", "png"]:
         fig.savefig(out / f"{name}.{ext}", dpi=160)
@@ -121,16 +121,19 @@ def isolated_panels():
     grouped(axes[1], ["8 deliveries"], metric("ipc_wire_bytes", 1), "IPC control + payload (bytes)", integer=True)
     save(fig, "05-shared-memory", "PSS is measured while mappings remain live. Control bytes are separated from the 64 MiB logical payload.")
     fig, axes = canvas(6, "Healthy branches after a fault",
-                       "The two panels count completed healthy branches and duplicated effects separately.")
+                       "Each run has eight healthy branches. F5 also measures duplicate external effects after process loss.")
     faults = [f"F{i}" for i in range(1,6)]
-    for ax, key, title in zip(axes, ["healthy_branches_completed","duplicate_effects"],
-                              ["Healthy branches out of 8", "Duplicate effects"]):
+    for ax, key, title in zip(axes, ["healthy_branches_completed","latency_ns"],
+                              ["Healthy branches out of 8", "Fault trial duration (ms)"]):
         values = []
         for rows in runs:
-            mapped = {r["parameters"]["fault"]:r[key] for r in rows if r["track"]=="B3" and r["status"]=="measured"}
+            mapped = {r["parameters"]["fault"]: r[key] / (1e6 if key == "latency_ns" else 1)
+                      for r in rows if r["track"]=="B3" and r["status"]=="measured"}
             values.append([mapped.get(f) for f in faults])
         grouped(ax, faults, values, title, integer=True)
-    save(fig, "06-recovery", "F1–F5 use the repository fault matrix. Process restart, verified work reuse and publication have separate receipts.")
+    duplicates = [next((r["duplicate_effects"] for r in rows if r["track"]=="B3" and
+                        r["parameters"]["fault"]=="F5" and "duplicate_effects" in r), "n/a") for rows in runs]
+    save(fig, "06-recovery", f"F5 duplicate effects   /   baseline {duplicates[0]}   ·   candidate {duplicates[1]}.   ZIP publication is checked independently.")
     fig, axes = canvas(7, "Scheduling and storage at scale",
                        "Execution includes result validation. Storage measures 48 saves across 16 order lifecycles.")
     for ax, kind, sizes, title in [(axes[0], "dag", [100,1000,10000], "DAG elapsed time (ms)"),
@@ -138,6 +141,10 @@ def isolated_panels():
         for i, arm in enumerate(ARMS):
             vals = []
             for size in sizes:
+                if len(scales) == 2:
+                    key = "elapsed_us" if kind == "dag" else "median_save_us"
+                    vals.append(scales[kind][str(size)][key]["mean"][arm] / 1000)
+                    continue
                 p = paired/arm/kind/f"{size}.json"
                 if not p.is_file():
                     vals.append(None)
@@ -180,7 +187,7 @@ def isolated_panels():
 
 
 def main():
-    global out, paired, runs, orders, scope, metrics
+    global out, paired, runs, orders, scope, metrics, scales, scale_scope
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", type=Path, required=True)
     ap.add_argument("--label", required=True)
@@ -199,9 +206,17 @@ def main():
         orders = {w:{a:read(paired/a/"orders"/w/"summary.json")["summary"] for a in ARMS} for w in ("16","32")}
         scope = "SINGLE RUN    /    DIAGNOSTIC"
     runs = [[json.loads(line) for line in (paired/a/"runs.jsonl").read_text().splitlines()] for a in ARMS]
+    scales = {}
+    for name in ("jobs", "dag"):
+        path = args.root / "formal" / (name + "-" + args.label) / "summary.json"
+        if path.is_file():
+            data = read(path)
+            if data["status"] == "measured" and data["measured_blocks"] >= 10:
+                scales[name] = data["results"]
+    scale_scope = "SCALE ABBA    /    10+ BLOCKS" if len(scales) == 2 else "ISOLATED DIAGNOSTIC"
     order_panels()
     isolated_panels()
-    (out/"data.json").write_text(json.dumps({"order_scope":scope,"orders":orders,"diagnostic":metrics},indent=2,allow_nan=False)+"\n")
+    (out/"data.json").write_text(json.dumps({"order_scope":scope,"orders":orders,"scale_scope":scale_scope,"diagnostic":metrics},indent=2,allow_nan=False)+"\n")
     print(out)
 
 

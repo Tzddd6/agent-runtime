@@ -183,7 +183,7 @@ def sample(root, run_id, track, parameter, arm, args):
         environment["AIOS_NN_DISABLE"] = ",".join(args.disabled)
     environment.update(
         OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", PYTHONHASHSEED="0", PYTHONNOUSERSITE="1",
-        AIOS_BENCH_SAMPLE=run_id, AIOS_BENCH_SOURCE=str(args.source), AIOS_BENCH_CONTEXT=args.context_transport,
+        RAY_USAGE_STATS_ENABLED="0", AIOS_BENCH_SAMPLE=run_id, AIOS_BENCH_SOURCE=str(args.source), AIOS_BENCH_CONTEXT=args.context_transport,
         AIOS_BENCH_V0_COMPAT="1" if args.v0_compat else "0",
         AIOS_BENCH_V3="1" if args.v3 else "0",
     )
