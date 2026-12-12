@@ -200,7 +200,7 @@ fn nn_disabled(token: &str) -> bool {
 
 fn write_pycache_status(data: &Path, status: &Value) {
     if let Err(error) = fs::create_dir_all(data) {
-        tracing::warn!(%error, "could not create Python bytecode cache status directory");
+        eprintln!("could not create Python bytecode cache status directory: {error}");
         return;
     }
     let destination = data.join(PYCACHE_STATUS_NAME);
@@ -210,7 +210,7 @@ fn write_pycache_status(data: &Path, status: &Value) {
         .and_then(|encoded| fs::write(&temporary, encoded))
         .and_then(|()| fs::rename(&temporary, &destination));
     if let Err(error) = result {
-        tracing::warn!(%error, "could not record Python bytecode cache status");
+        eprintln!("could not record Python bytecode cache status: {error}");
     }
 }
 
@@ -294,15 +294,15 @@ fn terminate_precompile_child(child: &mut Child) {
     {
         use rustix::process::{kill_process_group, Pid, Signal};
         if let Err(error) = kill_process_group(Pid::from_child(child), Signal::KILL) {
-            tracing::warn!(%error, "could not kill Python precompile process group");
+            eprintln!("could not kill Python precompile process group: {error}");
             if let Err(error) = child.kill() {
-                tracing::warn!(%error, "could not kill Python precompile child");
+                eprintln!("could not kill Python precompile child: {error}");
             }
         }
     }
     #[cfg(not(target_os = "linux"))]
     if let Err(error) = child.kill() {
-        tracing::warn!(%error, "could not kill Python precompile child");
+        eprintln!("could not kill Python precompile child: {error}");
     }
 }
 
@@ -311,11 +311,11 @@ fn run_command_with_timeout(
     timeout: Duration,
 ) -> Result<Output, Box<dyn Error>> {
     let mut child = command.spawn()?;
-    let stdout = child
+    let mut stdout = child
         .stdout
         .take()
         .ok_or_else(|| io::Error::other("Python precompile stdout pipe is missing"))?;
-    let stderr = child
+    let mut stderr = child
         .stderr
         .take()
         .ok_or_else(|| io::Error::other("Python precompile stderr pipe is missing"))?;
@@ -483,7 +483,7 @@ fn prepare_python_pycache_inner(
             status["error"] = json!(error.to_string());
             status["elapsed_ms"] = json!(began.elapsed().as_millis());
             write_pycache_status(data, &status);
-            tracing::warn!(%error, "Python bytecode precompile failed; continuing without O2");
+            eprintln!("Python bytecode precompile failed; continuing without O2: {error}");
             None
         }
     }
