@@ -314,7 +314,8 @@ def summarize(runs):
         "publication_receipts": sum("zip_publish_count" in (r.get("wal_recovery") or {}) for r in rows),
         "distributions": dist,
     }
-    result.update(cpu_metrics(runs), pressure_events(runs))
+    result.update(cpu_metrics(runs))
+    result.update(pressure_events(runs))
     return result
 
 

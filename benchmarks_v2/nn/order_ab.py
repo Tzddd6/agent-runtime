@@ -91,6 +91,19 @@ def tree_pids(group):
     return pids
 
 
+def process_inventory(group):
+    """Executable identity of every process in the tree, including unreadable ones."""
+    result = []
+    for pid in sorted(tree_pids(group), key=int):
+        row = {"pid": int(pid)}
+        try:
+            row["exe"] = os.path.basename(os.readlink(f"/proc/{pid}/exe"))
+        except OSError as exc:
+            row["exe_error"] = f"{type(exc).__name__}: {exc}"
+        result.append(row)
+    return result
+
+
 def proc_cpu_ms(group):
     """CPU time of aiosd/model-service in this cgroup tree, outside the timed path."""
     tick = 1000.0 / os.sysconf("SC_CLK_TCK")
@@ -333,7 +346,7 @@ def arm(args):
         write(args.out / "warmup.json", warm)
         check(warm["verified"], f"warmup failed: {warm.get('error', warm['outcome'])}")
         before = counters(group)
-        before.update(proc_cpu_ms=telemetry("proc_cpu_ms", proc_cpu_ms, group), rusage_ms=telemetry("rusage_ms", rusage_ms), pressure_totals=telemetry("pressure_totals", pressure_totals, group))  # NN-ORDER-TELEMETRY
+        before.update(proc_cpu_ms=telemetry("proc_cpu_ms", proc_cpu_ms, group), process_inventory=telemetry("process_inventory", process_inventory, group), rusage_ms=telemetry("rusage_ms", rusage_ms), pressure_totals=telemetry("pressure_totals", pressure_totals, group))  # NN-ORDER-TELEMETRY
         rows = []
         with ThreadPoolExecutor(max_workers=args.width) as pool:
             started = CLOCK()
@@ -357,7 +370,7 @@ def arm(args):
                 record(args.out / "rows.jsonl", rows[-1])
         duration = (max(r["finished_ns"] for r in rows) - started) / 1e9
         after = counters(group)
-        after.update(proc_cpu_ms=telemetry("proc_cpu_ms", proc_cpu_ms, group), rusage_ms=telemetry("rusage_ms", rusage_ms), pressure_totals=telemetry("pressure_totals", pressure_totals, group), psi_preemption=telemetry("psi_preemption", status_psi, port))  # NN-ORDER-TELEMETRY
+        after.update(proc_cpu_ms=telemetry("proc_cpu_ms", proc_cpu_ms, group), process_inventory=telemetry("process_inventory", process_inventory, group), rusage_ms=telemetry("rusage_ms", rusage_ms), pressure_totals=telemetry("pressure_totals", pressure_totals, group), psi_preemption=telemetry("psi_preemption", status_psi, port))  # NN-ORDER-TELEMETRY
         pss = tree_pss([group])
     summary = dict(total=len(rows), on_time=sum(r["on_time"] for r in rows),
                    strict=sum(r["strict"] for r in rows), duration_s=duration,

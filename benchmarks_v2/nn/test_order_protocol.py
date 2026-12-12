@@ -17,7 +17,7 @@ from order_judge import FILES, RESPONSE, SUMS, TREE, TRUSTED, judge, sha, unpack
 from order_ab import DEADLINE_NS, Telemetry, parse_daemon_env, pressure_totals, tree_pids, write
 import order_matrix
 from order_matrix import completed, hashes, paths, schedule
-from order_stats import cpu_metrics, percentile, pressure_events, status
+from order_stats import cpu_metrics, percentile, pressure_events, status, summarize
 
 
 def fixture_zip(extra=False, tamper=False):
@@ -256,6 +256,33 @@ class Protocol(unittest.TestCase):
             self.assertEqual(set(vars(args)), {"binary", "source", "width", "size", "disable",
                                                "out", "daemon_env"})
         self.assertEqual([str(args.binary) for args in launched], ["/a/aiosd"] + ["/b/aiosd"] * 2 + ["/a/aiosd"])
+
+    def test_summarize_merges_cpu_and_pressure_metrics(self):
+        meta = {
+            "duration_s": 1.0,
+            "before": {"cpu_stat": {"usage_usec": 0},
+                       "proc_cpu_ms": {"aiosd": 0.0, "model_service": 0.0},
+                       "rusage_ms": {"driver_self": 0.0, "judge_children": 0.0},
+                       "pressure_totals": {".:cpu.some": 0}},
+            "after": {"cpu_stat": {"usage_usec": 1_000_000},
+                      "proc_cpu_ms": {"aiosd": 100.0, "model_service": 50.0},
+                      "rusage_ms": {"driver_self": 10.0, "judge_children": 20.0},
+                      "pressure_totals": {".:cpu.some": 5},
+                      "memory_peak_bytes": 1024, "pids_peak": 2},
+            "post_stop": {"memory_events": {"oom_kill": 0}}, "leftovers": [],
+        }
+        row = {"verified": True, "on_time": True, "strict": True, "outcome": "on_time",
+               "planned_ns": 0, "finished_ns": 2_000_000_000,
+               "elapsed_ms": 1000.0, "strict_ms": 1000.0,
+               "performance": {"verify_worker_cpu": "usage_usec 100000\n"},
+               "artifact": {"zip_worker_receipt": {"usage": {"cpu.stat": "usage_usec 200000\n"}}}}
+        result = summarize([{"meta": meta, "rows": [row], "provider": []}])
+        self.assertEqual(result["cpu_ms_per_accepted"], 1000.0)
+        self.assertEqual(result["judge_worker_ms_per_accepted"], 100.0)
+        self.assertEqual(result["zip_worker_ms_per_accepted"], 200.0)
+        self.assertEqual(result["cpu_split.unattributed_ms_per_accepted"], 520.0)
+        self.assertEqual(result["psi_events"], {"cpu.some": 5})
+        self.assertIsNone(result["psi_leaf_events"])
 
     def test_partial_attempt_never_replaces_completed_block(self):
         with tempfile.TemporaryDirectory() as d:
