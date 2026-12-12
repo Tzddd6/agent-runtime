@@ -91,17 +91,26 @@ def tree_pids(group):
     return pids
 
 
+def process_identity(pid):
+    """Executable identity, falling back to comm for hardened non-dumpable processes."""
+    row = {"pid": int(pid)}
+    try:
+        row["exe"] = os.path.basename(os.readlink(f"/proc/{pid}/exe"))
+    except OSError as exc:
+        row["exe_error"] = f"{type(exc).__name__}: {exc}"
+        try:
+            row["comm"] = Path(f"/proc/{pid}/comm").read_text().strip()
+        except OSError:
+            pass
+        if row.get("comm", "").startswith("aios-model-serv"):
+            row["exe"] = "aios-model-service"
+            row["exe_source"] = "comm"
+    return row
+
+
 def process_inventory(group):
     """Executable identity of every process in the tree, including unreadable ones."""
-    result = []
-    for pid in sorted(tree_pids(group), key=int):
-        row = {"pid": int(pid)}
-        try:
-            row["exe"] = os.path.basename(os.readlink(f"/proc/{pid}/exe"))
-        except OSError as exc:
-            row["exe_error"] = f"{type(exc).__name__}: {exc}"
-        result.append(row)
-    return result
+    return [process_identity(pid) for pid in sorted(tree_pids(group), key=int)]
 
 
 def proc_cpu_ms(group):
@@ -110,7 +119,7 @@ def proc_cpu_ms(group):
     result = {}
     for pid in tree_pids(group):
         try:
-            exe = os.path.basename(os.readlink(f"/proc/{pid}/exe"))
+            exe = process_identity(pid).get("exe")
             if exe not in ("aiosd", "aios-model-service"):
                 continue
             fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()

@@ -14,7 +14,7 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from order_judge import FILES, RESPONSE, SUMS, TREE, TRUSTED, judge, sha, unpack
-from order_ab import DEADLINE_NS, Telemetry, parse_daemon_env, pressure_totals, tree_pids, write
+from order_ab import DEADLINE_NS, Telemetry, parse_daemon_env, pressure_totals, process_identity, tree_pids, write
 import order_matrix
 from order_matrix import completed, hashes, paths, schedule
 from order_stats import cpu_metrics, percentile, pressure_events, status, summarize
@@ -220,6 +220,15 @@ class Protocol(unittest.TestCase):
             self.assertEqual(pressure_totals(group),
                              {".:cpu.some": 5, "coordinator:cpu.some": 12, "coordinator:cpu.full": 7,
                               "attempts/job-1:cpu.some": 40, "attempts/job-1:memory.some": 3})
+
+    def test_non_dumpable_model_service_uses_comm_identity(self):
+        with mock.patch("order_ab.os.readlink", side_effect=PermissionError("non-dumpable")), \
+                mock.patch("order_ab.Path.read_text", return_value="aios-model-serv\n"):
+            identity = process_identity("123")
+        self.assertEqual(identity["exe"], "aios-model-service")
+        self.assertEqual(identity["exe_source"], "comm")
+        self.assertEqual(identity["comm"], "aios-model-serv")
+        self.assertIn("PermissionError", identity["exe_error"])
 
     def test_optional_telemetry_failure_is_recorded_not_raised(self):
         def missing():
