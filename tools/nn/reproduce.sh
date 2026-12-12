@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# NN command entry point. Each label belongs to one immutable source and run.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../.." && pwd)
+cd "$root"
+D=${D:-/var/tmp/nn-bcae}
+export D PYTHONDONTWRITEBYTECODE=1 CARGO_NET_OFFLINE=true
+base=db321b08f68e6c8061ca6d799e5be9fbdb3f6a41
+mode=${1:-help}
+label=${2:-candidate}
+if [[ $mode == baseline ]]; then label=baseline; fi
+[[ $label =~ ^[a-zA-Z0-9_-]+$ ]] || exit 64
+mkdir -p "$D"/{build,logs,frozen,formal,diagnostic}
+py=${NN_PYTHON:-$(command -v python3)}
+bench=${NN_BENCH_PYTHON:-$D/.bench-venv/bin/python}
+h="$root/benchmarks_v2/nn"
+src="$D/frozen/$label/src"
+target="$D/build/$label"
+ab="$D/formal/orders-$label"
+if [[ $mode != help && $mode != report ]]; then
+    exec 9>"$D/diagnostic/probe.lock"
+    flock -n 9 || { echo 'NN experiment in progress' >&2; exit 75; }
+fi
+clean() {
+    test -z "$(git status --porcelain)" || { echo 'A clean committed tree is required' >&2; exit 1; }
+}
+freeze() {
+    local rev=$1 dest="$D/frozen/$label"
+    if [[ -f "$dest/commit" ]]; then
+        test "$(cat "$dest/commit")" = "$rev" || { echo 'Use a fresh label for a new revision' >&2; exit 1; }
+        (cd "$src"; sha256sum -c --quiet ../source.sha256)
+    else
+        mkdir -p "$dest"
+        mkdir "$src"
+        git archive "$rev" | tar -x -C "$src"
+        (cd "$src"; find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > ../source.sha256)
+        echo "$rev" > "$dest/commit"
+    fi
+}
+artifacts() {
+    local release=$1 dest=$2
+    mkdir -p "$dest"
+    cp "$release"/{aiosd,aios-worker,aios-worker-v3,aios-psi-preempt,aios-model-service} "$dest/"
+    cp "$release/lib_aios_native.so" "$dest/_aios_native.so"
+    (cd "$dest"; sha256sum aios* _aios_native.so > SHA256SUMS)
+}
+verify() {
+    local dest=$D/frozen/$label
+    (cd "$src"; sha256sum --check --quiet ../source.sha256)
+    (cd "$dest"; sha256sum -c --quiet binaries.sha256)
+    (cd "$dest/artifacts"; sha256sum -c --quiet SHA256SUMS)
+    for f in aiosd aios-worker aios-worker-v3 aios-psi-preempt aios-model-service lib_aios_native.so; do
+        cmp "$dest/bin/$f" "$target/release/$f"
+    done
+}
+case "$mode" in
+    baseline|candidate)
+        if [[ $mode == baseline ]]; then
+            test "$label" = baseline || { echo 'pass baseline baseline'; exit 64; }
+            freeze "$base"
+        else
+            clean
+            freeze "$(git rev-parse HEAD)"
+            "$py" -B "$src/tools/verify_tree.py" --root "$src"
+        fi
+        export CARGO_TARGET_DIR="$target"
+        if [[ -e "$D/frozen/$label/binaries.sha256" ]]; then
+            verify
+            exit 0
+        fi
+        (
+            if [[ $mode == candidate ]]; then
+                # Reuse this checkout's build cache only after byte-for-byte comparison.
+                sha256sum -c --quiet "$D/frozen/$label/source.sha256"
+                cd "$root/rust"
+            else
+                cd "$src/rust"
+            fi
+            if [[ $mode == candidate ]]; then
+                cargo fmt --all -- --check
+                cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings
+            fi
+            PYO3_BUILD_EXTENSION_MODULE=1 cargo build --workspace --release --offline --locked
+            if [[ $mode == candidate ]]; then
+                cargo test --workspace --offline --locked
+            fi
+        )
+        mkdir -p "$D/frozen/$label/bin"
+        cp "$target"/release/{aiosd,aios-worker,aios-worker-v3,aios-psi-preempt,aios-model-service,lib_aios_native.so} "$D/frozen/$label/bin/"
+        artifacts "$target/release" "$D/frozen/$label/artifacts"
+        (cd "$D/frozen/$label"; sha256sum bin/* > binaries.sha256)
+        verify
+        ;;
+    orders|resume)
+        verify
+        (label=baseline; src="$D/frozen/baseline/src"; target="$D/build/baseline"; verify)
+        extra=()
+        if [[ $mode == resume ]]; then extra+=(--resume); fi
+        "$py" -B "$h/order_matrix.py" run --baseline "$D/build/baseline/release/aiosd" \
+            --base-source "$D/frozen/baseline/src" --candidate "$target/release/aiosd" \
+            --candidate-source "$src" --out "$ab" "${extra[@]}"
+        ;;
+    ablate|single)
+        verify
+        switch=${3:-}
+        if [[ $mode == ablate ]]; then
+            [[ $switch =~ ^(A[1-6]|B[1-8])$ ]] || exit 64
+        else
+            switch=""
+        fi
+        out=$(mktemp -d "$D/diagnostic/orders-$label-${switch:-all}.XXXXXX")
+        for width in 16 32; do
+            "$py" -B "$h/order_ab.py" single --binary "$target/release/aiosd" --source "$src" --width "$width" --disable "$switch" --out "$out/$width"
+            "$py" -B "$h/order_matrix.py" summarize --out "$out/$width"
+        done
+        ;;
+    probe)
+        verify
+        shift 2
+        dest=$(mktemp -d "$D/diagnostic/probe-$label.XXXXXX")
+        systemd-run --user --wait --pipe --collect -p Delegate=yes \
+            --setenv="LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" --setenv=RAY_USAGE_STATS_ENABLED=0 \
+            "$bench" -B "$h/probe.py" --root "$D" --label "$label" --out "$dest/runs.jsonl" "$@"
+        ;;
+    paired)
+        verify
+        (label=baseline; src="$D/frozen/baseline/src"; target="$D/build/baseline"; verify)
+        bash "$root/tools/nn/paired.sh" "$label"
+        ;;
+    scale)
+        verify
+        dest=$(mktemp -d "$D/diagnostic/scale-$label.XXXXXX")
+        for probe in dag jobs; do
+            bash "$h/$probe/build.sh" "$target" "$dest/$probe"
+            bash "$h/$probe/run.sh" "$dest/$probe" "$dest/$probe-results"
+        done
+        ;;
+    matrix)
+        verify
+        (label=baseline; src="$D/frozen/baseline/src"; target="$D/build/baseline"; verify)
+        probe=${3:?dag or jobs}
+        [[ $probe == dag || $probe == jobs ]] || exit 64
+        dest="$D/formal/$probe-$label"
+        bins="$D/frozen/$label/probes"
+        mkdir -p "$bins"
+        for id in baseline "$label"; do
+            if [[ ! -x "$bins/$probe-$id" ]]; then
+                bash "$h/$probe/build.sh" "$D/build/$id" "$bins/$probe-$id"
+            fi
+        done
+        opts=()
+        if [[ ${4:-} == --resume ]]; then opts+=(--resume); fi
+        "$py" -B "$h/scaling_matrix.py" --probe "$probe" --baseline "$bins/$probe-baseline" \
+            --candidate "$bins/$probe-$label" --out "$dest" "${opts[@]}"
+        ;;
+    accept)
+        clean
+        verify
+        test "$(cat "$D/frozen/$label/commit")" = "$(git rev-parse HEAD)"
+        export TMPDIR=${NN_TMPDIR:-/var/tmp}
+        unset CARGO_TARGET_DIR AIOS_NN_DISABLE
+        acc=$(mktemp -d "$D/formal/accept-$label.XXXXXX")
+        echo "N0-N7 $acc"
+        bash "$src/tools/FINAL_CHECK_RUST.sh" --root "$src" --repo "$root" --python "$py" \
+            --manifest-sha256 "$(sha256sum "$src/FILES.sha256" | cut -d' ' -f1)" \
+            --release-soak --allow-landlock-enosys --keep-workdir --evidence-dir "$acc/evidence"
+        release=$("$py" -c 'import json,sys; from pathlib import Path; r=json.load(open(sys.argv[1])); assert r["overall"]=="PASSED" and r["workdir"]["kept"]; print(Path(r["workdir"]["path"])/"rust/target/release")' "$acc/evidence/N7/final_summary.json")
+        artifacts "$release" "$acc/artifacts"
+        printf '%s\n' "$acc" > "$D/formal/accepted-$label"
+        ;;
+    system|diagnostic-system)
+        # Root's isolated Docker socket is needed for B1, no host network.
+        image=python@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+        test "$(docker image inspect --format '{{.Id}}' "$image")" = "${image#*@}"
+        if [[ $mode == system ]]; then
+            acc=$(cat "$D/formal/accepted-$label")
+            output="$acc/system"; tag=final_v3
+            args=(--tianhuoyun-evidence "$acc/evidence" --artifacts "$acc/artifacts")
+        else
+            output=$(mktemp -d "$D/diagnostic/system-$label.XXXXXX")
+            tag=developer_measurement
+            args=(--artifacts "$D/frozen/$label/artifacts")
+        fi
+        mkdir -p "$output/scratch"
+        systemd-run --user --quiet --collect --wait --pipe -p Delegate=yes --working-directory="$src" \
+            --setenv="PATH=$PATH" --setenv="DOCKER_HOST=$DOCKER_HOST" --setenv=RAY_USAGE_STATS_ENABLED=0 \
+            --setenv=PYTHONDONTWRITEBYTECODE=1 "$bench" -B "$src/benchmarks_v2/run_all.py" \
+            --v3 --source "$src" --tag "$tag" --output-root "$output" --scratch "$output/scratch" \
+            --tracks B1 B2 B3 B4 B5A B6 --warmup 2 --repeats 10 --docker-image "$image" \
+            --context-transport sealed-arena --context-reference process-payload "${args[@]}"
+        ;;
+    report)
+        "$bench" -B "$h/report.py" --root "$D" --label "$label"
+        ;;
+    *)
+        echo "source /var/tmp/nn-bcae/env, then $0 {baseline|candidate LABEL|paired LABEL|orders LABEL|resume LABEL|probe LABEL [--disable B7 --track B4]|single LABEL|ablate LABEL B1|scale LABEL|matrix LABEL jobs|matrix LABEL dag|accept LABEL|system LABEL|diagnostic-system LABEL|report LABEL}"
+        ;;
+esac

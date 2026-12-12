@@ -1959,7 +1959,9 @@ impl Inner {
         // Only verified starter fixtures are reusable, scoped to one tenant.
         // Every proposed patch still enters its own isolated verifier and produces fresh receipts.
         let fixture = if (online
-            || (cfg.spec.id == ORDER_PROJECT && optimization_enabled("B5_STARTER")))
+            || (cfg.spec.id == ORDER_PROJECT
+                && optimization_enabled("B5")
+                && optimization_enabled("B5_STARTER")))
             && !resume
             && job["admission_request"].is_object()
             && cfg.harmony_policy.is_none()

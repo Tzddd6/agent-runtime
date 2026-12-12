@@ -179,6 +179,8 @@ def sample(root, run_id, track, parameter, arm, args):
             "HOME", "PATH", "XDG_RUNTIME_DIR", "LD_LIBRARY_PATH", "LANG", "LC_ALL", "DOCKER_HOST",
         ) if key in os.environ
     }
+    if getattr(args, "disabled", ()):
+        environment["AIOS_NN_DISABLE"] = ",".join(args.disabled)
     environment.update(
         OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", PYTHONHASHSEED="0", PYTHONNOUSERSITE="1",
         AIOS_BENCH_SAMPLE=run_id, AIOS_BENCH_SOURCE=str(args.source), AIOS_BENCH_CONTEXT=args.context_transport,
@@ -295,6 +297,12 @@ def _parse_args():
     parser.add_argument("--pids-max", type=int, default=768)
     parser.add_argument("--timeout", type=float, default=120)
     args = parser.parse_args()
+    args.disabled = sorted(set(filter(None, os.environ.get("AIOS_NN_DISABLE", "").split(","))))
+    if any(not re.fullmatch(r"(A[1-6]|B[1-8])", item) for item in args.disabled):
+        parser.error("Invalid ablation, expected a comma-separated subset of A1-A6 and B1-B8")
+    if args.disabled and (args.tianhuoyun_evidence or args.tag in ("final_v3", "baseline_v0")):
+        parser.error("Ablations must use separate diagnostic runs")
+
     if not args.tag.replace("-", "").replace("_", "").isalnum():
         parser.error("tag must contain only letters, digits, hyphens, or underscores")
     if args.repeats < 1 or args.warmup < 0 or args.timeout <= 0 or args.pids_max < 1 or args.memory_mib < 1:
@@ -336,6 +344,7 @@ def _provenance(args):
     return {
         "source_commit": BASELINE_COMMIT if args.v0_compat else None,
         "source_manifest_sha256": manifest_digest,
+        "disabled_optimizations": args.disabled,
         "artifacts_sha256": binaries,
         "harness_sha256": {script.name: sha256(script) for script in sorted(HERE.glob("*.py"))},
         "platform": platform.platform(),
