@@ -167,6 +167,82 @@ case "$mode" in
             "$py" -B "$h/order_matrix.py" summarize --out "$out/$width"
         done
         ;;
+    coldstart)
+        verify
+        shift 2
+        rounds=30
+        m2=""
+        fork_increment=""
+        archive=${NN_COLDSTART_ZIP:-}
+        zip_sha=""
+        while [[ $# -gt 0 ]]; do
+            case $1 in
+                --rounds)
+                    [[ $# -ge 2 && $2 =~ ^[1-9][0-9]*$ ]] || exit 64
+                    rounds=$2
+                    shift 2
+                    ;;
+                --m2-json)
+                    [[ $# -ge 2 && -s $2 ]] || exit 64
+                    m2=$2
+                    shift 2
+                    ;;
+                --fork-increment-us)
+                    [[ $# -ge 2 && $2 =~ ^[0-9]+([.][0-9]+)?$ ]] || exit 64
+                    fork_increment=$2
+                    shift 2
+                    ;;
+                --order-zip)
+                    [[ $# -ge 2 && -n $2 ]] || exit 64
+                    archive=$2
+                    shift 2
+                    ;;
+                --order-zip-sha256)
+                    [[ $# -ge 2 && $2 =~ ^[0-9a-fA-F]{64}$ ]] || exit 64
+                    zip_sha=$2
+                    shift 2
+                    ;;
+                *) exit 64 ;;
+            esac
+        done
+        extra=()
+        if [[ -n $m2 ]]; then extra+=(--m2-json "$m2"); fi
+        if [[ -n $fork_increment ]]; then
+            extra+=(--fork-increment-us "$fork_increment")
+        fi
+        if [[ -n $archive ]]; then
+            if [[ $archive != /* ]]; then archive="$D/$archive"; fi
+            extra+=(--sealed-root "$D/formal" --order-zip "$archive")
+        fi
+        if [[ -n $zip_sha ]]; then
+            extra+=(--order-zip-sha256 "$zip_sha")
+        fi
+        systemd-run --user --wait --pipe --collect -p Delegate=yes \
+            -p PrivateNetwork=yes --working-directory="$src" \
+            --setenv="PATH=$PATH" --setenv="LANG=${LANG:-C.UTF-8}" \
+            --setenv=PYTHONDONTWRITEBYTECODE=1 \
+            "$py" -I -B "$root/tools/nn/py_coldstart.py" \
+            --root "$src" --out-root "$D/diagnostic" --python "$py" \
+            --label "$label" --rounds "$rounds" "${extra[@]}"
+        ;;
+    zygote-probe)
+        verify
+        shift 2
+        [[ $# -eq 0 ]] || exit 64
+        dest=$(mktemp -d "$D/diagnostic/zygote-probe-$label.XXXXXX")
+        zygote_python=/var/tmp/aiosqa-home/toolchain/python312
+        systemd-run --user --wait --pipe --collect -p Delegate=yes \
+            --working-directory="$src" \
+            --setenv="LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" \
+            --setenv=PYTHONDONTWRITEBYTECODE=1 \
+            "$py" -I -B "$root/tools/nn/zygote_python_probe.py" \
+                --binary "$D/frozen/$label/bin/aios-worker" \
+                --source-root "$src" \
+                --libpython "$zygote_python/lib/libpython3.12.so" \
+                --python "$zygote_python/bin/python3" \
+                --diagnostic-root "$D/diagnostic" \
+                --out "$dest"
+        ;;
     probe)
         verify
         shift 2
@@ -275,10 +351,23 @@ case "$mode" in
         "$bench" -B "$src/tools/nn/runtime_measure.py" observer "$command" "${@:2}" \
             --root "$D" --label "$label" --out "$dest/run"
         ;;
+    readback)
+        # 只读复核一次 accept 的证据目录（T1）；不改门禁、不改证据
+        verify
+        evidence=${3:?formal/accept-<标签>.<后缀>/evidence}
+        [[ $evidence =~ ^formal/accept-[A-Za-z0-9._-]+/evidence$ ]] || exit 64
+        out="$D/diagnostic/accept-readback-$label-$(date +%H%M%S).json"
+        # 同秒重跑撞名时由工具以独占创建拒绝覆盖，不换名、不删旧文件
+        "$py" -I -B "$root/tools/nn/accept_readback.py" \
+            --evidence "$D/$evidence" \
+            --label "$label" \
+            --commit "$(cat "$D/frozen/$label/commit")" \
+            --out "$out"
+        ;;
     report)
         "$bench" -B "$h/report.py" --root "$D" --label "$label"
         ;;
     *)
-        echo "source /var/tmp/nn-bcae/env, then $0 {baseline|candidate LABEL|paired LABEL|orders LABEL|resume LABEL|probe LABEL [--disable B7 --track B4]|single LABEL|ablate LABEL B1|diag LABEL [--daemon-env K=V] [--tag NAME]|scale LABEL|matrix LABEL jobs|matrix LABEL dag|accept LABEL|system LABEL|diagnostic-system LABEL|micro LABEL COMMAND [ARGS...]|selftest [LABEL]|observer LABEL {b4|order} [ARGS...]|report LABEL|demo LABEL|recovery LABEL}"
+        echo "source /var/tmp/nn-bcae/env, then $0 {baseline|candidate LABEL|paired LABEL|orders LABEL|resume LABEL|probe LABEL [--disable B7 --track B4]|single LABEL|ablate LABEL B1|diag LABEL [--daemon-env K=V] [--tag NAME]|scale LABEL|matrix LABEL jobs|matrix LABEL dag|accept LABEL|system LABEL|diagnostic-system LABEL|micro LABEL COMMAND [ARGS...]|selftest [LABEL]|observer LABEL {b4|order} [ARGS...]|coldstart LABEL [--rounds N] [--m2-json FILE] [--fork-increment-us N] [--order-zip FILE] [--order-zip-sha256 SHA256]|zygote-probe LABEL|readback LABEL formal/accept-<标签>.<后缀>/evidence|report LABEL|demo LABEL|recovery LABEL}"
         ;;
 esac
