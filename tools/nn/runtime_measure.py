@@ -583,7 +583,7 @@ def _busy_child(cpus, background):
 
 
 def _psi_watch_child(scope):
-    flags = os.O_RDWR | os.O_NONBLOCK
+    flags = os.O_RDWR
     fd = os.open(Path("/proc/pressure/cpu"), flags)
     try:
         trigger = b"some 10000 500000\0"
@@ -951,7 +951,7 @@ def _freezer(args):
                     fatal = None
                     try:
                         if variant == "V3":
-                            _write_readback(background / "cpu.max", "0 100000")
+                            _write_readback(background / "cpu.max", "1000 100000")
                             previous, stable = None, 0
                             while time.perf_counter_ns() - started < 20_000_000:
                                 current = _usage(background)

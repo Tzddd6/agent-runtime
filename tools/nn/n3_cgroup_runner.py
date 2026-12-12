@@ -63,6 +63,24 @@ def remove_group(group: Path):
             kill.write_text("1")
         except OSError:
             pass
+    expiry = time.monotonic() + 15
+    while True:
+        try:
+            events = group / "cgroup.events"
+            populated = None
+            if events.exists():
+                for line in events.read_text().splitlines():
+                    if line.startswith("populated "):
+                        populated = int(line.split()[1])
+                        break
+            if populated in (None, 0):
+                break
+            kill.write_text("1")
+        except OSError:
+            pass
+        if time.monotonic() >= expiry:
+            raise OSError(f"cgroup {group} stayed populated")
+        time.sleep(.05)
     expiry = time.monotonic() + 5
     while True:
         try:
