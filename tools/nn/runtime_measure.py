@@ -587,22 +587,46 @@ def _psi_watch_child(scope):
     fd = os.open(Path("/proc/pressure/cpu"), flags)
     try:
         trigger = b"some 10000 500000\0"
-        if os.write(fd, trigger) != len(trigger):
-            raise OSError("short PSI trigger write")
-        print(json.dumps({"ready": True, "pid": os.getpid()}), flush=True)
-        poller = select.poll()
-        poller.register(fd, select.POLLPRI)
+        trigger_error = None
+        try:
+            if os.write(fd, trigger) != len(trigger):
+                raise OSError("short PSI trigger write")
+        except OSError as exc:
+            trigger_error = f"{type(exc).__name__}: {exc}"
+        print(json.dumps({"ready": True, "pid": os.getpid(),
+                          "trigger_supported": trigger_error is None,
+                          "trigger_error": trigger_error}), flush=True)
         events = 0
-        while True:
-            if poller.poll(100):
-                events += 1
-            try:
-                import select as select_module
-                if select_module.select([sys.stdin], [], [], 0)[0]:
+        if trigger_error is None:
+            poller = select.poll()
+            poller.register(fd, select.POLLPRI)
+            while True:
+                if poller.poll(100):
+                    events += 1
+                try:
+                    if select.select([sys.stdin], [], [], 0)[0]:
+                        break
+                except (OSError, ValueError):
                     break
-            except (OSError, ValueError):
-                break
-        print(json.dumps({"psi_trigger_events": events}), flush=True)
+        else:
+            # Some kernels expose /proc/pressure but reject trigger writes.
+            # Keep the share run usable with an explicitly labelled 10 ms
+            # total-change fallback rather than discarding all measurements.
+            previous = pressure_totals(Path("/proc/pressure/cpu").read_text(), "cpu")
+            while True:
+                time.sleep(.01)
+                current = pressure_totals(Path("/proc/pressure/cpu").read_text(), "cpu")
+                if current != previous:
+                    events += 1
+                    previous = current
+                try:
+                    if select.select([sys.stdin], [], [], 0)[0]:
+                        break
+                except (OSError, ValueError):
+                    break
+        print(json.dumps({"psi_trigger_events": events,
+                          "trigger_supported": trigger_error is None,
+                          "trigger_error": trigger_error}), flush=True)
         return 0
     finally:
         os.close(fd)
@@ -1140,6 +1164,8 @@ def _share(args):
             row.update(set_index=index, started_at=utc_now())
             if watcher_report is not None:
                 row["psi_trigger_events"] = watcher_report["psi_trigger_events"]
+                row["psi_trigger_supported"] = watcher_report.get("trigger_supported")
+                row["psi_trigger_error"] = watcher_report.get("trigger_error")
             for bucket in row["buckets"]:
                 _json_line(raw_buckets, dict(bucket, arm=arm, weight=weight, set_index=index))
             _json_line(raw_sets, row)

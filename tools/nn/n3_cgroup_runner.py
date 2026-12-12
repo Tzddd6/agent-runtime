@@ -57,37 +57,43 @@ def command(args, out):
 def remove_group(group: Path):
     if not group.exists():
         return
-    kill = group / "cgroup.kill"
-    if kill.exists():
-        try:
-            kill.write_text("1")
-        except OSError:
-            pass
+    groups = sorted([group, *(path for path in group.rglob("*") if path.is_dir())],
+                    key=lambda item: len(item.parts), reverse=True)
+    for scope in groups:
+        kill = scope / "cgroup.kill"
+        if kill.exists():
+            try:
+                kill.write_text("1")
+            except OSError:
+                pass
     expiry = time.monotonic() + 15
     while True:
-        try:
-            events = group / "cgroup.events"
+        pending = []
+        for scope in groups:
+            events = scope / "cgroup.events"
             populated = None
             if events.exists():
                 for line in events.read_text().splitlines():
                     if line.startswith("populated "):
                         populated = int(line.split()[1])
                         break
-            if populated in (None, 0):
-                break
-            kill.write_text("1")
-        except OSError:
-            pass
+            if populated not in (None, 0):
+                pending.append(scope)
+        if not pending:
+            break
+        for scope in pending:
+            try:
+                (scope / "cgroup.kill").write_text("1")
+            except OSError:
+                pass
         if time.monotonic() >= expiry:
-            raise OSError(f"cgroup {group} stayed populated")
+            raise OSError(f"cgroup {group} stayed populated: {pending}")
         time.sleep(.05)
     expiry = time.monotonic() + 5
     while True:
         try:
-            for path in sorted(group.rglob("*"), key=lambda item: len(item.parts), reverse=True):
-                if path.is_dir():
-                    path.rmdir()
-            group.rmdir()
+            for scope in groups:
+                scope.rmdir()
             return
         except OSError:
             if time.monotonic() >= expiry:
