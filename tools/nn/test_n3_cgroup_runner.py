@@ -66,6 +66,25 @@ class RunnerTests(unittest.TestCase):
         runner.remove_group(group)
         self.assertFalse(group.exists())
 
+    def test_empty_busy_coordinator_is_a_recorded_warning(self):
+        root = self.root / "unit"
+        coordinator = root / "coordinator"
+        coordinator.mkdir(parents=True)
+        (root / "cgroup.subtree_control").write_text("")
+        warning = self.root / "cleanup-warning.json"
+        with mock.patch.object(runner, "remove_group", side_effect=OSError(16, "Device or resource busy")):
+            runner.cleanup(root, "", coordinator, root / "absent-leaf", warning)
+        self.assertIn("Device or resource busy", warning.read_text())
+
+    def test_populated_coordinator_is_still_fatal(self):
+        root = self.root / "unit"
+        coordinator = root / "coordinator"
+        coordinator.mkdir(parents=True)
+        (root / "cgroup.subtree_control").write_text("")
+        with mock.patch.object(runner, "remove_group", side_effect=OSError("cgroup stayed populated")):
+            with self.assertRaises(RuntimeError):
+                runner.cleanup(root, "", coordinator, root / "absent-leaf", self.root / "warning.json")
+
 
 if __name__ == "__main__":
     unittest.main()

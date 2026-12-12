@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -101,8 +101,10 @@ def remove_group(group: Path):
             time.sleep(.05)
 
 
-def cleanup(root: Path, original_subtree: str, coordinator: Path, leaf: Path):
+def cleanup(root: Path, original_subtree: str, coordinator: Path, leaf: Path,
+            warning_path: Path | None = None):
     errors = []
+    warnings = []
     try:
         if leaf.exists():
             remove_group(leaf)
@@ -111,10 +113,22 @@ def cleanup(root: Path, original_subtree: str, coordinator: Path, leaf: Path):
     try:
         (root / "cgroup.procs").write_text(str(os.getpid()))
         if coordinator.exists():
-            remove_group(coordinator)
+            try:
+                remove_group(coordinator)
+            except OSError as exc:
+                if "stayed populated" in str(exc):
+                    errors.append(f"coordinator: {exc}")
+                else:
+                    # The measurement is complete and the transient systemd
+                    # unit owns final cgroup teardown. Keep an empty-but-busy
+                    # coordinator as an explicit warning, not a failed run.
+                    warnings.append(f"coordinator: {exc}")
         (root / "cgroup.subtree_control").write_text(original_subtree)
     except OSError as exc:
         errors.append(f"coordinator: {exc}")
+    if warnings and warning_path is not None:
+        warning_path.write_text(json.dumps({"kind": "development-diagnostic",
+                                            "warnings": warnings}, indent=2) + "\n")
     if errors:
         raise RuntimeError("; ".join(errors))
 
@@ -146,7 +160,7 @@ def main(argv=None):
         if child is not None and child.poll() is None:
             os.killpg(child.pid, signal.SIGKILL)
             child.wait()
-        cleanup(root, original_subtree, coordinator, leaf)
+        cleanup(root, original_subtree, coordinator, leaf, out / "cleanup-warning.json")
 
 
 if __name__ == "__main__":
