@@ -17,7 +17,7 @@ h="$root/benchmarks_v2/nn"
 src="$D/frozen/$label/src"
 target="$D/build/$label"
 ab="$D/formal/orders-$label"
-if [[ $mode != help && $mode != report ]]; then
+if [[ $mode != help && $mode != report && $mode != observer ]]; then
     exec 9>"$D/diagnostic/probe.lock"
     flock -n 9 || { echo 'NN experiment in progress' >&2; exit 75; }
 fi
@@ -243,10 +243,42 @@ case "$mode" in
             --tracks B1 B2 B3 B4 B5A B6 --warmup 2 --repeats 10 --docker-image "$image" \
             --context-transport sealed-arena --context-reference process-payload "${args[@]}"
         ;;
+    micro)
+        verify
+        shift 2
+        command=${1:?}
+        dest=$(mktemp -d "$D/diagnostic/micro-$label.XXXXXX")
+        systemd-run --user --wait --pipe --collect -p Delegate=yes \
+            --setenv="LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" \
+            --setenv=PYTHONDONTWRITEBYTECODE=1 \
+            --setenv="PYTHONPATH=$src/benchmarks_v2:$src/tools/nn" \
+            "$bench" -B "$src/tools/nn/runtime_measure.py" "$command" "${@:2}" \
+            --root "$D" --label "$label" --out "$dest/run"
+        ;;
+    selftest)
+        verify
+        systemd-run --user --wait --pipe --collect -p Delegate=yes \
+            --setenv=PYTHONDONTWRITEBYTECODE=1 \
+            --working-directory="$src" \
+            "$bench" -B -m unittest discover \
+            -s "$src/tools/nn" -p 'test_runtime_measure.py' -v
+        ;;
+    observer)
+        verify
+        shift 2
+        command=${1:?}
+        case "$command" in
+            b4|order) ;;
+            *) echo 'observer only accepts b4 or order' >&2; exit 64 ;;
+        esac
+        dest=$(mktemp -d "$D/diagnostic/observer-$label.XXXXXX")
+        "$bench" -B "$src/tools/nn/runtime_measure.py" observer "$command" "${@:2}" \
+            --root "$D" --label "$label" --out "$dest/run"
+        ;;
     report)
         "$bench" -B "$h/report.py" --root "$D" --label "$label"
         ;;
     *)
-        echo "source /var/tmp/nn-bcae/env, then $0 {baseline|candidate LABEL|paired LABEL|orders LABEL|resume LABEL|probe LABEL [--disable B7 --track B4]|single LABEL|ablate LABEL B1|diag LABEL [--daemon-env K=V] [--tag NAME]|scale LABEL|matrix LABEL jobs|matrix LABEL dag|accept LABEL|system LABEL|diagnostic-system LABEL|report LABEL|demo LABEL|recovery LABEL}"
+        echo "source /var/tmp/nn-bcae/env, then $0 {baseline|candidate LABEL|paired LABEL|orders LABEL|resume LABEL|probe LABEL [--disable B7 --track B4]|single LABEL|ablate LABEL B1|diag LABEL [--daemon-env K=V] [--tag NAME]|scale LABEL|matrix LABEL jobs|matrix LABEL dag|accept LABEL|system LABEL|diagnostic-system LABEL|micro LABEL COMMAND [ARGS...]|selftest [LABEL]|observer LABEL {b4|order} [ARGS...]|report LABEL|demo LABEL|recovery LABEL}"
         ;;
 esac
