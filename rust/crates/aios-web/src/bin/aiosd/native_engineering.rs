@@ -927,6 +927,15 @@ impl NativeEngineering {
     }
 
     fn enqueue(&self, body: &Value, tenant: &str) -> Reply {
+        self.enqueue_with(body, tenant, |job| self.inner.persist(job))
+    }
+
+    fn enqueue_with(
+        &self,
+        body: &Value,
+        tenant: &str,
+        save: impl Fn(&Value) -> io::Result<()>,
+    ) -> Reply {
         let created = now();
         let Some(request_id) = body["request_id"]
             .as_str()
@@ -983,6 +992,28 @@ impl NativeEngineering {
         let locked = (!reserve).then(|| self.pending.lock());
         match self.inner.jobs.read_console_job(&id) {
             Ok(saved) if saved["admission_request"] == request => {
+                // A rename may have succeeded even when the parent fsync
+                // failed. Such a slot remains reserved but undispatchable.
+                // The same-id guard prevents overlapping reconciliation.
+                if saved["status"] == "queued" {
+                    let mut pending = locked.unwrap_or_else(|| self.pending.lock());
+                    if pending.iter().any(|j| j.id == id && !j.confirmed) {
+                        let result = if reserve {
+                            parking_lot::MutexGuard::unlocked(&mut pending, || save(&saved))
+                        } else {
+                            save(&saved)
+                        };
+                        if result.is_err() {
+                            return fail(500, "工程准入持久化尚未确认");
+                        }
+                        let Some(slot) = pending.iter_mut().find(|j| j.id == id) else {
+                            return fail(500, "工程准入预占丢失");
+                        };
+                        slot.confirmed = true;
+                        drop(pending);
+                        self.wake_dispatcher();
+                    }
+                }
                 return Reply::json(
                     200,
                     json!({"id": id, "status": saved["status"], "replayed": true}),
@@ -993,6 +1024,8 @@ impl NativeEngineering {
             Err(_) => return fail(500, "无法确认已保存工程准入"),
         }
         let mut pending = locked.unwrap_or_else(|| self.pending.lock());
+        // A previously indeterminate record is now definitely absent.
+        pending.retain(|j| j.confirmed || j.id != id);
         let deadline = created + deadline_ms as f64 / 1000.0;
         if deadline - now() <= MIN_DISPATCH_BUDGET.as_secs_f64() {
             return fail(408, "工程任务准入时剩余时间不足");
@@ -1030,16 +1063,30 @@ impl NativeEngineering {
             tenant: tenant.into(),
             deadline,
         });
-        let persisted = if reserve {
-            parking_lot::MutexGuard::unlocked(&mut pending, || self.inner.persist(&record))
+        let write = || {
+            let result = save(&record);
+            // Absence permits a complete rollback. An uncertain or visible
+            // record must keep its capacity until a durable retry or restart.
+            let absent = result.is_err()
+                && self
+                    .inner
+                    .jobs
+                    .read_console_job(&id)
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+            (result, absent)
+        };
+        let (persisted, absent) = if reserve {
+            parking_lot::MutexGuard::unlocked(&mut pending, write)
         } else {
-            self.inner.persist(&record)
+            write()
         };
         let Some(index) = pending.iter().position(|entry| entry.id == id) else {
             return fail(500, "工程准入预占丢失");
         };
         if persisted.is_err() {
-            pending.remove(index);
+            if absent {
+                pending.remove(index);
+            }
             return fail(500, "无法持久化工程准入");
         }
         pending[index].confirmed = true;
@@ -2402,7 +2449,6 @@ impl Inner {
                     json!({"recovery_us":recover_started.elapsed().as_micros() as u64});
                 artifact
             } else {
-                zip_publish_count = 1;
                 let deliver_inner = Arc::clone(self);
                 let deliver_id = id.clone();
                 let deliver_checked = if optimization_enabled("B4") {
@@ -2442,7 +2488,8 @@ impl Inner {
                 .map_err(|_| "交付打包任务异常结束")??;
                 extra_wal_us += wal_delta_us;
                 checked = verified;
-                delivered
+                zip_publish_count = u64::from(delivered.1);
+                delivered.0
             };
             if should_trigger_fault(&id, "after_publish_zip") {
                 return Err("注入中断点：交付打包后模拟进程中断");
@@ -2484,6 +2531,11 @@ impl Inner {
             "resumed": resume,
             "reused_nodes": reused_nodes,
             "zip_publish_count": zip_publish_count,
+            "zip_publication": if job["engineering"]["accepted"] == true {
+                Some(if zip_publish_count == 1 { "created" } else { "reused" })
+            } else {
+                None
+            },
         });
 
         let sum_worker_us = |field: &str| -> u64 {
@@ -2680,7 +2732,7 @@ impl Inner {
         slot: usize,
         evidence: Option<&Value>,
         record_artifact: impl FnOnce(&Value) -> Result<(), &'static str>,
-    ) -> Result<Value, &'static str> {
+    ) -> Result<(Value, bool), &'static str> {
         let spec = cfg.spec;
         let files = if spec.multi_file {
             source_tree(&checked["files"]).map_err(|_| "已验证的源码集合无效")?
@@ -2771,10 +2823,11 @@ impl Inner {
         }
         let commit_started = Instant::now();
         let hash = metadata["zip_sha256"].as_str().ok_or("交付包缺少哈希")?;
-        publish_staged_zip(staged, &destination, hash).map_err(|_| "未能确认交付包落盘完整")?;
+        let created =
+            publish_staged_zip(staged, &destination, hash).map_err(|_| "未能确认交付包落盘完整")?;
         metadata["timing"]["commit_us"] = json!(commit_started.elapsed().as_micros() as u64);
         metadata["timing"]["publish_us"] = json!(publish_started.elapsed().as_micros() as u64);
-        Ok(metadata)
+        Ok((metadata, created))
     }
 }
 
@@ -3413,15 +3466,16 @@ fn publish_staged_zip(
     staged: tempfile::NamedTempFile,
     path: &Path,
     expected_zip: &str,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     staged.as_file().sync_all()?;
-    if let Err(error) = staged.persist_noclobber(path) {
-        if error.error.kind() != io::ErrorKind::AlreadyExists {
-            return Err(error.error);
-        }
-    }
+    let created = match staged.persist_noclobber(path) {
+        Ok(_) => true,
+        Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(err) => return Err(err.error),
+    };
     read_published_delivery(path, expected_zip)?;
-    sync_delivery_directory(path)
+    sync_delivery_directory(path)?;
+    Ok(created)
 }
 
 #[allow(dead_code)]
@@ -3651,6 +3705,21 @@ mod tests {
         let saved = ledger.read().unwrap().unwrap();
         assert_eq!(saved["phase"], "verified");
         assert_eq!(saved["verification"], verification);
+    }
+
+    #[test]
+    fn publish_receipt_distinguishes_create_from_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delivery.zip");
+        let offer = |bytes: &[u8]| {
+            let mut staged = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+            staged.write_all(bytes).unwrap();
+            publish_staged_zip(staged, &path, &digest(bytes))
+        };
+        assert!(offer(b"receipt").unwrap());
+        assert!(!offer(b"receipt").unwrap());
+        assert!(offer(b"different").is_err());
+        assert_eq!(fs::read(path).unwrap(), b"receipt");
     }
 
     #[test]
@@ -4012,9 +4081,31 @@ mod tests {
         let replay = run(true);
         assert_eq!(replay.iter().filter(|&&code| code == 202).count(), 1);
         assert_eq!(replay.iter().filter(|&&code| code == 200).count(), 15);
+        // A write that reached rename but could not confirm directory
+        // persistence must neither release capacity nor become dispatchable.
+        let retry = json!({"preset":"engineering", "project":"pricing",
+            "queue":true, "request_id":"ambiguous", "deadline_ms":60_000,
+            "tenant_id":"tenant_a", "deterministic_stub":true});
+        let fail_after_rename = |job: &Value| {
+            eng.inner.jobs.save(job)?;
+            Err(io::Error::other("injected parent sync failure"))
+        };
+        for _ in 0..2 {
+            assert_eq!(
+                eng.enqueue_with(&retry, "tenant_a", fail_after_rename)
+                    .status_code(),
+                500
+            );
+            let pending = eng.pending.lock();
+            assert_eq!(pending.len(), 2);
+            assert!(!pending.back().unwrap().confirmed);
+        }
+        assert_eq!(eng.submit(&retry).status_code(), 200);
+        assert_eq!(eng.pending.lock().len(), 2);
+        assert!(eng.pending.lock().iter().all(|j| j.confirmed));
         let distinct = run(false);
-        assert_eq!(distinct.iter().filter(|&&code| code == 202).count(), 7);
-        assert_eq!(distinct.iter().filter(|&&code| code == 429).count(), 9);
+        assert_eq!(distinct.iter().filter(|&&code| code == 202).count(), 6);
+        assert_eq!(distinct.iter().filter(|&&code| code == 429).count(), 10);
         assert_eq!(eng.pending.lock().len(), 8);
         assert!(eng.pending.lock().iter().all(|job| job.confirmed));
     }

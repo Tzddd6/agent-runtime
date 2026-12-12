@@ -6,7 +6,7 @@ Never derive success or E2E from the daemon's deadline_met.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -25,6 +25,15 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from isolation import counters, prepare_delegation, tree_pss
 from order_judge import RESPONSE, ROOT, check, judge, sha
+
+WATCH_PATH = ROOT / "tools/nn/publication_watch.py"
+sys.path.insert(0, str(WATCH_PATH.parent))
+from publication_watch import PublicationWatch
+
+
+def harness_hashes():
+    return {p.name: sha(p.read_bytes()) for p in (HERE / "order_ab.py", HERE / "order_judge.py", WATCH_PATH)}
+
 
 CLOCK = time.monotonic_ns
 INTERVAL_NS = 125_000_000
@@ -109,7 +118,8 @@ def terminal(port, path):
 def server(args, attempts):
     with (ThreadingHTTPServer(("127.0.0.1", 8000), Fixture) as provider,
           tempfile.TemporaryDirectory(prefix="state-", dir=args.out) as scratch,
-          (args.out / "aiosd.log").open("wb") as log):
+          (args.out / "aiosd.log").open("wb") as log, ExitStack() as watches):
+        watch = None
         provider.log_lock = threading.Lock()
         provider.log_path = args.out / "provider.jsonl"
         provider.log_path.touch()
@@ -139,7 +149,8 @@ def server(args, attempts):
             for action, data in [("save", profile), ("select", {"id": profile["id"]})]:
                 status, _ = request(port, "/api/model-profiles/" + action, data, csrf)
                 check(status == 200, f"local profile {action} HTTP {status}")
-            yield port, csrf
+            watch = watches.enter_context(PublicationWatch(Path(scratch) / "data" / "jobs"))
+            yield port, csrf, watch
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -150,6 +161,10 @@ def server(args, attempts):
                     proc.wait()
             proc.stdout.close()
             provider.shutdown()
+            # After daemon exit and outside the measured interval, verify final
+            # files independently of its telemetry. Keep the setup receipt too.
+            if watch is not None:
+                write(args.out / "publications.json", watch.snapshot())
 
 
 def order(port, csrf, index, target, out):
@@ -227,11 +242,10 @@ def arm(args):
                   interval_ms=125, deadline_ms=4000, delay_ms=80, python=sys.version,
                   sha256={k: sha((args.binary.parent / k).read_bytes())
                           for k in ("aiosd", "aios-worker", "aios-model-service")},
-                  harness_sha256={k: sha((HERE / k).read_bytes())
-                                  for k in ("order_ab.py", "order_judge.py")},
+                  harness_sha256=harness_hashes(),
                   request=REQUEST, response_sha256=sha(ANSWER))
     write(args.out / "config.json", config)
-    with server(args, attempts) as (port, csrf):
+    with server(args, attempts) as (port, csrf, watch):
         warm = order(port, csrf, -1, CLOCK(), args.out)
         write(args.out / "warmup.json", warm)
         check(warm["verified"], f"warmup failed: {warm.get('error', warm['outcome'])}")
@@ -247,6 +261,8 @@ def arm(args):
                     time.sleep(wait)
                 record(args.out / "arrivals.jsonl", {"index": i, "planned_ns": scheduled})
                 futures.append(pool.submit(order, port, csrf, i, scheduled, args.out))
+                if i % 16 == 0:
+                    watch.drain()
                 for future in list(futures):
                     if future.done():
                         rows.append(future.result())

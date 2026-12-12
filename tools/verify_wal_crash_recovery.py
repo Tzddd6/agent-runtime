@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,7 +17,11 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "nn"))
+from publication_watch import PublicationWatch, publication_counts
 
 PRICING_BUGGY_VALID_AST = """def line_total_cents(unit_cents, quantity, discount_pct):
     if unit_cents < 0 or quantity < 0 or discount_pct < 0 or discount_pct > 100:
@@ -187,14 +192,20 @@ def stop_proc(proc):
         proc.wait()
 
 
-def verify_point(point: str, args) -> dict:
+def verify_point(point: str, args, evidence: dict | None = None) -> dict:
+    if evidence is None:
+        evidence = {}
     mock = MockTwoRoundServer()
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, ExitStack() as watches:
             td_path = Path(td)
             data_dir = td_path / "data"
             data_dir.mkdir(parents=True, exist_ok=True)
             fault_dir = td_path / "faults"
+
+            jobs = data_dir / "jobs"
+            jobs.mkdir()
+            watch = watches.enter_context(PublicationWatch(jobs))
 
             # Phase 1: submit and trigger fault injection
             proc, port, csrf = start_aiosd(
@@ -230,6 +241,7 @@ def verify_point(point: str, args) -> dict:
                 }, csrf=csrf)
                 assert st == 200, sub
                 jid = sub["id"]
+                evidence["job_id"] = jid
                 interrupted = wait_job(port, jid)
                 assert interrupted["status"] == "interrupted", f"{point} did not interrupt: {interrupted}"
                 delivery = data_dir / "jobs" / f"{jid}_delivery.zip"
@@ -251,6 +263,12 @@ def verify_point(point: str, args) -> dict:
                 assert calls_at_interrupt == 2, f"{point}: expected 2 model calls before fault, got {calls_at_interrupt}"
             finally:
                 stop_proc(proc)
+                before = evidence["before_restart_publication"] = watch.snapshot()
+
+            counts, mutations = publication_counts(before)
+            assert not before["watch_loss"] and not mutations, before
+            assert counts == ({jid: 1} if published else {}), before
+            assert set(before["files"]) == ({jid} if published else set()), before
 
             # Phase 2: clean restart without fault, resume interrupted job
             proc2, port2, csrf2 = start_aiosd(
@@ -290,6 +308,9 @@ def verify_point(point: str, args) -> dict:
                 assert mock.calls == 2, f"{point}: REPLAY LEAK! mock calls={mock.calls}"
                 assert final["wal_recovery"]["resumed"] is True
                 assert final["wal_recovery"]["zip_publish_count"] == (0 if published else 1)
+                action = final["wal_recovery"].get("zip_publication")
+                if action is not None:  # legacy baselines only have zip_publish_count
+                    assert action == ("reused" if published else "created"), action
                 if published:
                     assert "publish_delivery" in final["wal_recovery"]["reused_nodes"]
                     after_stat = delivery.stat()
@@ -314,6 +335,16 @@ def verify_point(point: str, args) -> dict:
                         capture_output=True, text=True, timeout=15,
                     )
                     assert up.returncode == 0, up.stderr
+                # Close writers before sampling the whole two-process history.
+                stop_proc(proc2)
+                after = evidence["after_restart_publication"] = watch.snapshot()
+                counts, mutations = publication_counts(after)
+                assert not after["watch_loss"] and not mutations, after
+                assert dict(counts) == {jid: 1} and set(after["files"]) == {jid}, after
+                assert after["files"][jid]["sha256"] == zip_sha
+                if published:
+                    assert before["files"] == after["files"], "published ZIP replaced on resume"
+                assert mock.calls == calls_at_interrupt
                 return {
                     "fault_point": point,
                     "job_id": jid,
@@ -322,7 +353,9 @@ def verify_point(point: str, args) -> dict:
                     "reported_model_calls": final["model_calls"],
                     "zip_publish_count": final["wal_recovery"]["zip_publish_count"],
                     "reused_nodes": final["wal_recovery"]["reused_nodes"],
-                    "unique_publications": int(published) + final["wal_recovery"]["zip_publish_count"],
+                    "unique_publications": counts[jid],
+                    **evidence,
+                    "runtime_publication_action": action,
                     "zip_sha256": zip_sha,
                     "previous_zip_sha256": before_sha if published else None,
                     "previous_inode": before_stat.st_ino if published else None,
@@ -333,7 +366,10 @@ def verify_point(point: str, args) -> dict:
                     "passed": True,
                 }
             finally:
-                stop_proc(proc2)
+                if proc2.poll() is None:
+                    stop_proc(proc2)
+                if "after_restart_publication" not in evidence:
+                    evidence["after_restart_publication"] = watch.snapshot()
     finally:
         mock.close()
 
@@ -349,12 +385,20 @@ def main() -> int:
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
 
+    if not __debug__:
+        parser.error("verification requires enabled Python assertions")
     results = []
     for point in (
         "after_patch_round_2", "after_verify_round_2", "before_publish_zip",
         "after_publication_intent", "after_publish_zip", "before_final_state",
     ):
-        results.append(verify_point(point, args))
+        evidence = {}
+        try:
+            results.append(verify_point(point, args, evidence))
+        except Exception as exc:
+            traceback.print_exc()
+            results.append({"fault_point": point, "passed": False, **evidence,
+                            "error": f"{type(exc).__name__}: {exc}"})
 
     report = {
         "schema": "aios.r64_opt.wal_crash_recovery.v1",
@@ -363,8 +407,9 @@ def main() -> int:
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print("WAL_CRASH_RECOVERY_OK:", json.dumps(report, ensure_ascii=False))
-    return 0
+    label = "OK" if report["passed"] else "FAILED"
+    print(f"WAL_CRASH_RECOVERY_{label}:", json.dumps(report, ensure_ascii=False))
+    return 0 if report["passed"] else 1
 
 
 if __name__ == "__main__":

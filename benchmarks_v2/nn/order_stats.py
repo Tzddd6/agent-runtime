@@ -7,6 +7,7 @@ from statistics import fmean
 
 from order_ab import ANSWER, DEADLINE_NS, INTERVAL_NS, REQUEST, SIZE
 from order_judge import TESTS, check, sha
+from publication_watch import publication_counts
 
 
 def read(path):
@@ -80,7 +81,87 @@ def load_run(path, expected=None):
           and meta["http_429"] == sum(r.get("http") == 429 for r in rows)
           and meta["duration_s"] == (max(r["finished_ns"] for r in rows) - first) / 1e9,
           f"{path}: counts or duration mismatch")
-    return dict(config=config, meta=meta, rows=rows, provider=provider)
+    # Older sealed runs have no directory observer. Their timing and score
+    # remain valid; their telemetry alone cannot establish unique publication.
+    audit = None
+    if "publication_watch.py" in config.get("harness_sha256", {}):
+        evidence = path / "publications.json"
+        if evidence.is_file():
+            audit = audit_publications(read(evidence), rows, warmup)
+    return dict(config=config, meta=meta, rows=rows, provider=provider, publication=audit)
+
+
+def audit_publications(receipt, rows, warmup):
+    """Reconcile each physical job once in this daemon's private directory."""
+    counts, mutations = publication_counts(receipt)
+    files = receipt["files"]
+    expected = {}
+    mismatches = set()
+    setup = warmup["job_id"]
+    by_request = {}
+    by_job = {}
+    for row in [warmup, *rows]:
+        jid = row.get("job_id")
+        if row is not warmup and jid == setup:
+            mismatches.add(jid)
+        request_id = row.get("request", {}).get("request_id")
+        if jid and request_id:
+            first_id = by_request.setdefault(request_id, jid)
+            first_request = by_job.setdefault(jid, request_id)
+            if first_id != jid or first_request != request_id:
+                mismatches.add(jid)
+        if row.get("status") == "succeeded" or row.get("download_http") == 200:
+            digest = row.get("zip_sha256")
+            if not jid or not digest:
+                mismatches.add(jid or f"no-id-{row.get('index')}")
+                continue
+            if expected.setdefault(jid, digest) != digest:
+                mismatches.add(jid)
+            artifact = row.get("artifact") or {}
+            if artifact and (artifact.get("workflow_id") != jid or artifact.get("zip_sha256") != digest):
+                mismatches.add(jid)
+            wal = row.get("wal_recovery") or {}
+            action = wal.get("zip_publication")
+            if wal.get("zip_publish_count", 1) != 1 or action not in (None, "created"):
+                # Each arm starts fresh and does not exercise restart or resume.
+                mismatches.add(jid)
+    for jid in set(files) | set(counts) | set(expected):
+        if (counts[jid] != 1 or jid not in expected or jid not in files
+                or files[jid].get("sha256") != expected.get(jid)):
+            mismatches.add(jid)
+    orders = Counter()
+    for jid, n in counts.items():
+        if jid != setup:
+            # An idempotency bug can create two jobs for a single request.
+            # Keep unassociated events distinct and fail reconciliation above.
+            orders[by_job.get(jid, jid)] += n
+    return {
+        "watch_loss": bool(receipt["watch_loss"]),
+        "measured_jobs": len(set(expected) - {setup}),
+        "observed_publications": sum(orders.values()),
+        "duplicate_jobs": sum(n > 1 for n in orders.values()),
+        "duplicate_events": sum(n - 1 for n in orders.values()),
+        "modifications_or_removals": len(mutations),
+        "mismatched_job_ids": sorted(mismatches),
+    }
+
+
+def publication_summary(runs):
+    # IDs are deterministic across independent arms. Combining their counters
+    # before checking for a repeat would falsely report every second delivery.
+    audits = [r["publication"] for r in runs if r.get("publication") is not None]
+    missing = len(runs) - len(audits)
+    total = {key: sum(a[key] for a in audits) for key in (
+        "watch_loss", "measured_jobs", "observed_publications", "duplicate_jobs",
+        "duplicate_events", "modifications_or_removals")}
+    inconsistent = sum(len(a["mismatched_job_ids"]) for a in audits)
+    reported = sum(((row.get("wal_recovery") or {}).get("zip_publish_count") or 0) > 1
+                   for run in runs for row in run.get("rows", []))
+    confirmed = not missing and not total["watch_loss"] and total["measured_jobs"] > 0
+    failed = reported or total["duplicate_events"] or total["modifications_or_removals"] or inconsistent
+    return {**total, "observed_runs": len(audits), "missing_runs": missing,
+            "mismatched_jobs": inconsistent, "runtime_duplicate_rows": reported,
+            "passed": False if failed else (True if confirmed else None)}
 
 
 def summarize(runs):
@@ -99,6 +180,7 @@ def summarize(runs):
         times[stage] = [x for x in values if x is not None]
     dist = {field: {"n": len(xs), **{f"p{q}": percentile(xs, q / 100)
                                       for q in (50, 95, 99)}} for field, xs in times.items()}
+    publication = publication_summary(runs)
     meta = [run["meta"] for run in runs]
     duration = sum(m["duration_s"] for m in meta)
     count = sum(r["on_time"] for r in rows)
@@ -121,8 +203,10 @@ def summarize(runs):
         "leftover_groups": sum(len(m["leftovers"]) for m in meta),
         "provider_calls_including_warmup": sum(len(run["provider"]) for run in runs),
         "telemetry_missing": sum("telemetry_error" in r for r in rows),
-        "duplicate_publish_rows": sum((r.get("wal_recovery") or {}).get("zip_publish_count", 0) > 1
-                                      for r in rows),
+        "publication_audit": publication,
+        "duplicate_publish_rows": publication["duplicate_jobs"] if (
+            publication["duplicate_jobs"] or publication["passed"] is True
+        ) else None,
         "publication_receipts": sum("zip_publish_count" in (r.get("wal_recovery") or {}) for r in rows),
         "distributions": dist,
     }
@@ -162,7 +246,8 @@ def compare(blocks):
     return {
         "arms": arms, "measured_blocks": len(blocks), "block_metrics": series,
         "paired_block_bootstrap": paired, "pooled_p95_reduction": gain,
-        "goals": {"on_time": arms["B"]["on_time_per_120"] >= 110,
+        "goals": {"unique_publication": arms["B"]["publication_audit"]["passed"],
+                  "on_time": arms["B"]["on_time_per_120"] >= 110,
                   "http_429": arms["B"]["http_429_per_120"] <= 5,
                   "p95": gain is not None and gain >= .30},
     }

@@ -12,6 +12,7 @@ import threading
 
 from order_ab import ANSWER, ROOT, prepare_delegation, record, write
 from order_judge import RESPONSE, check, judge, sha
+from publication_watch import PublicationWatch, publication_counts
 
 sys.path.insert(0, str(ROOT / "tools"))
 from verify_wal_crash_recovery import http_json, start_aiosd, stop_proc, wait_job
@@ -59,7 +60,17 @@ def daemon(artifacts, scratch, attempts, port, point=None):
 
 
 def demonstrate(artifacts, out, attempts, scratch, provider):
-    (scratch / "data").mkdir()
+    jobs = scratch / "data/jobs"
+    jobs.mkdir(parents=True)
+    with PublicationWatch(jobs) as watch:
+        try:
+            demonstrate_with_watch(artifacts, out, attempts, scratch, provider, watch)
+        finally:
+            # Also preserve physical events when the service or a demo check fails.
+            write(out / "publications.json", watch.snapshot())
+
+
+def demonstrate_with_watch(artifacts, out, attempts, scratch, provider, watch):
     request = dict(project="order_service", preset="engineering", workers=2,
                    deterministic_stub=False, allow_repair_round_2=True,
                    model_budget={"calls": 2, "output_tokens": 4096})
@@ -78,7 +89,10 @@ def demonstrate(artifacts, out, attempts, scratch, provider):
         # Kill only the isolated daemon we launched after it has recorded interruption.
         old.kill()
         before["exit"] = old.wait(timeout=10)
-        write(out / "interrupted.json", before)
+    initial = before["before_restart_publication"] = watch.snapshot()
+    write(out / "interrupted.json", before)
+    check(not initial["events"] and not initial["files"] and not initial["watch_loss"],
+          "unexpected or unobserved ZIP activity before restart")
     with daemon(artifacts, scratch, attempts, provider.server_port) as (new, port, csrf):
         code, reply = http_json(port, "POST", "/api/jobs", dict(request, resume_job_id=job_id), csrf)
         check(code == 200 and reply["id"] == job_id, f"resume HTTP {code}")
@@ -87,7 +101,8 @@ def demonstrate(artifacts, out, attempts, scratch, provider):
         wal = final["wal_recovery"]
         check(wal["resumed"] and {"patch_round_2", "verify_round_2"} <= set(wal["reused_nodes"]),
               "missing checkpoint reuse")
-        check(wal["zip_publish_count"] == 1 and final["model_calls"] == provider.calls == 2,
+        check(wal["zip_publish_count"] == 1 and wal.get("zip_publication", "created") == "created"
+              and final["model_calls"] == provider.calls == 2,
               "unexpected repeated call or delivery")
         code, raw = http_json(port, "GET", f"/api/jobs/{job_id}/download")
         check(code == 200 and sha(raw) == final["engineering"]["artifact"]["zip_sha256"],
@@ -95,16 +110,33 @@ def demonstrate(artifacts, out, attempts, scratch, provider):
         (out / "order.zip").write_bytes(raw)
         grade = judge(raw, job_id)
         check(grade["passed"], "independent ZIP tests failed")
+        delivered = watch.snapshot()
         code, _ = http_json(port, "POST", "/api/jobs", dict(request, resume_job_id=job_id), csrf)
-        check(code == 409, "duplicate resume was not rejected")
         code_again, again = http_json(port, "GET", f"/api/jobs/{job_id}/download")
-        check(code_again == 200 and again == raw and provider.calls == 2, "delivery changed")
-        write(out / "resumed.json", dict(job_id=job_id, pid=new.pid, wal_recovery=wal,
-              provider_calls=provider.calls, judge=grade, zip_sha256=sha(raw),
-              duplicate_resume_http=code, repeated_download_identical=True))
-        print(f"新进程 {new.pid} 复用 {', '.join(wal['reused_nodes'])}。"
-              f"模型调用仍为 {provider.calls} 次，发布 {wal['zip_publish_count']} 次。"
-              "重复恢复返回 409，两次下载一致，3 个公开和 2 个隐藏测试全部通过。")
+    # The original watch remains live until the second daemon exits.
+    after = watch.snapshot()
+    counts, mutations = publication_counts(after)
+    duplicates = sum(n - 1 for n in counts.values())
+    identical = code_again == 200 and again == raw
+    unique = (not after["watch_loss"] and not mutations and counts == {job_id: 1}
+              and set(after["files"]) == {job_id}
+              and after["files"][job_id]["sha256"] == sha(raw)
+              and after == delivered)
+    passed = unique and code == 409 and identical and provider.calls == 2
+    write(out / "resumed.json", dict(
+        job_id=job_id, pid=new.pid, wal_recovery=wal, provider_calls=provider.calls,
+        judge=grade, zip_sha256=sha(raw), duplicate_resume_http=code,
+        repeated_download_http=code_again, repeated_download_identical=identical,
+        repeated_zip_sha256=sha(again) if isinstance(again, bytes) else None,
+        before_duplicate_resume=delivered, after_restart_publication=after,
+        observed_publications=counts[job_id], duplicate_publications=duplicates,
+        unique_publication_verified=unique, passed=passed))
+    check(code == 409, "duplicate resume was not rejected")
+    check(identical and provider.calls == 2, "delivery or model call count changed")
+    check(unique, "ZIP publication missing, repeated, changed or incompletely observed")
+    print(f"新进程 {new.pid} 复用 {', '.join(wal['reused_nodes'])}。"
+          f"模型调用仍为 {provider.calls} 次。跨进程观察到发布 {counts[job_id]} 次，重复 {duplicates} 次。"
+          "重复恢复返回 409，两次下载与落盘 ZIP 的 SHA-256 一致，3 个公开和 2 个隐藏测试全部通过。")
 
 
 def main():

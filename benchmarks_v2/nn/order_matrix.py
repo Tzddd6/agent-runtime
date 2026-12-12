@@ -13,7 +13,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 
-from order_ab import HERE, ROOT, SIZE, launch, record, write
+from order_ab import HERE, ROOT, SIZE, harness_hashes, launch, record, write
 from order_judge import check, judge, sha
 from order_stats import compare, load_run, read, summarize
 
@@ -27,6 +27,8 @@ EXPLANATION = {
     "provenance": "Reconstruction. Historical release opt-evidence.tar.gz contained records, "
                   "not this driver. It used 2x60 per arm. Single tenant inferred from all "
                   "baseline_reused and delay inferred from ~82 ms model_call.",
+    "publication": "Linux directory events and final file digests, per daemon and job ID. "
+                   "Independent rounds may repeat IDs. Missing or incomplete watches are inconclusive.",
     "rate": "All 120 scheduled arrivals per run, including rejections, timeouts and late work.",
     "e2e_ms": "Planned arrival through last downloaded ZIP byte, all complete downloads, "
               "including late and independently rejected ZIPs. Success requires independent 3+2.",
@@ -53,8 +55,7 @@ def spec(binary, source, disable):
         "sha256": {k: sha((binary.parent / k).read_bytes())
                    for k in ("aiosd", "aios-worker", "aios-model-service")},
         "size": SIZE, "python": sys.version,
-        "harness_sha256": {k: sha((HERE / k).read_bytes())
-                           for k in ("order_ab.py", "order_judge.py")},
+        "harness_sha256": harness_hashes(),
     }
 
 
