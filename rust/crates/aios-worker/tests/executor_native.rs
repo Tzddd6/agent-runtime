@@ -94,6 +94,7 @@ fn config(python: PathBuf, backend: &str) -> ExecutorConfig {
         worker_binary: worker_binary(),
         backend: backend.to_owned(),
         env_path: std::env::var("PATH").unwrap_or_default(),
+        python_pycache_prefix: None,
     }
 }
 

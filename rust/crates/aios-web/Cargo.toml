@@ -38,4 +38,4 @@ libc.workspace = true
 socket2 = { version = "0.6", features = ["all"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", features = ["event", "net"] }
+rustix = { version = "1", features = ["event", "net", "process"] }
