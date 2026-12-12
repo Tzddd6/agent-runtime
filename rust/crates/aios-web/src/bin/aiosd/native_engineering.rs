@@ -188,6 +188,19 @@ fn model_gate() -> Option<&'static ModelConcurrencyGate> {
     .as_ref()
 }
 
+fn configured_tester_cpu_milli(
+    policy: Option<&ComposedHarnessPolicy>,
+    configured: Option<&str>,
+) -> u64 {
+    if let Some(policy) = policy {
+        return policy.env.cpu_milli;
+    }
+    configured
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| (100..=2000).contains(value))
+        .unwrap_or(400)
+}
+
 fn configured_slot_capacity() -> usize {
     let configured = std::env::var("AIOS_MAX_CONCURRENT_JOBS")
         .ok()
@@ -1227,10 +1240,12 @@ impl NativeEngineering {
             .as_ref()
             .map(|p| p.general.context_byte_budget)
             .unwrap_or(16000);
-        let tester_cpu_milli = harmony_policy
-            .as_ref()
-            .map(|p| p.env.cpu_milli)
-            .unwrap_or(400);
+        let tester_cpu_milli = configured_tester_cpu_milli(
+            harmony_policy.as_ref(),
+            std::env::var("AIOS_ENGINEERING_TESTER_CPU_MILLI")
+                .ok()
+                .as_deref(),
+        );
         let tester_memory_bytes = harmony_policy
             .as_ref()
             .map(|p| p.env.memory_bytes)
@@ -2398,6 +2413,11 @@ impl Inner {
             "verify_worker": checked["worker_timing"],
             "verify_evaluator": checked["evaluator_timing"],
             "verify_worker_cpu": checked["worker_receipt"]["usage"]["cpu.stat"],
+            "tester_limits": {
+                "cpu_milli": cfg.tester_cpu_milli,
+                "memory_bytes": cfg.tester_memory_bytes,
+                "pids_max": cfg.tester_pids_max,
+            },
         });
         job["results"] = json!({
             "baseline": baseline["public"],
@@ -3677,6 +3697,80 @@ mod tests {
         assert_eq!(job["deadline_met"], false);
         finish_deadline(&mut job, None, at);
         assert!(job["deadline_met"].is_null());
+    }
+
+    #[test]
+    fn tester_cpu_limit_defaults_to_four_hundred_milli() {
+        for configured in [None, Some(""), Some("400")] {
+            assert_eq!(configured_tester_cpu_milli(None, configured), 400);
+        }
+        assert_eq!(configured_tester_cpu_milli(None, Some("100")), 100);
+        assert_eq!(configured_tester_cpu_milli(None, Some("2000")), 2000);
+    }
+
+    #[test]
+    fn tester_cpu_limit_rejects_invalid_diagnostic_values() {
+        for configured in ["99", "2001", "-1", "1.5", "abc", " 400", "400 "] {
+            assert_eq!(configured_tester_cpu_milli(None, Some(configured)), 400);
+        }
+    }
+
+    #[test]
+    fn harmony_policy_tester_cpu_limit_ignores_diagnostic_override() {
+        let policy = ComposedHarnessPolicy {
+            candidate_id: "review-fixture".into(),
+            preference_name: "review".into(),
+            preference_weights: [1.0, 0.0, 0.0],
+            general: GeneralHarness::default(),
+            env: aios_harmony::EnvAdaptation {
+                cpu_milli: 750,
+                ..aios_harmony::EnvAdaptation::default()
+            },
+            objectives: ObjectiveVector {
+                correctness: 1.0,
+                security_compliance: 1.0,
+                efficiency: 1.0,
+            },
+            generation: 1,
+            is_canary: false,
+        };
+        for configured in [None, Some("100"), Some("2000"), Some("invalid")] {
+            assert_eq!(configured_tester_cpu_milli(Some(&policy), configured), 750);
+        }
+    }
+
+    #[test]
+    fn selected_tester_cpu_limit_reaches_dag_resources() {
+        let spec = project_spec("pricing").unwrap();
+        let cfg = JobExecutionConfig {
+            spec,
+            max_output_tokens: 2048,
+            max_calls: 1,
+            max_patch_rounds: 1,
+            allow_repair_round_2: false,
+            thinking_mode: "provider_default".into(),
+            worker_timeout_s: 5.0,
+            context_byte_budget: 8192,
+            tester_cpu_milli: configured_tester_cpu_milli(None, Some("1250")),
+            tester_memory_bytes: 64 * 1024 * 1024,
+            tester_pids_max: 4,
+            harmony_policy: None,
+            policy_task_type: "engineering".into(),
+            harmony_auto_evolve: false,
+            harmony_auto_promote_canary: false,
+            tenant_id: "tenant_limits".into(),
+            http_admission_ms: 1.0,
+            blocking_queue_ms: 1.0,
+            deadline: Some(Instant::now() + Duration::from_secs(10)),
+            deadline_duration: Some(Duration::from_secs(10)),
+            submitted_at: Some(Instant::now()),
+        };
+        let verify = plan(false, &cfg)
+            .into_iter()
+            .find(|node| node.id == "verify")
+            .unwrap();
+        assert_eq!(verify.resources.cpu_milli, cfg.tester_cpu_milli);
+        assert_eq!(verify.resources.cpu_milli, 1250);
     }
 
     #[test]
