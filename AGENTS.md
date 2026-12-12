@@ -47,3 +47,40 @@
    - 所有正式远端验收与基准证据均以 `tianhuoyun` 实测为准（动态绑定实测主机与 OS 指纹），严禁继续在 `NNserver` 上执行测试，严禁伪造或混用非目标平台验收证据；若 `tianhuoyun` 临时不可达，优先排查其连接路径，仍不可达时静默等待 30 分钟后重试。
 5. **主架构收敛原则**：
    - 确立 **`aiosd` + 薄且零 FFI 税的 Rust 原生 Python SDK（`_aios_native`）** 为唯一主架构；历史纯 Python 后端（`AIOS_BACKEND=python`）冻结为兼容层，不再做双份功能叠加。
+
+## 4. NN 全量优化交接（2026-12-12，本轮用户指令优先）
+
+### 交接入口与边界
+
+本轮使用 NN 独立分支 `nn/offline-20261212-bcae`，起点 `db321b08f68e6c8061ca6d799e5be9fbdb3f6a41`，上游 Tzddd6/agent-runtime。本机只作 SSH 控制、传输与任务登记。开发、构建、测试、制图和验收都在 NN，禁止付费模型。使用 `ssh -o BatchMode=yes -o StrictHostKeyChecking=yes NN`，确认 ED25519 指纹 `SHA256:U6TRwQpXjEKpNG11Oh3W5J8AvpcGgyRX2gHaNrdy6xY`，主机 C202612042310037，openEuler 24.03 LTS（原 tianhuoyun，严禁混用 NNserver）。重装或密钥变更先独立核实。登录后：
+
+```bash
+runuser -u aiosqa -- bash
+export D=/var/tmp/nn-bcae
+cd "$D/repo"
+source "$D/env"  # 确认文件由 aiosqa 持有
+git status --short --branch
+git log -5 --oneline
+cat "$D/WORK.md"
+df -h /var/tmp /tmp
+```
+
+若环境文件丢失，设置 PATH 前缀 `/var/tmp/aiosqa-home/toolchain/rust/bin`，激活 `/var/tmp/aiosqa-home/accept-venv/bin/activate`，设置 LIBRARY_PATH 与 LD_LIBRARY_PATH 为 `/var/tmp/aiosqa-home/toolchain/python312/lib`，XDG_RUNTIME_DIR=/run/user/1000，DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus。基线与候选分开 CARGO_TARGET_DIR，离线 locked。已有旧仓与结果只读。用户允许使用 NN 本地台账 `$D/WORK.md` 代替 Concord，主会话 NN-OFFLINE-20261212 负责本文、交叉整合、锁文件、门禁和串行跑分，沿用第 2 节目录所有权。禁止更改 AGY 协议与 ZCode 报告。更新台账、实际命令、退出码、失败与下一步，每阶段同步本文并独立留痕。
+
+### 任务与可回退要求
+
+- A1 剩余预算、阶段成本与租户公平。A2 PSI、积压、急件完成率闭环，超时解冻与防饥饿。A3 增量入度、反向依赖、稳定就绪集与关键路径。A4 WAL 终态批量持久化后才释放下游。A5 冷启、可信预加载与温热池对比，维持一次性隔离回收。A6 意图、副作用、检查点、发布与状态落盘的中断恢复。
+- B1 锁内预占、锁外持久化、确认或回滚，保容量与幂等。B2 增量索引与周期校准。B3 ContextStore 缩短锁、ACL/压缩/事务。B4 ZIP 构建、暂存、隔离复判、回执和发布分段。B5 Python 判题启动，公开隐藏独立。B6 epoll、状态快照、连接与请求。B7 密封 memfd、映射、传输、Tree PSS。B8 确定性离线服务、前缀路由、准入、TTFT 与取消回收。
+- C 订单 ABBA 驱动、独立判题器、全量逐请求与恢复证据、资源和计时、统计。B 负责其目录内 deadline_met 必须覆盖复判与发布。各组负责所辖 fmt 与 Clippy，主会话整合。每项优化独立开关与回归，单项和组合实测，正确性、隔离、持久性、公平退化须修复或回退。
+
+### 阶段、标准与恢复
+
+1. `$D/frozen` 保存主机、CPU、内存、内核、OS、cgroup v2、PSI、Landlock、Docker、Rust、Python、依赖版本及基线/历史/候选的源码和二进制 SHA-256。先复测 DeepOpt 再优化。诊断写 `$D/diagnostic`，正式写 `$D/formal`，构建日志写 `$D/logs`。每次新 run 单独目录，禁止混用、覆盖、重算分母。先检查进程、锁、退出码、完整请求数与哈希，再恢复首个未完整块，失败尝试另存，勿盲目重跑或替换差数据。
+2. 订单每臂独立进程与 cgroup，2 核、1 GiB、8 单/秒、4 秒截止，16/32 并发各 2 预热块和至少 10 计量 ABBA 块，每轮每臂 120 单。租户、序列、模型响应、队列容量、难度和判题固定。计时从计划到达到完整 ZIP 下载，独立 3 公开 + 2 隐藏全过且 ≤4 秒才算成功，另列含外部判题的严格口径。全留 429、失败、迟到、超时、取消。报告通过率、有效吞吐、排队、CPU、内存、P50/P95/P99 和 95% CI。
+3. 串行运行真实 LangGraph、AutoGen、Ray、Docker、Direct asyncio 对照。B1 密度冷启与替换，B2 急件 SLO、Jain 与后台吞吐，B3 F1–F5 恢复隔离与副作用，B4 上下文、IPC 线上字节与物理内存，B5A 离线 TTFT、前缀与流吞吐，B6 A0–A6 和裸执行。加测 DAG 100/1000/10000 节点，工程历史 0/1000/10000 条。
+4. 在 rust/ 依次执行 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings`、`PYO3_BUILD_EXTENSION_MODULE=1 cargo build --workspace --release --offline --locked`、`cargo test --workspace --offline --locked`。Python 原生 SDK、Web 压测、并发工程、独立 ZIP、故障注入、长稳，刷新交付清单，干净树运行 `tools/FINAL_CHECK_RUST.sh --release-soak`，N0–N7 全验。正式 B1–B6 须与同次验收主机、源码清单与二进制哈希一致。
+5. 冲刺目标为两档各 ≥110/120，429 ≤5/120，订单 P95 降 ≥30%，160 并发状态 P95 ≤5 ms（冲刺 3 ms），急件 P95 ≤200 ms，健康分支 100%，重复副作用与重复发布均 0，DAG 调度降 ≥40%，共享上下文内存降 ≥20%。历史 86/120、34/120 和 399.23 ms 仅作线索。由原始记录自动出数，披露未达标与适用条件。交付源码、本文、可校验原始包、订单/尾延迟/队列/调度/零拷贝/恢复/扩展/消融八图、一键复现和高负载、抢占、中断复用及唯一交付现场演示。
+
+### 进度（最新优先）
+
+- 2026-12-12 S0 已核验 SSH 指纹、系统与完整基线提交。复用 NN 旧仓对象并补齐缺失提交，在独立副本开始交接。S1 待冻结与复测，S2–S5 尚未验收。系统盘余量低，先核查并清理无占用的可再生中间文件，保留历史证据。
