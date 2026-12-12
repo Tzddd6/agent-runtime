@@ -169,6 +169,39 @@ impl Cache {
     }
 }
 
+/// Content identity and optional compression may be calculated before the
+/// store mutex is taken. Publication and ACL changes remain transactional.
+/// Private fields bind the digest to its exact input bytes.
+pub struct PreparedContext {
+    raw: Vec<u8>,
+    digest: String,
+    compressed: Option<Vec<u8>>,
+}
+
+impl PreparedContext {
+    pub fn new(raw: Vec<u8>, gzip_threshold: usize) -> Result<Self> {
+        if raw.len() > LIMIT {
+            return Err(Error::Invalid("Context object exceeds limit".into()));
+        }
+        let digest = sha256_hex(&raw);
+        let compressed = compress_if_useful(&raw, gzip_threshold)?;
+        Ok(Self {
+            raw,
+            digest,
+            compressed,
+        })
+    }
+}
+
+fn compress_if_useful(raw: &[u8], threshold: usize) -> Result<Option<Vec<u8>>> {
+    if raw.len() < threshold {
+        return Ok(None);
+    }
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::new(6));
+    gzip.write_all(raw)?;
+    Ok(Some(gzip.finish()?).filter(|v| v.len() < raw.len()))
+}
+
 pub struct ContextStore {
     root: PathBuf,
     index: PathBuf,
@@ -337,6 +370,9 @@ impl ContextStore {
         let tx = db.unchecked_transaction()?;
         for (id, update) in changes {
             match update {
+                Some((meta, acl)) if crate::optimization_enabled("B3") => {
+                    tx.prepare_cached(UPSERT)?.execute(params![id, meta, acl])?;
+                }
                 Some((meta, acl)) => {
                     tx.execute(UPSERT, params![id, meta, acl])?;
                 }
@@ -355,31 +391,63 @@ impl ContextStore {
         raw: Vec<u8>,
         authorized: &[String],
         tags: &[String],
-        mut hook: Writer<'_>,
+        hook: Writer<'_>,
     ) -> Result<String> {
         if raw.len() > LIMIT {
             return Err(Error::Invalid("Context object exceeds limit".into()));
         }
-        let raw_len = raw.len() as u64;
         let digest = sha256_hex(&raw);
+        let compressed = if self.records.contains_key(&format!("ctx_{digest}")) {
+            None
+        } else {
+            compress_if_useful(&raw, self.gzip_threshold)?
+        };
+        self.put_prepared(
+            owner,
+            PreparedContext {
+                raw,
+                digest,
+                compressed,
+            },
+            authorized,
+            tags,
+            hook,
+        )
+    }
+
+    pub fn put_prepared(
+        &mut self,
+        owner: &str,
+        payload: PreparedContext,
+        authorized: &[String],
+        tags: &[String],
+        mut hook: Writer<'_>,
+    ) -> Result<String> {
+        let PreparedContext {
+            raw,
+            digest,
+            compressed,
+        } = payload;
+        let raw_len = raw.len() as u64;
         let id = format!("ctx_{digest}");
         if let Some(record) = self.records.get(&id) {
-            let mut next = record.clone();
-            next.acl.insert(owner.into());
-            next.acl.extend(authorized.iter().cloned());
-            next.holders.insert(owner.into());
-            next.sync_holders();
-            self.write(&[next.upsert(&id)], &mut hook)?;
-            self.records.insert(id.clone(), next);
+            // A caller-provided writer must still observe each operation.
+            let unchanged = hook.is_none()
+                && crate::optimization_enabled("B3")
+                && record.holders.contains(owner)
+                && record.acl.contains(owner)
+                && authorized.iter().all(|reader| record.acl.contains(reader));
+            if !unchanged {
+                let mut next = record.clone();
+                next.acl.insert(owner.into());
+                next.acl.extend(authorized.iter().cloned());
+                next.holders.insert(owner.into());
+                next.sync_holders();
+                self.write(&[next.upsert(&id)], &mut hook)?;
+                self.records.insert(id.clone(), next);
+            }
             self.dedup_hits += 1;
         } else {
-            let compressed = if raw.len() >= self.gzip_threshold {
-                let mut gzip = GzEncoder::new(Vec::new(), Compression::new(6));
-                gzip.write_all(&raw)?;
-                Some(gzip.finish()?).filter(|v| v.len() < raw.len())
-            } else {
-                None
-            };
             let disk_bytes = compressed.as_deref().unwrap_or(&raw);
             let path = self.root.join(format!(
                 "{id}{}",
@@ -563,12 +631,21 @@ impl ContextStore {
             if next.contains_key(id) {
                 continue;
             }
-            let mut record = self.record(id)?.clone();
-            if !record.acl.contains(grantor) {
+            let current = self.record(id)?;
+            if !current.acl.contains(grantor) {
                 return Err(Error::Denied(format!(
                     "Agent '{grantor}' cannot grant access to '{id}'"
                 )));
             }
+            // Validate the grantor even if the target already has access.
+            if hook.is_none()
+                && crate::optimization_enabled("B3")
+                && current.acl.contains(target)
+                && (!retain || current.holders.contains(target))
+            {
+                continue;
+            }
+            let mut record = current.clone();
             record.acl.insert(target.into());
             if retain {
                 record.holders.insert(target.into());
@@ -667,6 +744,53 @@ impl ContextStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_context_preserves_acl_and_writer_contract_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ContextStore::open(dir.path(), 1, 1, true).unwrap();
+        let raw = vec![b'x'; 4096];
+        let payload = PreparedContext::new(raw.clone(), 1).unwrap();
+        assert!(payload.compressed.is_some());
+        let id = store
+            .put_prepared("owner", payload, &["reader".into()], &[], None)
+            .unwrap();
+        let ids = std::slice::from_ref(&id);
+        assert!(matches!(
+            store.grant(ids, "unknown", "reader", false, None),
+            Err(Error::Denied(_))
+        ));
+        store.grant(ids, "owner", "reader", false, None).unwrap();
+        store.grant(ids, "owner", "reader", true, None).unwrap();
+        let mut writes = 0;
+        store
+            .grant(
+                ids,
+                "owner",
+                "reader",
+                true,
+                Some(&mut |_| {
+                    writes += 1;
+                    Ok(())
+                }),
+            )
+            .unwrap();
+        assert_eq!(writes, 1);
+        assert_eq!(
+            store
+                .put("owner", raw.clone(), &["reader".into()], &[], None)
+                .unwrap(),
+            id
+        );
+        drop(store);
+        let mut reopened = ContextStore::open(dir.path(), 1, 1, true).unwrap();
+        assert_eq!(reopened.held("reader"), ids);
+        assert_eq!(&reopened.get(&id, "reader").unwrap()[..], raw.as_slice());
+        assert!(matches!(
+            reopened.get(&id, "unknown"),
+            Err(Error::Denied(_))
+        ));
+    }
 
     #[test]
     fn warm_cache_shares_bytes_and_evicts_by_second_most_recent_access() {

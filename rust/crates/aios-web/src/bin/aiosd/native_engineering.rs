@@ -9,7 +9,8 @@ use aios_harmony::{ComposedHarnessPolicy, HarmonyHarnessManager, ParetoArchive};
 use aios_ipc::{Envelope, Mailboxes};
 use aios_proto::{Operation, PsiMetrics, PsiThresholds, ResourceLimits};
 use aios_scheduler::drf::{DRFAdmissionController, RuntimeFeedbackObservation};
-use aios_storage::{context_store::ContextStore, job_store::JobStore};
+use aios_storage::context_store::PreparedContext;
+use aios_storage::{context_store::ContextStore, job_store::JobStore, optimization_enabled};
 use aios_web::{
     engineering::{
         build_delivery_zip_bytes_with_evidence, compute_tree_sha256, sanitize_context_for_model,
@@ -46,6 +47,7 @@ use tokio::sync::{broadcast, Notify};
 const ORDER_PROJECT: &str = "order_service";
 const DEFAULT_WORKER_SECONDS: f64 = 15.0;
 const ZIP_LIMIT: usize = 16 * 1024 * 1024;
+const CONTEXT_GZIP_THRESHOLD: usize = 32 * 1024;
 const MAX_ENGINEERING_CONTEXT_BYTES: usize = 1024 * 1024;
 const PSI_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_CONCURRENT_JOBS: usize = 4;
@@ -194,7 +196,10 @@ fn configured_slot_capacity() -> usize {
         .unwrap_or(MAX_CONCURRENT_JOBS);
     #[cfg(target_os = "linux")]
     if let Ok(membership) = fs::read_to_string("/proc/self/cgroup") {
-        if let Some(path) = membership.lines().find_map(|line| line.strip_prefix("0::/")) {
+        if let Some(path) = membership
+            .lines()
+            .find_map(|line| line.strip_prefix("0::/"))
+        {
             let root = Path::new("/sys/fs/cgroup");
             return root
                 .join(path)
@@ -220,7 +225,36 @@ fn engineering_slots_from_quota(limit: &str) -> Option<usize> {
     Some(quota.saturating_mul(2).div_ceil(period).clamp(1, 16) as usize)
 }
 
+// Serialize only equal request ids. No mutex is held while looking up a
+// durable record or syncing it to disk. Failed writers wake all same-id retries.
+#[derive(Default)]
+struct AdmissionChecks {
+    checking: Mutex<std::collections::BTreeSet<String>>,
+    changed: Condvar,
+}
+
+struct AdmissionCheck<'a>(&'a AdmissionChecks, &'a str);
+
+impl AdmissionChecks {
+    fn enter<'a>(&'a self, id: &'a str) -> AdmissionCheck<'a> {
+        let mut checking = self.checking.lock();
+        while checking.contains(id) {
+            self.changed.wait(&mut checking);
+        }
+        checking.insert(id.to_owned());
+        AdmissionCheck(self, id)
+    }
+}
+
+impl Drop for AdmissionCheck<'_> {
+    fn drop(&mut self) {
+        self.0.checking.lock().remove(self.1);
+        self.0.changed.notify_all();
+    }
+}
+
 struct PendingJob {
+    confirmed: bool,
     id: String,
     request: Value,
     tenant: String,
@@ -235,6 +269,7 @@ pub struct NativeEngineering {
     slot_capacity: usize,
     proposer: Option<ProposePatch>,
     pending: Mutex<VecDeque<PendingJob>>,
+    checks: AdmissionChecks,
     dispatcher: Mutex<Option<JoinHandle<()>>>,
     model_ready: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
@@ -352,11 +387,16 @@ impl WorkflowContextHook for ScopedContext {
             .map(|id| self.identity(id))
             .collect::<Vec<_>>();
         let owner = self.identity(owner);
-        let id = self
-            .store
-            .lock()
-            .put(&owner, bytes, &names, &[], None)
-            .map_err(|_| "engineering context write failed".to_owned())?;
+        let id = if optimization_enabled("B3") {
+            PreparedContext::new(bytes, CONTEXT_GZIP_THRESHOLD).and_then(|payload| {
+                self.store
+                    .lock()
+                    .put_prepared(&owner, payload, &names, &[], None)
+            })
+        } else {
+            self.store.lock().put(&owner, bytes, &names, &[], None)
+        }
+        .map_err(|_| "engineering context write failed".to_owned())?;
         for reader in names {
             self.send_context(&id, &owner, &reader, false)?;
         }
@@ -372,16 +412,23 @@ impl WorkflowContextHook for ScopedContext {
         let reader = self.identity(reader);
         let token = self.token(&reader);
         let message = self.mailbox.receive_reference(&reader, id, Some(&token))?;
-        let view = self
-            .store
-            .lock()
-            .structural_view(
-                id,
-                &reader,
-                prompt_budget.min(MAX_ENGINEERING_CONTEXT_BYTES),
-                None,
-            )
-            .map_err(|_| "engineering context reference unavailable or unauthorized".to_owned())?;
+        let budget = prompt_budget.min(MAX_ENGINEERING_CONTEXT_BYTES);
+        let unavailable = || "engineering context reference unavailable or unauthorized".to_owned();
+        let view = if optimization_enabled("B3") {
+            // ACL and integrity are checked before handing out immutable bytes.
+            let raw = self
+                .store
+                .lock()
+                .get(id, &reader)
+                .map_err(|_| unavailable())?;
+            let text = std::str::from_utf8(&raw).map_err(|_| unavailable())?;
+            aios_proto::structural_budget_view(id, text, budget, None).map_err(|_| unavailable())?
+        } else {
+            self.store
+                .lock()
+                .structural_view(id, &reader, budget, None)
+                .map_err(|_| unavailable())?
+        };
         let value: Value = serde_json::from_str(&view.content).map_err(|e| e.to_string())?;
         if let Some(message) = message {
             if self
@@ -513,6 +560,15 @@ struct JobExecutionConfig {
 }
 
 impl JobExecutionConfig {
+    fn worker_budget(&self) -> Result<f64, &'static str> {
+        let timeout = self.worker_timeout_s.clamp(1.0, 60.0);
+        if optimization_enabled("A1") {
+            Ok(self.remaining()?.as_secs_f64().min(timeout))
+        } else {
+            Ok(timeout)
+        }
+    }
+
     fn remaining(&self) -> Result<Duration, &'static str> {
         match self.deadline {
             Some(t) => t
@@ -522,6 +578,16 @@ impl JobExecutionConfig {
             None => Ok(Duration::from_secs(90)),
         }
     }
+}
+
+fn finish_deadline(job: &mut Value, deadline: Option<Instant>, finished: Instant) {
+    let published = job["status"] == "succeeded"
+        && job["engineering"]["accepted"] == true
+        && job["engineering"]["artifact"]["zip_worker_reclaimed"] == true
+        && job["engineering"]["artifact"]["zip_unpacked_test_passed"] == true
+        && job["engineering"]["artifact"]["readback_verified"] == true;
+    job["deadline_scope"] = json!("server_publication");
+    job["deadline_met"] = json!(deadline.map(|at| published && finished <= at));
 }
 
 fn valid_admission_id(value: &str) -> bool {
@@ -634,8 +700,13 @@ impl NativeEngineering {
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|n| (1..=16).contains(n))
             .unwrap_or_else(|| slot_capacity.max(2));
-        let context = ContextStore::open(&root.join("engineering-context"), 32 * 1024, 1024, true)
-            .map_err(|_| "cannot open engineering context store".to_owned())?;
+        let context = ContextStore::open(
+            &root.join("engineering-context"),
+            CONTEXT_GZIP_THRESHOLD,
+            1024,
+            true,
+        )
+        .map_err(|_| "cannot open engineering context store".to_owned())?;
         Ok(Self {
             inner: Arc::new(Inner {
                 engine,
@@ -660,6 +731,7 @@ impl NativeEngineering {
             slot_capacity,
             proposer: None,
             pending: Mutex::new(VecDeque::new()),
+            checks: AdmissionChecks::default(),
             dispatcher: Mutex::new(None),
             model_ready: None,
         })
@@ -709,6 +781,7 @@ impl NativeEngineering {
                     .filter(|_| job["status"] == "queued")
                 {
                     pending.push_back(PendingJob {
+                        confirmed: true,
                         id: id.into(),
                         request: job["admission_request"].clone(),
                         tenant: job["tenant_id"].as_str().unwrap_or("default").into(),
@@ -738,6 +811,7 @@ impl NativeEngineering {
                         .pending
                         .lock()
                         .iter()
+                        .filter(|job| job.confirmed)
                         .map(|job| job.deadline)
                         .min_by(f64::total_cmp);
                     drop(service);
@@ -769,7 +843,7 @@ impl NativeEngineering {
             }
             pending
                 .iter()
-                .any(|job| job.request["deterministic_stub"] == false)
+                .any(|job| job.confirmed && job.request["deterministic_stub"] == false)
         };
         let model_ready = has_online && self.model_ready.as_ref().is_some_and(|ready| ready());
         let mut selected: Option<(usize, String, Value, String, bool)> = None;
@@ -784,8 +858,10 @@ impl NativeEngineering {
                 .iter()
                 .enumerate()
                 .filter(|(_, j)| {
-                    j.deadline - now_ts <= min_budget
-                        || (has_slot && (j.request["deterministic_stub"] != false || model_ready))
+                    j.confirmed
+                        && (j.deadline - now_ts <= min_budget
+                            || (has_slot
+                                && (j.request["deterministic_stub"] != false || model_ready)))
                 })
                 .min_by(|(_, a), (_, b)| {
                     (a.deadline - now_ts > min_budget, a.tenant == *prior)
@@ -902,16 +978,21 @@ impl NativeEngineering {
         let request = Value::Object(request);
         let id = digest(&serde_json::to_vec(&(tenant, request_id)).expect("string tuple"))[..32]
             .to_owned();
-        let mut pending = self.pending.lock();
-        if let Ok(saved) = self.inner.jobs.read_console_job(&id) {
-            if saved["admission_request"] == request {
+        let reserve = optimization_enabled("B1");
+        let _check = reserve.then(|| self.checks.enter(&id));
+        let locked = (!reserve).then(|| self.pending.lock());
+        match self.inner.jobs.read_console_job(&id) {
+            Ok(saved) if saved["admission_request"] == request => {
                 return Reply::json(
                     200,
                     json!({"id": id, "status": saved["status"], "replayed": true}),
                 );
             }
-            return fail(409, "同一租户请求 ID 与已保存参数冲突");
+            Ok(_) => return fail(409, "同一租户请求 ID 与已保存参数冲突"),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return fail(500, "无法确认已保存工程准入"),
         }
+        let mut pending = locked.unwrap_or_else(|| self.pending.lock());
         let deadline = created + deadline_ms as f64 / 1000.0;
         if deadline - now() <= MIN_DISPATCH_BUDGET.as_secs_f64() {
             return fail(408, "工程任务准入时剩余时间不足");
@@ -931,20 +1012,38 @@ impl NativeEngineering {
             "deadline_unix": deadline,
             "tenant_id": tenant,
             "admission_request": request,
+            "admission_timings": {
+                "http_admission_ms": body["_server_timings"]["http_admission_ms"].as_f64(),
+                "blocking_queue_ms": body["_server_timings"]["blocking_queue_ms"].as_f64(),
+            },
             "native_offline_engineering": body["deterministic_stub"] == true,
             "native_online_engineering": body["deterministic_stub"] == false,
             "round_two_ledger": 1,
             "model_calls": 0,
         });
-        if self.inner.persist(&record).is_err() {
-            return fail(500, "无法持久化工程准入");
-        }
+        // In-flight writes count toward the global and tenant limits, but
+        // never enter dispatch or deadline expiration until persistence succeeds.
         pending.push_back(PendingJob {
+            confirmed: false,
             id: id.clone(),
             request,
             tenant: tenant.into(),
             deadline,
         });
+        let persisted = if reserve {
+            parking_lot::MutexGuard::unlocked(&mut pending, || self.inner.persist(&record))
+        } else {
+            self.inner.persist(&record)
+        };
+        let Some(index) = pending.iter().position(|entry| entry.id == id) else {
+            return fail(500, "工程准入预占丢失");
+        };
+        if persisted.is_err() {
+            pending.remove(index);
+            return fail(500, "无法持久化工程准入");
+        }
+        pending[index].confirmed = true;
+        drop(pending);
         self.wake_dispatcher();
         Reply::json(
             202,
@@ -1233,6 +1332,7 @@ impl NativeEngineering {
                 .map(|created| ((now_ts - created) * 1000.0).max(0.0)));
         }
         job["status"] = json!("running");
+        job["deadline_met"] = Value::Null;
         job["workers"] = json!(workers);
         if online {
             job["model_budget"] = json!({"calls": max_calls, "output_tokens": max_output_tokens});
@@ -1263,8 +1363,12 @@ impl NativeEngineering {
             harmony_auto_evolve: auto_evolve,
             harmony_auto_promote_canary: auto_promote_canary,
             tenant_id,
-            http_admission_ms,
-            blocking_queue_ms,
+            http_admission_ms: job["admission_timings"]["http_admission_ms"]
+                .as_f64()
+                .unwrap_or(http_admission_ms),
+            blocking_queue_ms: job["admission_timings"]["blocking_queue_ms"]
+                .as_f64()
+                .unwrap_or(blocking_queue_ms),
             deadline,
             deadline_duration,
             submitted_at,
@@ -1295,6 +1399,9 @@ impl NativeEngineering {
                 });
                 job["error"] = json!(error);
             }
+            // The workflow and the ZIP precede the publication receipt. Only
+            // the terminal job can attest to the complete server-side operation.
+            finish_deadline(&mut job, deadline, Instant::now());
             job["finished"] = json!(now());
             if let Some(timings) = job
                 .get_mut("stage_timings_ms")
@@ -1311,10 +1418,11 @@ impl NativeEngineering {
             }
             let persist_inner = Arc::clone(&inner);
             let persist_job = job.clone();
-            let persisted = tokio::task::spawn_blocking(move || persist_inner.persist(&persist_job))
-                .await
-                .map_err(|_| io::Error::other("persist task panicked"))
-                .and_then(|res| res);
+            let persisted =
+                tokio::task::spawn_blocking(move || persist_inner.persist(&persist_job))
+                    .await
+                    .map_err(|_| io::Error::other("persist task panicked"))
+                    .and_then(|res| res);
             if persisted.is_err() {
                 eprintln!("aiosd: failed to persist engineering result");
                 return;
@@ -1364,6 +1472,7 @@ impl NativeEngineering {
                 .any(|job| job.id == id && !job.finished.load(Ordering::Acquire));
             if is_running {
                 job["status"] = json!("running");
+                job["deadline_met"] = Value::Null;
                 if let Some(graph) = self.inner.engine.graph(id) {
                     job["graph"] = json!(graph.nodes);
                     job["states"] = Value::Object(
@@ -1591,12 +1700,18 @@ impl RoundTwoLedger {
             .parent()
             .ok_or_else(|| io::Error::other("Missing ledger directory"))?;
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer(
-            tmp.as_file_mut(),
-            &json!({
-                "phase": phase, "proposal": proposal, "verification": verification, "artifact": artifact,
-            }),
-        )?;
+        let record = json!({
+            "phase": phase, "proposal": proposal, "verification": verification, "artifact": artifact,
+        });
+        if optimization_enabled("B4") {
+            // Serde emits many small writes. Coalesce them before the same
+            // file and directory fsyncs, including the publication intent.
+            let mut writer = io::BufWriter::new(tmp.as_file_mut());
+            serde_json::to_writer(&mut writer, &record)?;
+            writer.flush()?;
+        } else {
+            serde_json::to_writer(tmp.as_file_mut(), &record)?;
+        }
         tmp.as_file().sync_all()?;
         tmp.persist(&self.0)?;
         #[cfg(unix)]
@@ -1843,7 +1958,8 @@ impl Inner {
         let timing = Arc::new(StageTiming::default());
         // Only verified starter fixtures are reusable, scoped to one tenant.
         // Every proposed patch still enters its own isolated verifier and produces fresh receipts.
-        let fixture = if online
+        let fixture = if (online
+            || (cfg.spec.id == ORDER_PROJECT && optimization_enabled("B5_STARTER")))
             && !resume
             && job["admission_request"].is_object()
             && cfg.harmony_policy.is_none()
@@ -1908,7 +2024,7 @@ impl Inner {
         job["attempts"] = json!(report.attempts);
         job["context_refs"] = json!(report.context_refs);
         job["strategy"] = json!(report.strategy);
-        job["deadline_met"] = json!(report.deadline_met);
+        job["workflow_deadline_met"] = json!(report.deadline_met);
         job["submission_delay_ms"] = json!(report.submission_delay_ms);
         job["workflow_latency_ms"] = json!(report.latency_ms);
         job["events"] = json!(report.events);
@@ -2036,7 +2152,7 @@ impl Inner {
                         extra_wal_us += w0.elapsed().as_micros() as u64;
                         let executed = tokio::task::spawn_blocking({
                             let worker = self.worker.clone();
-                            let timeout_s = cfg.worker_timeout_s;
+                            let timeout_s = cfg.worker_budget()?;
                             move || {
                                 run_check(
                                     &worker,
@@ -2242,10 +2358,6 @@ impl Inner {
         });
 
         let accepted = review_succeeded && checked["success"] == true;
-        if let Some(deadline_inst) = cfg.deadline {
-            let met = accepted && Instant::now() <= deadline_inst;
-            job["deadline_met"] = json!(met);
-        }
         let mut zip_publish_ms = 0.0_f64;
         if accepted {
             if should_trigger_fault(&id, "before_publish_zip") {
@@ -2260,7 +2372,7 @@ impl Inner {
                 round2_proposal.as_ref(),
                 resume,
                 job["strategy"].clone(),
-                job["deadline_met"].clone(),
+                job["workflow_deadline_met"].clone(),
                 job["context_refs"].clone(),
             )?;
             let reused_artifact = prior
@@ -2273,24 +2385,34 @@ impl Inner {
                 .as_str()
                 .ok_or("缺少已验证源码哈希")?;
             let dest = self.jobs_root.join(format!("{id}_delivery.zip"));
+            let recover_started = Instant::now();
             let saved = reused_artifact
                 .map(|artifact| recover_delivery(&dest, artifact, source_sha, cfg.spec.multi_file))
                 .transpose()
                 .map_err(|_| "未能确认已发布交付包的完整性")?
                 .flatten();
-            let mut artifact = if let Some(artifact) = saved {
+            let mut artifact = if let Some(mut artifact) = saved {
                 reused_nodes.push("publish_delivery");
+                // Old WAL timings describe a previous attempt and are not
+                // charged to this one. Preserve them separately for audit.
+                job["performance"]["original_artifact"] = artifact["timing"].take();
+                artifact["timing"] =
+                    json!({"recovery_us":recover_started.elapsed().as_micros() as u64});
                 artifact
             } else {
                 zip_publish_count = 1;
                 let deliver_inner = Arc::clone(self);
                 let deliver_id = id.clone();
-                let deliver_checked = checked.clone();
+                let deliver_checked = if optimization_enabled("B4") {
+                    checked.take()
+                } else {
+                    checked.clone()
+                };
                 let deliver_cfg = cfg.clone();
-                let deliver_evidence = execution_evidence.clone();
+                let deliver_evidence = execution_evidence;
                 let deliver_ledger = RoundTwoLedger::for_job(&self.jobs_root, &id);
                 let deliver_proposal = round2_proposal.clone().unwrap_or(Value::Null);
-                let (delivered, wal_delta_us) = tokio::task::spawn_blocking(move || {
+                let (delivered, wal_delta_us, verified) = tokio::task::spawn_blocking(move || {
                     let mut delta_us = 0u64;
                     let artifact = deliver_inner.deliver(
                         &deliver_id,
@@ -2312,11 +2434,12 @@ impl Inner {
                             Ok(())
                         },
                     )?;
-                    Ok::<(Value, u64), &'static str>((artifact, delta_us))
+                    Ok::<_, &'static str>((artifact, delta_us, deliver_checked))
                 })
                 .await
                 .map_err(|_| "交付打包任务异常结束")??;
                 extra_wal_us += wal_delta_us;
+                checked = verified;
                 delivered
             };
             if should_trigger_fault(&id, "after_publish_zip") {
@@ -2372,7 +2495,18 @@ impl Inner {
         let worker_reclaim_ms = sum_worker_us("cleanup_us") as f64 / 1000.0;
         let wal_write_ms = (checkpoint_syncs.elapsed_us + extra_wal_us) as f64 / 1000.0;
         let total_job_ms = run_started.elapsed().as_secs_f64() * 1000.0;
+        let zip_ms = |name: &str| {
+            job["performance"]["artifact"][name]
+                .as_u64()
+                .map(|us| round_ms(us as f64 / 1000.0))
+        };
         job["stage_timings_ms"] = json!({
+            "zip_build_ms": zip_ms("build_us"),
+            "zip_stage_ms": zip_ms("stage_us"),
+            "zip_verify_ms": zip_ms("verify_us"),
+            "zip_receipt_ms": zip_ms("receipt_us"),
+            "zip_commit_ms": zip_ms("commit_us"),
+            "zip_recovery_ms": zip_ms("recovery_us"),
             "http_admission_ms": round_ms(cfg.http_admission_ms),
             "blocking_queue_ms": round_ms(cfg.blocking_queue_ms),
             "model_inflight_ms": round_ms(model_inflight_ms),
@@ -2481,6 +2615,10 @@ impl Inner {
             }
         }
 
+        if accepted && should_trigger_fault(&id, "before_final_state") {
+            job["engineering"]["accepted"] = json!(false);
+            return Err("注入中断点：交付完成后、最终状态落盘前模拟中断");
+        }
         Ok(())
     }
 
@@ -2587,7 +2725,9 @@ impl Inner {
         let mut staged =
             tempfile::NamedTempFile::new_in(staging_dir).map_err(|_| "未能暂存交付压缩包")?;
         staged.write_all(&bytes).map_err(|_| "未能暂存交付压缩包")?;
-        let reclaimed = AtomicBool::new(false);
+        let stage_us = publish_started.elapsed().as_micros() as u64;
+        let verify_started = Instant::now();
+        let receipt = Mutex::new(None);
         let checked_zip = self
             .worker
             .verify_project_zip(
@@ -2599,25 +2739,38 @@ impl Inner {
                     pids: cfg.tester_pids_max as u32,
                 }),
                 cfg.remaining()?.as_secs_f64().min(cfg.worker_timeout_s),
-                Some(&|receipt| reclaimed.store(receipt.reclaimed, Ordering::Release)),
+                Some(&|record| *receipt.lock() = Some(json!(record))),
             )
             .map_err(|_| "交付压缩包解包独立测试未通过")?;
-        if checked_zip["zip_unpacked_test_passed"] != true || !reclaimed.load(Ordering::Acquire) {
+        let verify_us = verify_started.elapsed().as_micros() as u64;
+        let receipt = receipt
+            .into_inner()
+            .filter(|r| r["reclaimed"] == true)
+            .ok_or("未确认 ZIP Worker 回收")?;
+        if checked_zip["zip_unpacked_test_passed"] != true {
             return Err("未能确认交付压缩包验证与 Worker 回收");
         }
         metadata["zip_unpacked_test_passed"] = json!(true);
         metadata["zip_worker_reclaimed"] = json!(true);
+        metadata["zip_worker_receipt"] = receipt;
         if let Some(sandbox) = checked_zip.get("sandbox") {
             metadata["zip_sandbox"] = sandbox.clone();
         }
         metadata["timing"] = json!({
             "build_us": build_us,
-            "publish_us": publish_started.elapsed().as_micros() as u64,
+            "stage_us": stage_us,
+            "verify_us": verify_us,
         });
+        let receipt_started = Instant::now();
         record_artifact(&metadata)?;
+        metadata["timing"]["receipt_us"] = json!(receipt_started.elapsed().as_micros() as u64);
+        if should_trigger_fault(id, "after_publication_intent") {
+            return Err("注入中断点：交付包发布意图落盘后模拟中断");
+        }
+        let commit_started = Instant::now();
         let hash = metadata["zip_sha256"].as_str().ok_or("交付包缺少哈希")?;
-        publish_staged_zip(staged, &destination, hash)
-            .map_err(|_| "未能确认交付包落盘完整")?;
+        publish_staged_zip(staged, &destination, hash).map_err(|_| "未能确认交付包落盘完整")?;
+        metadata["timing"]["commit_us"] = json!(commit_started.elapsed().as_micros() as u64);
         metadata["timing"]["publish_us"] = json!(publish_started.elapsed().as_micros() as u64);
         Ok(metadata)
     }
@@ -2649,7 +2802,7 @@ fn execute(
                 slot,
                 Operation::ProjectTest,
                 json!({"project": cfg.spec.id}),
-                cfg.worker_timeout_s,
+                cfg.worker_budget()?,
             )?;
             let pub_failed = positive(&result["public"]["failed"]).is_some()
                 || positive(&result["public"]["errors"]).is_some();
@@ -2728,7 +2881,7 @@ fn execute(
                 slot,
                 Operation::ProjectPatchCheck,
                 params,
-                cfg.worker_timeout_s,
+                cfg.worker_budget()?,
             )
         }
         "review" => {
@@ -2764,7 +2917,7 @@ fn run_check(
             operation,
             &input,
             Some(limits),
-            worker_timeout_s.clamp(1.0, 60.0),
+            worker_timeout_s,
             Some(&|record| {
                 *receipt.lock() = Some(json!(record));
             }),
@@ -2799,7 +2952,7 @@ fn build_execution_evidence(
     p2: Option<&Value>,
     resumed: bool,
     strategy: Value,
-    deadline_met: Value,
+    workflow_deadline_met: Value,
     context_refs: Value,
 ) -> Result<Value, &'static str> {
     let verified_sha = checked["source_sha256"]
@@ -2835,7 +2988,9 @@ fn build_execution_evidence(
         "candidate_sha256": candidate_sha256,
         "resumed": resumed,
         "strategy": strategy,
-        "deadline_met": deadline_met,
+        "deadline_met": null,
+        "deadline_scope": "pending_publication",
+        "workflow_deadline_met": workflow_deadline_met,
         "context_refs": context_refs,
         "verification_workers": raw_receipts,
         "model": {
@@ -3445,6 +3600,26 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     #[test]
+    fn deadline_waits_for_independent_publication_and_reclamation() {
+        let at = Instant::now();
+        let mut job = json!({"status":"succeeded","workflow_deadline_met":true,
+            "engineering":{"accepted":true,"artifact":{"zip_worker_reclaimed":true,
+                "zip_unpacked_test_passed":true,"readback_verified":false}}});
+        finish_deadline(&mut job, Some(at), at);
+        assert_eq!(job["deadline_met"], false);
+        job["engineering"]["artifact"]["readback_verified"] = json!(true);
+        finish_deadline(&mut job, Some(at), at + Duration::from_nanos(1));
+        assert_eq!(job["deadline_met"], false);
+        finish_deadline(&mut job, Some(at), at);
+        assert_eq!(job["deadline_met"], true);
+        job["status"] = json!("interrupted");
+        finish_deadline(&mut job, Some(at), at);
+        assert_eq!(job["deadline_met"], false);
+        finish_deadline(&mut job, None, at);
+        assert!(job["deadline_met"].is_null());
+    }
+
+    #[test]
     fn engineering_slots_follow_finite_ancestor_quota() {
         assert_eq!(engineering_slots_from_quota("200000 100000"), Some(4));
         assert_eq!(engineering_slots_from_quota("150000 100000"), Some(3));
@@ -3786,6 +3961,60 @@ mod tests {
         let saved = eng.status(&exp_id).unwrap();
         assert_eq!(saved["status"], "expired");
         assert_eq!(saved["deadline_met"], false);
+    }
+
+    #[test]
+    fn concurrent_admission_serializes_replays_and_respects_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JobStore::open(
+            &dir.path().join("jobs"),
+            aios_storage::job_store::JobLayout::Console,
+        )
+        .unwrap();
+        let worker = ProcessService::new(aios_worker::ProcessServiceConfig::new(
+            dir.path().join("workers"),
+            aios_worker::ExecutorConfig {
+                cgroup_root: None,
+                python: PathBuf::new(),
+                project_root: dir.path().to_owned(),
+                worker_binary: PathBuf::from("/bin/true"),
+                backend: "rust".into(),
+                env_path: "/usr/bin:/bin".into(),
+            },
+        ))
+        .unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let eng =
+            NativeEngineering::open(dir.path(), worker, store, runtime.handle().clone()).unwrap();
+        let submit = |i: usize| {
+            eng.submit(&json!({"preset":"engineering","project":"pricing","queue":true,
+            "deterministic_stub":true,"request_id":format!("req_{i}"),"deadline_ms":60_000,"tenant_id":"tenant_a"})).status_code()
+        };
+        let run = |same_id: bool| {
+            thread::scope(|scope| {
+                let threads = (0..16)
+                    .map(|i| scope.spawn(move || submit(if same_id { 0 } else { i + 1 })))
+                    .collect::<Vec<_>>();
+                threads
+                    .into_iter()
+                    .map(|t| t.join().unwrap())
+                    .collect::<Vec<_>>()
+            })
+        };
+        // Force an actual write failure without changing filesystem privileges.
+        let root = dir.path().join("jobs");
+        fs::remove_dir(&root).unwrap();
+        assert_eq!(submit(0), 500);
+        assert!(eng.pending.lock().is_empty());
+        fs::create_dir(&root).unwrap();
+        let replay = run(true);
+        assert_eq!(replay.iter().filter(|&&code| code == 202).count(), 1);
+        assert_eq!(replay.iter().filter(|&&code| code == 200).count(), 15);
+        let distinct = run(false);
+        assert_eq!(distinct.iter().filter(|&&code| code == 202).count(), 7);
+        assert_eq!(distinct.iter().filter(|&&code| code == 429).count(), 9);
+        assert_eq!(eng.pending.lock().len(), 8);
+        assert!(eng.pending.lock().iter().all(|job| job.confirmed));
     }
 
     #[test]

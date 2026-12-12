@@ -128,12 +128,17 @@ impl JobStore {
         let path = self.path(job["id"].as_str().unwrap_or(""))?;
         if self.layout == JobLayout::Console {
             write_json(&path, job, self.limit())?;
+            let mut index = self.console_index.lock().unwrap_or_else(|e| e.into_inner());
+            if !crate::optimization_enabled("B2") {
+                index.refresh(&self.root)?;
+            }
+            // The first load (last_scan == None) still builds the full index. An
+            // atomic rename invalidates the directory stamp on every write, so
+            // refresh only on reads. Never advance last_scan here: maintenance
+            // changes are reconciled within one second even under steady writes.
+            // Sample after taking the mutex, in case this id was saved twice.
             let mtime = fs::symlink_metadata(&path).and_then(|m| m.modified()).ok();
             let dir_mtime = fs::metadata(&self.root).and_then(|m| m.modified()).ok();
-            let mut index = self.console_index.lock().unwrap_or_else(|e| e.into_inner());
-            index.refresh(&self.root)?;
-            // The directory has a single daemon writer. If auxiliary maintenance changes
-            // directory entries, the next read reconciles against the directory timestamp.
             index.directory_mtime = None;
             if let Some(mtime) = mtime {
                 index.record(path, mtime);
@@ -238,6 +243,50 @@ impl JobStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn saves_update_the_window_without_resetting_reconciliation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JobStore::open(dir.path(), JobLayout::Console).unwrap();
+        store
+            .save(&json!({"id":"native00","status":"queued"}))
+            .unwrap();
+        let other = JobStore::open(dir.path(), JobLayout::Console).unwrap();
+        other
+            .save(&json!({"id":"native01","status":"queued"}))
+            .unwrap();
+        // Filesystems may coalesce two renames into the same directory mtime.
+        // Make this external change observable independently of clock granularity.
+        #[cfg(unix)]
+        fs::File::open(dir.path())
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(2))
+            .unwrap();
+        #[cfg(not(unix))]
+        {
+            store.console_index.lock().unwrap().last_scan = None;
+        }
+        assert_eq!(store.load(2).unwrap().len(), 2);
+        let first = store.console_index.lock().unwrap().last_scan;
+        for status in ["running", "succeeded"] {
+            store
+                .save(&json!({"id":"native00","status":status}))
+                .unwrap();
+        }
+        if crate::optimization_enabled("B2") {
+            assert_eq!(store.console_index.lock().unwrap().last_scan, first);
+        }
+        assert_eq!(
+            store.load(2).unwrap(),
+            JobStore::open(dir.path(), JobLayout::Console)
+                .unwrap()
+                .load(2)
+                .unwrap()
+        );
+        fs::remove_file(dir.path().join("native01.json")).unwrap();
+        store.console_index.lock().unwrap().last_scan = None;
+        assert_eq!(store.load(2).unwrap().len(), 1);
+    }
+
     #[test]
     fn shared_index_keeps_window_and_rebuilds_after_restart() {
         let temp = tempfile::tempdir().unwrap();

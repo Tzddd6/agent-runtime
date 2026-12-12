@@ -15,3 +15,12 @@ pub mod job_store;
 pub mod knowledge;
 pub mod lsfs;
 mod records;
+
+/// Ablations are fixed for the lifetime of one isolated trial process.
+pub fn optimization_enabled(name: &str) -> bool {
+    static DISABLED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    !DISABLED
+        .get_or_init(|| std::env::var("AIOS_NN_DISABLE").unwrap_or_default())
+        .split(',')
+        .any(|item| item.trim() == name)
+}

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Priority 4 verification: Round-2 & delivery WAL 3-point crash and resume on real aiosd."""
+"""Priority 4 verification: Round-2 & delivery WAL 6-point injected interruption and resume on real aiosd."""
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
@@ -141,6 +142,8 @@ def start_aiosd(
         "AIOS_WORKER_BIN": str(worker_bin),
         "AIOS_MODEL_SERVICE_BIN": str(model_bin),
     }
+    if os.environ.get("AIOS_NN_DISABLE"):
+        env["AIOS_NN_DISABLE"] = os.environ["AIOS_NN_DISABLE"]
     if os.environ.get("AIOS_PROJECT_ZIP_ALLOW_LANDLOCK_ENOSYS") == "1":
         env["AIOS_PROJECT_ZIP_ALLOW_LANDLOCK_ENOSYS"] = "1"
     if fault_point:
@@ -229,8 +232,21 @@ def verify_point(point: str, args) -> dict:
                 jid = sub["id"]
                 interrupted = wait_job(port, jid)
                 assert interrupted["status"] == "interrupted", f"{point} did not interrupt: {interrupted}"
-                delivery_exists_before_resume = (data_dir / "jobs" / f"{jid}_delivery.zip").is_file()
-                assert not delivery_exists_before_resume, f"{point}: ZIP should not exist before publish"
+                delivery = data_dir / "jobs" / f"{jid}_delivery.zip"
+                delivery_exists_before_resume = delivery.is_file()
+                published = point in {"after_publish_zip", "before_final_state"}
+                assert delivery_exists_before_resume == published, f"{point}: wrong ZIP publication state"
+                if published:
+                    before_sha = hashlib.sha256(delivery.read_bytes()).hexdigest()
+                    before_stat = delivery.stat()
+                    assert http_json(port, "GET", f"/api/jobs/{jid}/download")[0] == 409
+                if point in {"after_publication_intent", "after_publish_zip", "before_final_state"}:
+                    ledger = json.loads((data_dir / "jobs" / f"{jid}_round_two.wal").read_bytes())
+                    assert ledger["phase"] == "publication_ready"
+                    assert ledger["artifact"]["zip_unpacked_test_passed"] is True
+                    assert ledger["artifact"]["zip_worker_reclaimed"] is True
+                    if published:
+                        assert ledger["artifact"]["zip_sha256"] == before_sha
                 calls_at_interrupt = mock.calls
                 assert calls_at_interrupt == 2, f"{point}: expected 2 model calls before fault, got {calls_at_interrupt}"
             finally:
@@ -273,13 +289,22 @@ def verify_point(point: str, args) -> dict:
                 assert final["model_calls"] == 2
                 assert mock.calls == 2, f"{point}: REPLAY LEAK! mock calls={mock.calls}"
                 assert final["wal_recovery"]["resumed"] is True
-                assert final["wal_recovery"]["zip_publish_count"] == 1
+                assert final["wal_recovery"]["zip_publish_count"] == (0 if published else 1)
+                if published:
+                    assert "publish_delivery" in final["wal_recovery"]["reused_nodes"]
+                    after_stat = delivery.stat()
+                    assert (before_stat.st_ino, before_stat.st_mtime_ns) == (after_stat.st_ino, after_stat.st_mtime_ns)
+                    assert hashlib.sha256(delivery.read_bytes()).hexdigest() == before_sha
                 assert "patch_round_2" in final["wal_recovery"]["reused_nodes"]
-                if point in ("after_verify_round_2", "before_publish_zip"):
+                if point != "after_patch_round_2":
                     assert "verify_round_2" in final["wal_recovery"]["reused_nodes"]
 
                 st, zbytes = http_json(port2, "GET", f"/api/jobs/{jid}/download")
                 assert st == 200 and isinstance(zbytes, (bytes, bytearray))
+                zip_sha = hashlib.sha256(zbytes).hexdigest()
+                assert zip_sha == final["engineering"]["artifact"]["zip_sha256"]
+                assert zip_sha == hashlib.sha256(delivery.read_bytes()).hexdigest()
+                assert len(list((data_dir / "jobs").glob(f"{jid}*_delivery.zip"))) == 1
                 with tempfile.TemporaryDirectory() as udir:
                     with zipfile.ZipFile(io.BytesIO(zbytes), "r") as zf:
                         zf.extractall(udir)
@@ -297,6 +322,11 @@ def verify_point(point: str, args) -> dict:
                     "reported_model_calls": final["model_calls"],
                     "zip_publish_count": final["wal_recovery"]["zip_publish_count"],
                     "reused_nodes": final["wal_recovery"]["reused_nodes"],
+                    "unique_publications": int(published) + final["wal_recovery"]["zip_publish_count"],
+                    "zip_sha256": zip_sha,
+                    "previous_zip_sha256": before_sha if published else None,
+                    "previous_inode": before_stat.st_ino if published else None,
+                    "final_inode": delivery.stat().st_ino,
                     "delivery_exists_before_resume": delivery_exists_before_resume,
                     "unpacked_unittest_ok": True,
                     "zip_bytes": len(zbytes),
@@ -320,7 +350,10 @@ def main() -> int:
     args = parser.parse_args()
 
     results = []
-    for point in ("after_patch_round_2", "after_verify_round_2", "before_publish_zip"):
+    for point in (
+        "after_patch_round_2", "after_verify_round_2", "before_publish_zip",
+        "after_publication_intent", "after_publish_zip", "before_final_state",
+    ):
         results.append(verify_point(point, args))
 
     report = {

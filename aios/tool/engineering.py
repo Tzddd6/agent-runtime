@@ -584,6 +584,25 @@ def _run_suite(namespace: Dict[str, Any], cases: List[Tuple[str, Tuple, Any]]) -
     }
 
 
+_UNITTEST_RUNNER = (
+    "import json, sys, unittest\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "loader = unittest.TestLoader()\n"
+    "suite = loader.discover(start_dir=sys.argv[1], pattern=sys.argv[2])\n"
+    "stream = unittest.runner._WritelnDecorator(sys.stderr)\n"
+    "runner = unittest.TextTestRunner(stream=stream, verbosity=2)\n"
+    "res = runner.run(suite)\n"
+    "payload = {\n"
+    "    'tests_run': res.testsRun,\n"
+    "    'skipped': len(res.skipped),\n"
+    "    'failures': len(res.failures),\n"
+    "    'errors': len(res.errors),\n"
+    "    'failure_details': [f'{t}: {msg}' for t, msg in (res.failures + res.errors)],\n"
+    "}\n"
+    "print('__UNITTEST_JSON__:' + json.dumps(payload))\n"
+)
+
+
 def _run_unittest_file_in_subprocess(workspace_dir: Path, test_rel_path: str, timeout: float = 5.0) -> Dict[str, Any]:
     """
     Guardrail #3 & #4: Run `unittest` against real on-disk `.py` files inside an isolated child process.
@@ -594,23 +613,6 @@ def _run_unittest_file_in_subprocess(workspace_dir: Path, test_rel_path: str, ti
     - `errors == 0`
     - `timed_out == False`
     """
-    runner_code = (
-        "import json, sys, unittest\n"
-        "sys.path.insert(0, sys.argv[1])\n"
-        "loader = unittest.TestLoader()\n"
-        "suite = loader.discover(start_dir=sys.argv[1], pattern=sys.argv[2])\n"
-        "stream = unittest.runner._WritelnDecorator(sys.stderr)\n"
-        "runner = unittest.TextTestRunner(stream=stream, verbosity=2)\n"
-        "res = runner.run(suite)\n"
-        "payload = {\n"
-        "    'tests_run': res.testsRun,\n"
-        "    'skipped': len(res.skipped),\n"
-        "    'failures': len(res.failures),\n"
-        "    'errors': len(res.errors),\n"
-        "    'failure_details': [f'{t}: {msg}' for t, msg in (res.failures + res.errors)],\n"
-        "}\n"
-        "print('__UNITTEST_JSON__:' + json.dumps(payload))\n"
-    )
     import os
     from pathlib import Path
     import subprocess
@@ -625,7 +627,7 @@ def _run_unittest_file_in_subprocess(workspace_dir: Path, test_rel_path: str, ti
     timed_out = False
     try:
         completed = subprocess.run(
-            [sys.executable, "-S", "-B", "-X", "utf8", "-c", runner_code, start_dir, pattern],
+            [sys.executable, "-S", "-B", "-X", "utf8", "-c", _UNITTEST_RUNNER, start_dir, pattern],
             cwd=str(workspace_dir),
             env=env,
             capture_output=True,
@@ -642,6 +644,10 @@ def _run_unittest_file_in_subprocess(workspace_dir: Path, test_rel_path: str, ti
         stderr = (exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or ""))
         exit_code = -1
 
+    return _unittest_outcome(stdout, stderr, exit_code, timed_out)
+
+
+def _unittest_outcome(stdout: str, stderr: str, exit_code: int, timed_out: bool) -> Dict[str, Any]:
     parsed_metrics = {"tests_run": 0, "skipped": 0, "failures": 0, "errors": 1 if timed_out else 0, "failure_details": []}
     for line in stdout.splitlines():
         if line.startswith("__UNITTEST_JSON__:"):
@@ -679,6 +685,78 @@ def _run_unittest_file_in_subprocess(workspace_dir: Path, test_rel_path: str, ti
         "log": (stderr + "\n" + stdout).strip()[:4000],
         "details": parsed_metrics.get("failure_details", []),
     }
+
+
+# The supervisor imports only trusted stdlib code under -I -S. Candidate code
+# and each suite are loaded after fork, in separate, single-use processes.
+# Neither suite can pollute the other's module cache or Python globals.
+_PAIRED_JUDGE = r"""
+import io, json, os, signal, sys, unittest
+
+deadline = float(sys.argv[1])
+runner = compile(sys.argv[2], "<isolated unittest>", "exec")
+for name in ("test_public.py", "test_hidden.py"):
+    try:
+        pid = os.fork()
+    except BlockingIOError:
+        if name == "test_public.py":
+            # No suite has started. A two-PID cgroup can use the exec path.
+            sys.exit(75)
+        raise
+    if pid == 0:
+        try:
+            signal.signal(signal.SIGALRM, signal.SIG_DFL)
+            signal.setitimer(signal.ITIMER_REAL, deadline)
+            sys.stdout = io.StringIO()
+            sys.stderr = io.StringIO()
+            sys.path.insert(0, os.getcwd())
+            sys.argv = ["-c", os.path.join(os.getcwd(), "tests"), name]
+            exec(runner, {"__name__": "__main__"})
+            print(json.dumps([name, os.getpid(), sys.stdout.getvalue(), sys.stderr.getvalue()]),
+                  file=sys.__stdout__, flush=True)
+        except BaseException:
+            os._exit(1)
+        os._exit(0)
+    _, status = os.waitpid(pid, 0)
+    if status:
+        print(json.dumps([name, pid, "", "", os.waitstatus_to_exitcode(status)]), flush=True)
+"""
+
+
+def _run_order_suites(workspace: Path, timeout: float) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    import os
+    import signal
+    import subprocess
+
+    disabled = {flag.strip() for flag in os.getenv("AIOS_NN_DISABLE", "").split(",")}
+    if sys.platform == "linux" and timeout > 0 and "B5" not in disabled:
+        try:
+            completed = subprocess.run(
+                [sys.executable, "-I", "-S", "-B", "-X", "utf8", "-c", _PAIRED_JUDGE, str(timeout), _UNITTEST_RUNNER],
+                cwd=workspace, stdin=subprocess.DEVNULL,
+                env={"PATH": os.defpath, "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"},
+                capture_output=True, text=True, encoding="utf-8", timeout=2 * timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return _unittest_outcome("", "", -1, True), _unittest_outcome("", "", -1, True)
+        if completed.returncode != 75 or completed.stdout:
+            completed.check_returncode()
+            replies = [json.loads(line) for line in completed.stdout.splitlines()]
+            if len(replies) != 2 or replies[0][1] == replies[1][1]:
+                raise RuntimeError("Missing independent evaluator processes")
+            results = []
+            for expected, reply in zip(("test_public.py", "test_hidden.py"), replies):
+                if len(reply) not in (4, 5) or reply[0] != expected:
+                    raise RuntimeError("Malformed isolated evaluator reply")
+                status = reply[4] if len(reply) == 5 else 0
+                result = _unittest_outcome(reply[2], reply[3], status, status == -signal.SIGALRM)
+                result["evaluator_pid"] = reply[1]
+                results.append(result)
+            return results[0], results[1]
+    return (
+        _run_unittest_file_in_subprocess(workspace, "tests/test_public.py", timeout=timeout),
+        _run_unittest_file_in_subprocess(workspace, "tests/test_hidden.py", timeout=timeout),
+    )
 
 
 def _snapshot_tests_dir_sha256(tests_dir: Path) -> Dict[str, str]:
@@ -744,8 +822,7 @@ def run_multifile_check(
             target_file = ws_root / rel_path
             target_file.write_bytes(content.encode("utf-8"))
 
-        pub_res = _run_unittest_file_in_subprocess(ws_root, "tests/test_public.py", timeout=timeout)
-        held_res = _run_unittest_file_in_subprocess(ws_root, "tests/test_hidden.py", timeout=timeout)
+        pub_res, held_res = _run_order_suites(ws_root, timeout)
 
         # Guardrail #2: Re-verify test files SHA-256 after test execution
         post_test_hashes = _snapshot_tests_dir_sha256(tests_dir)
@@ -786,6 +863,8 @@ def run_multifile_check(
             "exit_code": held_res["exit_code"],
             "success": held_res["success"],
         }
+        if "evaluator_pid" in held_res:
+            safe_heldout_summary["evaluator_pid"] = held_res["evaluator_pid"]
 
         return {
             "project": key,
