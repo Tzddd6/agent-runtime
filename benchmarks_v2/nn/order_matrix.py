@@ -36,6 +36,11 @@ EXPLANATION = {
     "attempt_ms": "All attempts through final observation, including failures and telemetry.",
     "cpu": "CPU delta across 120 scheduled orders. Cgroup includes client, daemon, "
            "workers, loopback model and external judge. Peak memory also covers setup.",
+    "cpu_split": "Per accepted order: judge worker and ZIP worker from receipts; aiosd, "
+                 "model service, driver and external judge from before/after counters. "
+                 "Missing observations are None, never zero; unattributed is the remainder.",
+    "psi_events": "Pressure total deltas across the measured interval. Observation only; "
+                  "no threshold or score is derived from them.",
     "goodput": "On-time verified deliveries / seconds from first planned arrival to last observation.",
     "ci": "95% percentile bootstrap, 2000 resamples of entire paired ABBA blocks, fixed seed. "
           "Block estimates use both runs per arm. Tail quantiles by nearest rank. "

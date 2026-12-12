@@ -69,6 +69,7 @@ pub const PYTHON_RUNNER_SOURCE: &str = r#"import time
 _python_entry = time.monotonic_ns()
 _python_cpu_entry = time.process_time_ns()
 import json
+import os
 import sys
 from pathlib import Path
 _bootstrap_end = time.monotonic_ns()
@@ -95,16 +96,26 @@ def _apply_sandbox_rlimits():
         pass
 
 
-def execute(engineering, operation, parameters):
+def execute(engineering, operation, parameters, stats=None):
     if operation == 'project.test':
         project = parameters.get('project', 'pricing')
         spec = engineering.manifest(project)
         raw_src = spec.get('files') if spec.get('multi_file') else spec['source']
-        return engineering.run_check(raw_src, project)
+        return engineering.run_check(raw_src, project, stats=stats)
     if operation == 'project.patch_check':
         raw_src = parameters.get('files') if 'files' in parameters else parameters['source']
-        return engineering.run_check(raw_src, parameters.get('project', 'pricing'))
+        return engineering.run_check(raw_src, parameters.get('project', 'pricing'), stats=stats)
     raise ValueError('Unsupported isolated operation')
+
+
+def _children_cpu_us():
+    try:
+        import resource
+        usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return int((usage.ru_utime + usage.ru_stime) * 1_000_000)
+    except ImportError:
+        times = os.times()
+        return int((times.user + times.system) * 1_000_000)
 
 
 def main():
@@ -126,7 +137,8 @@ def main():
         from aios.tool import engineering
         judge_start = time.monotonic_ns()
         judge_cpu_start = time.process_time_ns()
-        result = execute(engineering, payload['operation'], payload['parameters'])
+        stats = {}
+        result = execute(engineering, payload['operation'], payload['parameters'], stats=stats)
         evaluator_timing = {
             'bootstrap_wall_us': (_bootstrap_end - _python_entry) // 1000,
             'bootstrap_cpu_us': (_bootstrap_cpu_end - _python_cpu_entry) // 1000,
@@ -134,6 +146,10 @@ def main():
             'engine_import_cpu_us': (judge_cpu_start - import_cpu_start) // 1000,
             'judge_wall_us': (time.monotonic_ns() - judge_start) // 1000,
             'judge_cpu_us': (time.process_time_ns() - judge_cpu_start) // 1000,
+            'launch_cpu_us': _python_cpu_entry // 1000,
+            'children_cpu_us': _children_cpu_us(),
+            'self_total_cpu_us': time.process_time_ns() // 1000,
+            'suites': stats,
         }
         response = {'task_id': payload['id'], 'result': result, 'evaluator_timing': evaluator_timing}
         result_path.write_text(json.dumps(response, ensure_ascii=False), encoding='utf-8')

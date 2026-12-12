@@ -456,7 +456,9 @@ fn project_test_runs_the_real_python_runner() {
 
 #[test]
 fn trusted_delivery_archive_is_verified_before_reclamation() {
-    use aios_worker::process_service::{ProcessService, ProcessServiceConfig, ProcessServiceError};
+    use aios_worker::process_service::{
+        ProcessService, ProcessServiceConfig, ProcessServiceError, WorkerTiming,
+    };
 
     let Some(python) = python_executable() else {
         eprintln!("skipping delivery verification: Python not available");
@@ -499,10 +501,15 @@ with zipfile.ZipFile(sys.argv[1], "w") as archive:
     let observe = |receipt: &aios_proto::Receipt| {
         reclaimed.store(receipt.reclaimed, std::sync::atomic::Ordering::Release);
     };
+    let mut timing = WorkerTiming::default();
     let result = service
-        .verify_project_zip("verify", &archive, None, 10.0, Some(&observe))
+        .verify_project_zip_measured("verify", &archive, None, 10.0, Some(&observe), &mut timing)
         .expect("the staged archive's real tests pass");
     assert_eq!(result, json!({"zip_unpacked_test_passed": true}));
+    assert!(
+        timing.spawn_method.is_some(),
+        "spawn method must be receipt-visible"
+    );
     assert!(reclaimed.load(std::sync::atomic::Ordering::Acquire));
     assert!(
         archive.is_file(),

@@ -54,6 +54,7 @@ def load_run(path, expected=None):
           "wrong offline response")
     if expected is not None:
         check(all(config[k] == v for k, v in expected.items()), f"{path}: config drift")
+        check(not config.get("daemon_env"), f"{path}: diagnostic daemon environment in a formal arm")
     first = rows[0]["planned_ns"]
     for i, row in enumerate(rows):
         planned = first + i * INTERVAL_NS
@@ -164,6 +165,82 @@ def publication_summary(runs):
             "passed": False if failed else (True if confirmed else None)}
 
 
+def _usage_usec(raw):
+    if not raw:
+        return None
+    for line in raw.splitlines():
+        if line.startswith("usage_usec "):
+            return int(line.split()[1])
+    return None
+
+
+def _delta(before, after, key):
+    if not isinstance(before, dict) or not isinstance(after, dict) or key not in before or key not in after:
+        return None
+    return after[key] - before[key]
+
+
+def cpu_metrics(runs):
+    """Per-accepted-order CPU split. Missing observations stay None, never zero."""
+    rows = [row for run in runs for row in run["rows"]]
+    accepted = sum(row["verified"] for row in rows)
+    if not accepted:
+        return {key: None for key in (
+            "cpu_ms_per_accepted", "judge_worker_ms_per_accepted", "zip_worker_ms_per_accepted",
+            "cpu_split.aiosd_ms_per_accepted", "cpu_split.model_service_ms_per_accepted",
+            "cpu_split.driver_self_ms_per_accepted", "cpu_split.judge_children_ms_per_accepted",
+            "cpu_split.unattributed_ms_per_accepted")}
+    total = judge = zip_worker = 0.0
+    complete = True
+    split = {key: 0.0 for key in ("aiosd", "model_service", "driver_self", "judge_children")}
+    split_seen = {key: True for key in split}
+    for run in runs:
+        before, after = run["meta"].get("before", {}), run["meta"].get("after", {})
+        usage = _delta(before.get("cpu_stat"), after.get("cpu_stat"), "usage_usec")
+        if usage is None:
+            complete = False
+        else:
+            total += usage / 1000.0
+        for key in split:
+            value = _delta(before.get("proc_cpu_ms"), after.get("proc_cpu_ms"), key)
+            if value is None:
+                split_seen[key] = False
+            else:
+                split[key] += value
+        for key in ("driver_self", "judge_children"):
+            value = _delta(before.get("rusage_ms"), after.get("rusage_ms"), key)
+            if value is None:
+                split_seen[key] = False
+            else:
+                split[key] += value
+                split_seen[key] = True
+    for row in rows:
+        if not row["verified"]:
+            continue
+        performance = row.get("performance") or {}
+        worker = _usage_usec(performance.get("verify_worker_cpu"))
+        receipt = ((row.get("artifact") or {}).get("zip_worker_receipt") or {})
+        zip_usage = _usage_usec((receipt.get("usage") or {}).get("cpu.stat"))
+        if worker is None or zip_usage is None:
+            complete = False
+        else:
+            judge += worker / 1000.0
+            zip_worker += zip_usage / 1000.0
+    for key in split:
+        if not split_seen[key]:
+            split[key] = None
+    known = [value for value in [judge, zip_worker, *split.values()] if value is not None]
+    unattributed = total - sum(known) if complete and all(value is not None for value in split.values()) else None
+    return {
+        "cpu_ms_per_accepted": total / accepted if complete else None,
+        "judge_worker_ms_per_accepted": judge / accepted if complete else None,
+        "zip_worker_ms_per_accepted": zip_worker / accepted if complete else None,
+        **{f"cpu_split.{key}_ms_per_accepted": (value / accepted if value is not None else None)
+           for key, value in split.items()},
+        "cpu_split.unattributed_ms_per_accepted": unattributed / accepted if unattributed is not None else None,
+    }
+
+
 def summarize(runs):
     rows = [row for run in runs for row in run["rows"]]
     check(rows, "no attempts")
@@ -186,7 +263,7 @@ def summarize(runs):
     count = sum(r["on_time"] for r in rows)
     cpu_seconds = sum(m["after"]["cpu_stat"]["usage_usec"] - m["before"]["cpu_stat"]["usage_usec"]
                       for m in meta) / 1e6
-    return {
+    result = {
         "attempts": len(rows), "runs": len(runs),
         "outcomes": dict(Counter(r["outcome"] for r in rows)),
         "verified": sum(r["verified"] for r in rows), "on_time": count,
@@ -210,6 +287,15 @@ def summarize(runs):
         "publication_receipts": sum("zip_publish_count" in (r.get("wal_recovery") or {}) for r in rows),
         "distributions": dist,
     }
+    result.update(cpu_metrics(runs))
+    psi = {}
+    for run in runs:
+        before = (run["meta"].get("before") or {}).get("pressure_totals") or {}
+        after = (run["meta"].get("after") or {}).get("pressure_totals") or {}
+        for key in sorted(set(before) | set(after)):
+            psi[key] = psi.get(key, 0) + (after.get(key, before.get(key)) - before.get(key, 0))
+    result["psi_events"] = psi or None
+    return result
 
 
 def compare(blocks):
@@ -229,7 +315,13 @@ def compare(blocks):
     def metrics(result):
         values = {k: result[k] for k in ("on_time_rate", "strict_rate", "on_time_per_120",
                                           "http_429_per_120", "goodput_per_s", "cpu_seconds",
-                                          "cpu_cores_avg", "peak_memory_bytes")}
+                                          "cpu_cores_avg", "peak_memory_bytes", "cpu_ms_per_accepted",
+                                          "judge_worker_ms_per_accepted", "zip_worker_ms_per_accepted",
+                                          "cpu_split.aiosd_ms_per_accepted",
+                                          "cpu_split.model_service_ms_per_accepted",
+                                          "cpu_split.driver_self_ms_per_accepted",
+                                          "cpu_split.judge_children_ms_per_accepted",
+                                          "cpu_split.unattributed_ms_per_accepted")}
         for field in ("e2e_ms", "strict_ms", "admission_queue_ms", "client_queue_ms", "attempt_ms"):
             for q in ("p50", "p95", "p99"):
                 values[f"{field}.{q}"] = result["distributions"][field][q]

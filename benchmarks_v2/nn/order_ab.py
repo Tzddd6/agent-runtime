@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 import selectors
 import socket
 import subprocess
@@ -59,6 +60,56 @@ def write(path, data):
 def record(path, data):
     with path.open("a") as stream:
         stream.write(json.dumps(data, ensure_ascii=False, allow_nan=False) + "\n")
+
+
+DAEMON_ENV_KEYS = ("AIOS_MAX_CONCURRENT_JOBS", "AIOS_ENGINEERING_TESTER_CPU_MILLI",
+                   "AIOS_ENGINEERING_QUEUE_PER_TENANT", "AIOS_NN_DISABLE")
+
+
+def proc_cpu_ms(group):
+    """CPU time of aiosd/model-service in this cgroup tree, outside the timed path."""
+    tick = 1000.0 / os.sysconf("SC_CLK_TCK")
+    result = {}
+    for procs in [group / "cgroup.procs", *group.glob("**/cgroup.procs")]:
+        for pid in procs.read_text().split():
+            try:
+                exe = os.path.basename(os.readlink(f"/proc/{pid}/exe"))
+                if exe not in ("aiosd", "aios-model-service"):
+                    continue
+                fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+                result[exe] = result.get(exe, 0.0) + (int(fields[11]) + int(fields[12])) * tick
+            except OSError:
+                continue
+    return result
+
+
+def rusage_ms():
+    result = {}
+    for name, who in (("driver_self", resource.RUSAGE_SELF),
+                      ("judge_children", resource.RUSAGE_CHILDREN)):
+        usage = resource.getrusage(who)
+        result[name] = (usage.ru_utime + usage.ru_stime) * 1000.0
+    return result
+
+
+def pressure_totals(group):
+    result = {}
+    for path in [group / "pressure", *group.glob("**/pressure")]:
+        for line in path.read_text().splitlines():
+            if line.startswith(("cpu ", "memory ", "io ")):
+                key, _, raw = line.partition(" ")
+                total = next((int(item.split("=")[1]) for item in raw.split()
+                              if item.startswith("total=")), None)
+                if total is not None:
+                    result[f"{path.relative_to(group)}:{key}"] = total
+    return result
+
+
+def status_psi(port):
+    code, raw = request(port, "/api/status")
+    if code != 200:
+        return {"http": code}
+    return json.loads(raw).get("psi_preemption")
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -131,6 +182,7 @@ def server(args, attempts):
                    AIOS_MODEL_SERVICE_BIN=str(bindir / "aios-model-service"),
                    AIOS_ENGINEERING_PYTHON=sys.executable, AIOS_ENGINEERING_ROOT=str(args.source),
                    AIOS_PROJECT_ZIP_ALLOW_LANDLOCK_ENOSYS="1", AIOS_NN_DISABLE=args.disable)
+        env.update(args.daemon_env)
         proc = subprocess.Popen([args.binary, "--port", "0", "--data-dir",
                                  Path(scratch) / "data", "--cgroup-root", attempts],
                                 cwd=args.source, env=env, stdout=subprocess.PIPE, stderr=log)
@@ -242,14 +294,16 @@ def arm(args):
                   interval_ms=125, deadline_ms=4000, delay_ms=80, python=sys.version,
                   sha256={k: sha((args.binary.parent / k).read_bytes())
                           for k in ("aiosd", "aios-worker", "aios-model-service")},
-                  harness_sha256=harness_hashes(),
+                  harness_sha256=harness_hashes(), daemon_env=args.daemon_env,
                   request=REQUEST, response_sha256=sha(ANSWER))
     write(args.out / "config.json", config)
     with server(args, attempts) as (port, csrf, watch):
+        psi_before = status_psi(port)
         warm = order(port, csrf, -1, CLOCK(), args.out)
         write(args.out / "warmup.json", warm)
         check(warm["verified"], f"warmup failed: {warm.get('error', warm['outcome'])}")
         before = counters(group)
+        before.update(proc_cpu_ms=proc_cpu_ms(group), rusage_ms=rusage_ms(), pressure_totals=pressure_totals(group))  # NN-ORDER-TELEMETRY
         rows = []
         with ThreadPoolExecutor(max_workers=args.width) as pool:
             started = CLOCK()
@@ -273,12 +327,13 @@ def arm(args):
                 record(args.out / "rows.jsonl", rows[-1])
         duration = (max(r["finished_ns"] for r in rows) - started) / 1e9
         after = counters(group)
+        after.update(proc_cpu_ms=proc_cpu_ms(group), rusage_ms=rusage_ms(), pressure_totals=pressure_totals(group), psi_preemption=status_psi(port))  # NN-ORDER-TELEMETRY
         pss = tree_pss([group])
     summary = dict(total=len(rows), on_time=sum(r["on_time"] for r in rows),
                    strict=sum(r["strict"] for r in rows), duration_s=duration,
                    http_429=sum(r.get("http") == 429 for r in rows),
                    verified=sum(r["verified"] for r in rows), before=before, after=after,
-                   tree_pss_after_drain=pss, post_stop=counters(group),
+                   tree_pss_after_drain=pss, psi_before=psi_before, post_stop=counters(group),
                    leftovers=[p.name for p in attempts.iterdir() if p.is_dir()])
     write(args.out / "run.json", summary)
     print(json.dumps({k: v for k, v in summary.items() if not isinstance(v, dict)}))
@@ -294,10 +349,22 @@ def launch(args):
            "--binary", str(args.binary.resolve()), "--source", str(args.source.resolve()),
            "--width", str(args.width), "--out", str(args.out.resolve()),
            "--disable", args.disable, "--size", str(args.size)]
+    for key, value in args.daemon_env.items():
+        cmd.extend(["--daemon-env", f"{key}={value}"])
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     (args.out / "service.log").write_text(res.stdout)
     print(res.stdout, flush=True)
     res.check_returncode()
+
+
+def parse_daemon_env(items):
+    result = {}
+    for item in items:
+        key, sep, value = item.partition("=")
+        if not sep or key not in DAEMON_ENV_KEYS or not value or any(ch.isspace() for ch in value):
+            raise argparse.ArgumentTypeError(f"invalid diagnostic daemon environment: {item!r}")
+        result[key] = value
+    return result
 
 
 def main():
@@ -309,7 +376,9 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--disable", default="")
     parser.add_argument("--size", type=int, choices=[2, SIZE], help=argparse.SUPPRESS)
+    parser.add_argument("--daemon-env", action="append", default=[], metavar="KEY=VALUE")
     args = parser.parse_args()
+    args.daemon_env = parse_daemon_env(args.daemon_env)
     if args.command == "_arm":
         arm(args)
     else:

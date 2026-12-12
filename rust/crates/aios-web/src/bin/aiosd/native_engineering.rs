@@ -2782,9 +2782,10 @@ impl Inner {
         let stage_us = publish_started.elapsed().as_micros() as u64;
         let verify_started = Instant::now();
         let receipt = Mutex::new(None);
+        let mut zip_timing = Default::default();
         let checked_zip = self
             .worker
-            .verify_project_zip(
+            .verify_project_zip_measured(
                 &format!("{}_tester_agent_slot_{slot}", spec.id),
                 staged.path(),
                 Some(ResourceLimits {
@@ -2794,6 +2795,7 @@ impl Inner {
                 }),
                 cfg.remaining()?.as_secs_f64().min(cfg.worker_timeout_s),
                 Some(&|record| *receipt.lock() = Some(json!(record))),
+                &mut zip_timing,
             )
             .map_err(|_| "交付压缩包解包独立测试未通过")?;
         let verify_us = verify_started.elapsed().as_micros() as u64;
@@ -2807,6 +2809,8 @@ impl Inner {
         metadata["zip_unpacked_test_passed"] = json!(true);
         metadata["zip_worker_reclaimed"] = json!(true);
         metadata["zip_worker_receipt"] = receipt;
+        metadata["zip_worker_spawn"] = json!(zip_timing.spawn_method);
+        metadata["zip_worker_timing"] = json!(zip_timing);
         if let Some(sandbox) = checked_zip.get("sandbox") {
             metadata["zip_sandbox"] = sandbox.clone();
         }

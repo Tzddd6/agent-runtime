@@ -141,6 +141,32 @@ case "$mode" in
             "$py" -B "$h/order_matrix.py" summarize --out "$out/$width"
         done
         ;;
+    diag)
+        verify
+        shift 2
+        daemon=()
+        tag=diag
+        while [[ $# -gt 0 ]]; do
+            case $1 in
+                --daemon-env)
+                    [[ $# -ge 2 && $2 =~ ^AIOS_(MAX_CONCURRENT_JOBS|ENGINEERING_TESTER_CPU_MILLI|ENGINEERING_QUEUE_PER_TENANT|NN_DISABLE)=[^[:space:]]+$ ]] || exit 64
+                    daemon+=(--daemon-env "$2")
+                    shift 2
+                    ;;
+                --tag)
+                    [[ $# -ge 2 && $2 =~ ^[a-zA-Z0-9_-]+$ ]] || exit 64
+                    tag=$2
+                    shift 2
+                    ;;
+                *) exit 64 ;;
+            esac
+        done
+        out=$(mktemp -d "$D/diagnostic/orders-$label-$tag.XXXXXX")
+        for width in 16 32; do
+            "$py" -B "$h/order_ab.py" single --binary "$target/release/aiosd" --source "$src" --width "$width" --disable "" --out "$out/$width" "${daemon[@]}"
+            "$py" -B "$h/order_matrix.py" summarize --out "$out/$width"
+        done
+        ;;
     probe)
         verify
         shift 2
@@ -221,6 +247,6 @@ case "$mode" in
         "$bench" -B "$h/report.py" --root "$D" --label "$label"
         ;;
     *)
-        echo "source /var/tmp/nn-bcae/env, then $0 {baseline|candidate LABEL|paired LABEL|orders LABEL|resume LABEL|probe LABEL [--disable B7 --track B4]|single LABEL|ablate LABEL B1|scale LABEL|matrix LABEL jobs|matrix LABEL dag|accept LABEL|system LABEL|diagnostic-system LABEL|report LABEL|demo LABEL|recovery LABEL}"
+        echo "source /var/tmp/nn-bcae/env, then $0 {baseline|candidate LABEL|paired LABEL|orders LABEL|resume LABEL|probe LABEL [--disable B7 --track B4]|single LABEL|ablate LABEL B1|diag LABEL [--daemon-env K=V] [--tag NAME]|scale LABEL|matrix LABEL jobs|matrix LABEL dag|accept LABEL|system LABEL|diagnostic-system LABEL|report LABEL|demo LABEL|recovery LABEL}"
         ;;
 esac

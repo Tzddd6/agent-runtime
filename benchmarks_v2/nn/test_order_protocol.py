@@ -1,4 +1,5 @@
 """Protocol invariants. No network or built binaries required."""
+import ast
 import hashlib
 import io
 import json
@@ -10,9 +11,9 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from order_judge import FILES, RESPONSE, SUMS, TREE, TRUSTED, judge, sha, unpack
-from order_ab import DEADLINE_NS, write
+from order_ab import DEADLINE_NS, parse_daemon_env, write
 from order_matrix import completed, hashes, paths, schedule
-from order_stats import percentile, status
+from order_stats import cpu_metrics, percentile, status
 
 
 def fixture_zip(extra=False, tamper=False):
@@ -80,6 +81,53 @@ class Protocol(unittest.TestCase):
                             for _, _, block in rounds))
         with self.assertRaises(ValueError):
             list(schedule(Path("."), dict(layout, blocks=9)))
+
+    def test_timed_path_and_measurement_segment_are_unchanged(self):
+        source = (Path(__file__).resolve().parent / "order_ab.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        functions = {node.name: ast.get_source_segment(source, node)
+                     for node in tree.body if isinstance(node, ast.FunctionDef)}
+        self.assertEqual(hashlib.sha256(functions["order"].encode()).hexdigest(),
+                         "7698abc0effe30044e84e3e97b9d31c25ed4af97c467e127bba7ab8f6a6c6f17")
+        lines = functions["arm"].splitlines()
+        start = next(i for i, line in enumerate(lines) if "warm = order(" in line)
+        end = next(i for i, line in enumerate(lines) if "pss = tree_pss(" in line)
+        segment = lines[start:end + 1]
+        kept = [line for line in segment if "NN-ORDER-TELEMETRY" not in line]
+        self.assertEqual(len(segment) - len(kept), 2)
+        self.assertEqual(hashlib.sha256("\n".join(kept).encode()).hexdigest(),
+                         "11e51fd00b5d414e7bf5be1d61acf22a1e201356adf8d43d18745ea47db6cd01")
+
+    def test_diagnostic_daemon_environment_is_whitelisted(self):
+        self.assertEqual(parse_daemon_env(["AIOS_NN_DISABLE=B7", "AIOS_MAX_CONCURRENT_JOBS=4"]),
+                         {"AIOS_NN_DISABLE": "B7", "AIOS_MAX_CONCURRENT_JOBS": "4"})
+        for invalid in ("PATH=/tmp", "AIOS_NN_DISABLE=", "AIOS_NN_DISABLE=B7 B1", "AIOS_NN_DISABLE"):
+            with self.subTest(invalid=invalid), self.assertRaises(Exception):
+                parse_daemon_env([invalid])
+
+    def test_cpu_metrics_keep_missing_observations_as_none(self):
+        empty = cpu_metrics([])
+        self.assertIsNone(empty["cpu_ms_per_accepted"])
+        self.assertIsNone(empty["cpu_split.aiosd_ms_per_accepted"])
+        meta = {"before": {"cpu_stat": {"usage_usec": 1_000_000},
+                           "proc_cpu_ms": {"aiosd": 0.0},
+                           "rusage_ms": {"driver_self": 0.0, "judge_children": 0.0}},
+                "after": {"cpu_stat": {"usage_usec": 3_000_000},
+                          "proc_cpu_ms": {"aiosd": 20.0},
+                          "rusage_ms": {"driver_self": 5.0, "judge_children": 10.0}},
+                "duration_s": 1.0}
+        row = {"verified": True,
+               "performance": {"verify_worker_cpu": "usage_usec 500000\n"},
+               "artifact": {"zip_worker_receipt": {"usage": {"cpu.stat": "usage_usec 250000\n"}}}}
+        values = cpu_metrics([{"meta": meta, "rows": [row]}])
+        self.assertEqual(values["cpu_ms_per_accepted"], 2000.0)
+        self.assertEqual(values["judge_worker_ms_per_accepted"], 500.0)
+        self.assertEqual(values["zip_worker_ms_per_accepted"], 250.0)
+        self.assertEqual(values["cpu_split.aiosd_ms_per_accepted"], 20.0)
+        self.assertEqual(values["cpu_split.driver_self_ms_per_accepted"], 5.0)
+        self.assertEqual(values["cpu_split.judge_children_ms_per_accepted"], 10.0)
+        self.assertIsNone(values["cpu_split.model_service_ms_per_accepted"])
+        self.assertIsNone(values["cpu_split.unattributed_ms_per_accepted"])
 
     def test_partial_attempt_never_replaces_completed_block(self):
         with tempfile.TemporaryDirectory() as d:

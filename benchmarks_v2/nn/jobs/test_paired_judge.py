@@ -39,6 +39,19 @@ class IsolatedSuites(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "Linux fork supervisor")
     @patch.dict(os.environ, AIOS_NN_DISABLE="")
+    def test_cpu_stats_are_receipt_only(self):
+        stats = {}
+        result = engineering.run_multifile_check(engineering.ORDER_SERVICE_REFERENCE_FIX, stats=stats)
+        self.assertTrue(result["success"])
+        self.assertNotIn("stats", result)
+        self.assertNotIn("suites", result)
+        self.assertIn("supervisor_boot_us", stats)
+        self.assertEqual(len(stats["fork_parent_us"]), 2)
+        self.assertEqual(len(stats["suite_us"]), 2)
+        self.assertGreaterEqual(stats["supervisor_boot_us"], 0)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux fork supervisor")
+    @patch.dict(os.environ, AIOS_NN_DISABLE="")
     def test_no_inherited_user_state_and_timeouts_fail_closed(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root)

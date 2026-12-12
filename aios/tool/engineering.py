@@ -603,7 +603,8 @@ _UNITTEST_RUNNER = (
 )
 
 
-def _run_unittest_file_in_subprocess(workspace_dir: Path, test_rel_path: str, timeout: float = 5.0) -> Dict[str, Any]:
+def _run_unittest_file_in_subprocess(workspace_dir: Path, test_rel_path: str, timeout: float = 5.0,
+                                      stats: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """
     Guardrail #3 & #4: Run `unittest` against real on-disk `.py` files inside an isolated child process.
     Strictly requires:
@@ -625,6 +626,7 @@ def _run_unittest_file_in_subprocess(workspace_dir: Path, test_rel_path: str, ti
         env["SystemRoot"] = os.environ["SystemRoot"]
 
     timed_out = False
+    children_before = _children_cpu_ns()
     try:
         completed = subprocess.run(
             [sys.executable, "-S", "-B", "-X", "utf8", "-c", _UNITTEST_RUNNER, start_dir, pattern],
@@ -644,7 +646,20 @@ def _run_unittest_file_in_subprocess(workspace_dir: Path, test_rel_path: str, ti
         stderr = (exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or ""))
         exit_code = -1
 
-    return _unittest_outcome(stdout, stderr, exit_code, timed_out)
+    result = _unittest_outcome(stdout, stderr, exit_code, timed_out)
+    if stats is not None:
+        stats.setdefault("suite_us", []).append((_children_cpu_ns() - children_before) / 1000.0)
+    return result
+
+
+def _children_cpu_ns() -> int:
+    try:
+        import resource
+        usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return int((usage.ru_utime + usage.ru_stime) * 1_000_000_000)
+    except ImportError:
+        times = os.times()
+        return int((times.user + times.system) * 1_000_000_000)
 
 
 def _unittest_outcome(stdout: str, stderr: str, exit_code: int, timed_out: bool) -> Dict[str, Any]:
@@ -691,11 +706,24 @@ def _unittest_outcome(stdout: str, stderr: str, exit_code: int, timed_out: bool)
 # and each suite are loaded after fork, in separate, single-use processes.
 # Neither suite can pollute the other's module cache or Python globals.
 _PAIRED_JUDGE = r"""
-import io, json, os, signal, sys, unittest
+import io, json, os, signal, sys, time, unittest
 
+boot_cpu_ns = time.process_time_ns()
 deadline = float(sys.argv[1])
 runner = compile(sys.argv[2], "<isolated unittest>", "exec")
+cpu = {"supervisor_boot_us": boot_cpu_ns / 1000.0, "fork_parent_us": [], "suite_us": [], "resolution": "ns"}
+try:
+    import resource
+    def children_cpu_ns():
+        usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return int((usage.ru_utime + usage.ru_stime) * 1e9)
+except ImportError:
+    def children_cpu_ns():
+        times = os.times()
+        return int((times.user + times.system) * 1e9)
 for name in ("test_public.py", "test_hidden.py"):
+    parent_start = time.process_time_ns()
+    children_start = children_cpu_ns()
     try:
         pid = os.fork()
     except BlockingIOError:
@@ -718,12 +746,16 @@ for name in ("test_public.py", "test_hidden.py"):
             os._exit(1)
         os._exit(0)
     _, status = os.waitpid(pid, 0)
+    cpu["fork_parent_us"].append((time.process_time_ns() - parent_start) / 1000.0)
+    cpu["suite_us"].append((children_cpu_ns() - children_start) / 1000.0)
     if status:
         print(json.dumps([name, pid, "", "", os.waitstatus_to_exitcode(status)]), flush=True)
+print("__JUDGE_CPU__:" + json.dumps(cpu), file=sys.stderr, flush=True)
 """
 
 
-def _run_order_suites(workspace: Path, timeout: float) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+def _run_order_suites(workspace: Path, timeout: float,
+                      stats: Optional[Dict[str, Any]] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     import os
     import signal
     import subprocess
@@ -739,6 +771,10 @@ def _run_order_suites(workspace: Path, timeout: float) -> Tuple[Dict[str, Any], 
             )
         except subprocess.TimeoutExpired:
             return _unittest_outcome("", "", -1, True), _unittest_outcome("", "", -1, True)
+        if stats is not None:
+            for line in completed.stderr.splitlines():
+                if line.startswith("__JUDGE_CPU__:"):
+                    stats.update(json.loads(line.split("__JUDGE_CPU__:", 1)[1]))
         if completed.returncode != 75 or completed.stdout:
             completed.check_returncode()
             replies = [json.loads(line) for line in completed.stdout.splitlines()]
@@ -754,8 +790,8 @@ def _run_order_suites(workspace: Path, timeout: float) -> Tuple[Dict[str, Any], 
                 results.append(result)
             return results[0], results[1]
     return (
-        _run_unittest_file_in_subprocess(workspace, "tests/test_public.py", timeout=timeout),
-        _run_unittest_file_in_subprocess(workspace, "tests/test_hidden.py", timeout=timeout),
+        _run_unittest_file_in_subprocess(workspace, "tests/test_public.py", timeout=timeout, stats=stats),
+        _run_unittest_file_in_subprocess(workspace, "tests/test_hidden.py", timeout=timeout, stats=stats),
     )
 
 
@@ -774,6 +810,8 @@ def run_multifile_check(
     project: str = "order_service",
     workspace_dir: Optional[Path] = None,
     timeout: float = 5.0,
+    *,
+    stats: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Execute multi-file patch verification on disk inside an isolated workspace directory.
@@ -822,7 +860,7 @@ def run_multifile_check(
             target_file = ws_root / rel_path
             target_file.write_bytes(content.encode("utf-8"))
 
-        pub_res, held_res = _run_order_suites(ws_root, timeout)
+        pub_res, held_res = _run_order_suites(ws_root, timeout, stats=stats)
 
         # Guardrail #2: Re-verify test files SHA-256 after test execution
         post_test_hashes = _snapshot_tests_dir_sha256(tests_dir)
@@ -1054,11 +1092,12 @@ def verify_delivery_zip_bytes_python(zip_bytes: bytes, expected_source_sha256: s
         }
 
 
-def run_check(source: Any, project: str = "pricing", workspace_dir: Optional[Path] = None) -> Dict[str, Any]:
+def run_check(source: Any, project: str = "pricing", workspace_dir: Optional[Path] = None,
+              *, stats: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     key = canonical_project(project)
     spec = PROJECTS[key]
     if spec.get("multi_file"):
-        return run_multifile_check(source, project=key, workspace_dir=workspace_dir)
+        return run_multifile_check(source, project=key, workspace_dir=workspace_dir, stats=stats)
     validated = validate_patch({"source": source}, project=key)
     ns: Dict[str, Any] = {"__builtins__": {"ValueError": ValueError, "min": min, "max": max, "len": len}}
     exec(compile(validated, spec["file"], "exec"), ns)  # Safe AST-validated integer/string functions only
