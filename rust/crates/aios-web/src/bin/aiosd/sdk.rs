@@ -348,13 +348,9 @@ fn run_command_with_timeout(
         }
         thread::sleep(Duration::from_millis(10).min(timeout.saturating_sub(began.elapsed())));
     };
-    let stdout = stdout_reader
-        .join()
-        .map_err(|_| io::Error::other("Python precompile stdout reader failed"))??;
-    let stderr = stderr_reader
-        .join()
-        .map_err(|_| io::Error::other("Python precompile stderr reader failed"))??;
     if timed_out {
+        let _ = stdout_reader.join();
+        let _ = stderr_reader.join();
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
             format!(
@@ -364,6 +360,12 @@ fn run_command_with_timeout(
         )
         .into());
     }
+    let stdout = stdout_reader
+        .join()
+        .map_err(|_| io::Error::other("Python precompile stdout reader failed"))??;
+    let stderr = stderr_reader
+        .join()
+        .map_err(|_| io::Error::other("Python precompile stderr reader failed"))??;
     Ok(Output {
         status,
         stdout,
@@ -1284,7 +1286,9 @@ mod pycache_tests {
     fn successful_precompile_reports_peak_and_private_cache() {
         let temporary = tempfile::tempdir().expect("tempdir");
         let source = temporary.path().join("source");
-        let cache = temporary.path().join("data").join(PYCACHE_DIR_NAME);
+        let data = temporary.path().join("data");
+        fs::create_dir(&data).expect("data directory");
+        let cache = data.join(PYCACHE_DIR_NAME);
         fixture(&source);
         reset_private_pycache(&cache).expect("create cache");
         let python = env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
