@@ -355,9 +355,12 @@ fn run_command_with_timeout(
         .join()
         .map_err(|_| io::Error::other("Python precompile stderr reader failed"))??;
     if timed_out {
-        return Err(format!(
-            "trusted Python precompile timed out after {} ms",
-            timeout.as_millis()
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "trusted Python precompile timed out after {} ms",
+                timeout.as_millis()
+            ),
         )
         .into());
     }
@@ -1189,7 +1192,9 @@ mod pycache_tests {
     fn precompile_command_uses_only_the_minimal_environment() {
         let temporary = tempfile::tempdir().expect("tempdir");
         let source = temporary.path().join("source");
-        let cache = temporary.path().join("data").join(PYCACHE_DIR_NAME);
+        let data = temporary.path().join("data");
+        fs::create_dir(&data).expect("data directory");
+        let cache = data.join(PYCACHE_DIR_NAME);
         fixture(&source);
         let command = precompile_command(Path::new("python3"), &source, &cache);
         let environment: std::collections::BTreeMap<OsString, OsString> = command
