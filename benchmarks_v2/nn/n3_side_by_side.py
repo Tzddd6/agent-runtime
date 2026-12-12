@@ -76,7 +76,7 @@ def load_json(path):
 def package_client_report(out, client, report):
     """Keep old raw bytes, but never leave an unlabelled acceptance-named report."""
     out = Path(out)
-    native_path = out / CLIENT_REPORT_NAMES[client]
+    native_path = out / "client" / CLIENT_REPORT_NAMES[client]
     evidence_path = out / EVIDENCE_REPORT_NAMES[client]
     if client == "old":
         raw = native_path.read_bytes()
@@ -144,10 +144,13 @@ def round_directory(out, item):
 
 def round_command(protocol, client, out):
     source = protocol["source"]["path"]
+    client_out = Path(out) / "client"
     common = ["--target", "aiosd", "--aiosd", protocol["aiosd"]["path"],
-              "--cgroup-root", protocol["cgroup_root"], "--out", str(out)]
+              "--cgroup-root", protocol["cgroup_root"], "--out", str(client_out)]
     if client == "old":
-        return [protocol["coordinator_python"], "-I", "-B",
+        # The accepted client imports phase5_target from its own directory;
+        # isolated mode would remove that path and change the measurement.
+        return [protocol["coordinator_python"], "-B",
                 str(Path(source) / "tools" / "n3_web_stress.py"), *common,
                 "--read-route", protocol["route"]]
     if client == "new":
@@ -356,7 +359,7 @@ def execute_round(command, out, client, protocol):
             record["report_error"] = "round_timeout"
     except OSError as exc:
         record["report_error"] = type(exc).__name__
-    native_path = out / CLIENT_REPORT_NAMES[client]
+    native_path = out / "client" / CLIENT_REPORT_NAMES[client]
     if native_path.is_file():
         try:
             native_raw = native_path.read_bytes()

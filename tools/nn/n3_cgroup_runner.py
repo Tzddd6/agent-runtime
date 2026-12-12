@@ -86,8 +86,9 @@ def cleanup(root: Path, original_subtree: str, coordinator: Path, leaf: Path):
         errors.append(f"leaf: {exc}")
     try:
         (root / "cgroup.procs").write_text(str(os.getpid()))
+        if coordinator.exists():
+            remove_group(coordinator)
         (root / "cgroup.subtree_control").write_text(original_subtree)
-        coordinator.rmdir()
     except OSError as exc:
         errors.append(f"coordinator: {exc}")
     if errors:

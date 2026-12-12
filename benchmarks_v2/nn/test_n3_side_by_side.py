@@ -76,7 +76,9 @@ def synthetic_record(command, out, client, protocol, p95=4.0, pid=500, **report_
     out.mkdir(parents=True, exist_ok=True)
     report = synthetic_report(client, p95, **report_overrides)
     report["target_identity"] = target_identity(protocol, pid)
-    native = out / side.CLIENT_REPORT_NAMES[client]
+    client_out = out / "client"
+    client_out.mkdir(exist_ok=True)
+    native = client_out / side.CLIENT_REPORT_NAMES[client]
     side.write_json(native, report)
     path = side.package_client_report(out, client, report)
     parsed, source_raw, source_hash = side.read_evidence_report(path, client)
@@ -124,6 +126,16 @@ class ProtocolTests(unittest.TestCase):
 
     def tearDown(self):
         self.temporary.cleanup()
+
+    def test_round_commands_use_fresh_client_subdir_and_preserve_old_imports(self):
+        protocol = side.build_protocol(self.args)
+        old = side.round_command(protocol, "old", self.out / "round")
+        new = side.round_command(protocol, "new", self.out / "round")
+        self.assertNotIn("-I", old)
+        self.assertIn("-I", new)
+        for command in (old, new):
+            self.assertEqual(Path(command[command.index("--out") + 1]),
+                             self.out / "round" / "client")
 
     def test_protocol_is_written_before_first_round_and_has_required_identity(self):
         observed = []
@@ -528,7 +540,9 @@ class SummaryTests(unittest.TestCase):
             def malformed_process(command, round_out, _timeout):
                 name = ("n3_web_stress.json" if any("n3_web_stress.py" in str(part) for part in command)
                         else "n3_parallel_stress.json")
-                (round_out / name).write_bytes(b"not-json")
+                client_out = round_out / "client"
+                client_out.mkdir()
+                (client_out / name).write_bytes(b"not-json")
                 return 0, False
 
             with mock.patch.object(side, "_run_process", side_effect=malformed_process):
@@ -552,7 +566,9 @@ class SummaryTests(unittest.TestCase):
             def fake_process(_command, round_out, _timeout):
                 report = synthetic_report("new", worker_pids=[{}] * 8)
                 report["target_identity"] = target_identity(protocol)
-                side.write_json(round_out / side.CLIENT_REPORT_NAMES["new"], report)
+                client_out = round_out / "client"
+                client_out.mkdir()
+                side.write_json(client_out / side.CLIENT_REPORT_NAMES["new"], report)
                 return 0, False
 
             with mock.patch.object(side, "_run_process", side_effect=fake_process):
