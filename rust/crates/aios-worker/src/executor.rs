@@ -1279,6 +1279,13 @@ impl NativeExecutor {
             ];
             (self.config.worker_binary.clone(), args)
         } else {
+            // Only the fixed ablation token may cross the worker boundary,
+            // never arbitrary contents of the coordinator's environment.
+            if std::env::var("AIOS_NN_DISABLE")
+                .is_ok_and(|v| v.split(',').any(|s| s.trim() == "B5"))
+            {
+                environment.insert(OsString::from("AIOS_NN_DISABLE"), OsString::from("B5"));
+            }
             let mut args = Vec::new();
             if self.python_fixture_only {
                 // The standalone judge uses only the standard library and checkout modules.

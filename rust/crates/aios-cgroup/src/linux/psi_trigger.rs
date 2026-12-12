@@ -4,7 +4,7 @@ use aios_proto::{AgentQosHook, PressureLevel, PsiTriggerConfig, PsiTriggerEvent}
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
@@ -22,7 +22,46 @@ pub struct PsiPreemptionStats {
     pub psi_trigger_events: u64,
     pub psi_freeze_events: u64,
     pub psi_restore_events: u64,
+    pub psi_queued: u64,
+    pub psi_completed: u64,
+    pub psi_slo_hits: u64,
+    pub psi_planned_hold_us: u64,
+    pub psi_cooldown_skips: u64,
     pub last_error: Option<String>,
+}
+
+fn adaptive_enabled() -> bool {
+    !std::env::var("AIOS_NN_DISABLE").is_ok_and(|v| v.split(',').any(|s| s.trim() == "A2"))
+}
+
+impl PsiPreemptionStats {
+    fn note(&mut self, event: u8) {
+        match event {
+            b'Q' => self.psi_queued = self.psi_queued.saturating_add(1),
+            b'H' | b'M' if self.psi_completed < self.psi_queued => {
+                self.psi_completed += 1;
+                self.psi_slo_hits += u64::from(event == b'H');
+            }
+            _ => {}
+        }
+    }
+
+    /// A live PSI edge is mandatory. Fresh pressure while work is queued
+    /// may use the full configured pulse, never more. As the backlog drains,
+    /// yield more CPU to background work, especially when SLOs are met.
+    fn pulse(&self, max_hold: Duration, sustained: bool) -> Duration {
+        if self.psi_queued == 0 {
+            return max_hold;
+        }
+        let backlog = self.psi_queued.saturating_sub(self.psi_completed);
+        if backlog == 0 {
+            return Duration::ZERO;
+        }
+        let pending = backlog as f64 / self.psi_queued as f64;
+        let missed = 1.0 - self.psi_slo_hits as f64 / self.psi_completed.max(1) as f64;
+        let pressure = if sustained { 0.25 } else { 0.125 };
+        max_hold.mul_f64((pressure + 0.5 * pending + 0.25 * missed).min(1.))
+    }
 }
 
 /// Watches PSI trigger descriptors on one thread. The only scheduled wakeup
@@ -144,6 +183,12 @@ impl PsiTriggerWatcher {
         self.stats.lock().clone()
     }
 
+    /// Record a queued urgent task (Q), on-time completion (H) or miss (M).
+    /// Unknown bytes and unmatched completions are ignored.
+    pub fn note_urgent(&self, event: u8) {
+        self.stats.lock().note(event);
+    }
+
     /// Stop the watcher, restore any pulse-owned freezes, and collect final counters.
     pub fn stop(mut self) -> PsiPreemptionStats {
         self.stop_and_join();
@@ -188,6 +233,9 @@ fn run(
         revents: 0,
     }));
     let mut deadline: Option<Instant> = None;
+    let adaptive = adaptive_enabled();
+    let mut previous_trigger: Option<Instant> = None;
+    let mut resume_after: Option<Instant> = None;
     loop {
         let timeout = deadline.map_or(-1, |end| {
             let remaining = end.saturating_duration_since(Instant::now());
@@ -211,6 +259,9 @@ fn run(
             if !restore(hook, stats) {
                 break;
             }
+            if adaptive {
+                resume_after = Some(Instant::now() + hold);
+            }
         }
         if fds[1..]
             .iter()
@@ -224,14 +275,31 @@ fn run(
             if fd.revents & libc::POLLPRI == 0 {
                 continue;
             }
-            stats.lock().psi_trigger_events += 1;
-            if deadline.is_none() {
-                let pulse_started = Instant::now();
+            let pulse_started = Instant::now();
+            let sustained = previous_trigger.is_some_and(|last| {
+                pulse_started.duration_since(last)
+                    <= Duration::from_micros(config.window_us).saturating_mul(2)
+            });
+            previous_trigger = Some(pulse_started);
+            let active_hold = {
+                let mut snapshot = stats.lock();
+                snapshot.psi_trigger_events += 1;
+                if adaptive && resume_after.is_some_and(|t| t > pulse_started) {
+                    snapshot.psi_cooldown_skips += 1;
+                    Duration::ZERO
+                } else if adaptive {
+                    snapshot.pulse(hold, sustained)
+                } else {
+                    hold
+                }
+            };
+            if deadline.is_none() && !active_hold.is_zero() {
+                stats.lock().psi_planned_hold_us += active_hold.as_micros() as u64;
                 match hook.preempt_background(resource) {
                     Ok(frozen) => {
                         stats.lock().psi_freeze_events += frozen;
                         if frozen != 0 {
-                            deadline = Some(pulse_started + hold);
+                            deadline = Some(pulse_started + active_hold);
                         }
                     }
                     Err(error) => {
@@ -322,6 +390,78 @@ pub(crate) enum FreezeOutcome {
     AckTimedOut,
 }
 
+/// A real cgroup.events descriptor reports POLLPRI directly. Re-reading the
+/// same descriptor after wakeup avoids an inotify registration race and the
+/// teardown delay of a per-pulse watch. Ordinary files keep the fixture path.
+fn wait_freezer_ack(path: &Path, expected: bool, deadline: Instant) -> CgroupResult<()> {
+    let fallback = || {
+        inotify::wait_event_flag(
+            path,
+            "frozen",
+            expected,
+            deadline.saturating_duration_since(Instant::now()),
+        )
+    };
+    if !adaptive_enabled() {
+        return fallback();
+    }
+    let events = path.join("cgroup.events");
+    let mut file = File::open(&events).map_err(|e| CgroupError::io(&events, e))?;
+    if verify_fs(file.as_fd(), libc::CGROUP2_SUPER_MAGIC).is_err() {
+        return fallback();
+    }
+    let mut content = String::new();
+    loop {
+        content.clear();
+        file.rewind()
+            .and_then(|()| file.read_to_string(&mut content))
+            .map_err(|e| CgroupError::io(&events, e))?;
+        match content
+            .lines()
+            .find_map(|line| line.strip_prefix("frozen "))
+        {
+            Some("0") if !expected => return Ok(()),
+            Some("1") if expected => return Ok(()),
+            Some("1" | "0") => {}
+            _ => {
+                return Err(CgroupError::Unsupported(
+                    "cgroup.events lacks a valid frozen flag".into(),
+                ))
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(CgroupError::io(&events, io::ErrorKind::TimedOut.into()));
+        }
+        let mut pollfd = libc::pollfd {
+            fd: file.as_raw_fd(),
+            events: libc::POLLPRI,
+            revents: 0,
+        };
+        // SAFETY: One initialized, writable descriptor. The file stays open.
+        let ready = unsafe {
+            libc::poll(
+                &mut pollfd,
+                1,
+                remaining.as_micros().div_ceil(1000) as libc::c_int,
+            )
+        };
+        if ready < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(CgroupError::io(&events, err));
+        }
+        if ready > 0 && pollfd.revents & libc::POLLPRI == 0 {
+            return Err(CgroupError::io(
+                &events,
+                io::Error::other("cgroup.events descriptor unavailable"),
+            ));
+        }
+    }
+}
+
 impl FreezePulse {
     pub(crate) fn is_owned(&self) -> bool {
         self.owned
@@ -365,12 +505,7 @@ impl FreezePulse {
         let deadline = Instant::now() + FREEZER_ACK_TIMEOUT;
         write_control(&control, "1")?;
         self.owned = true;
-        let confirmation = inotify::wait_event_flag(
-            path,
-            "frozen",
-            true,
-            deadline.saturating_duration_since(Instant::now()),
-        );
+        let confirmation = wait_freezer_ack(path, true, deadline);
         let failure = match confirmation {
             Ok(()) if Instant::now() <= deadline => {
                 self.confirmed = true;
@@ -402,7 +537,7 @@ impl FreezePulse {
                 io::Error::other("PSI freezer cancellation request did not clear"),
             ));
         }
-        inotify::wait_event_flag(path, "frozen", false, FREEZER_ACK_TIMEOUT)?;
+        wait_freezer_ack(path, false, Instant::now() + FREEZER_ACK_TIMEOUT)?;
         let confirmed = self.confirmed;
         *self = Self::default();
         Ok(confirmed)
@@ -504,6 +639,29 @@ impl Drop for CgroupQosPair {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backlog_and_slo_restrict_pulses_to_configured_budget() {
+        let mut stats = PsiPreemptionStats::default();
+        let max = Duration::from_millis(20);
+        assert_eq!(stats.pulse(max, false), max);
+        for byte in b"H?QQQQ" {
+            stats.note(*byte);
+        }
+        assert_eq!(stats.psi_completed, 0);
+        assert_eq!(stats.pulse(max, true), max);
+        assert!(stats.pulse(max, false) < max);
+        let mut slow = stats.clone();
+        slow.note(b'M');
+        stats.note(b'H');
+        assert!(stats.pulse(max, true) < slow.pulse(max, true));
+        for byte in b"HHMM" {
+            stats.note(*byte);
+        }
+        assert_eq!(stats.psi_completed, 4);
+        assert_eq!(stats.psi_slo_hits, 3);
+        assert_eq!(stats.pulse(max, true), Duration::ZERO);
+    }
 
     #[test]
     fn missed_freeze_ack_is_canceled_and_never_counted_as_a_restore() {

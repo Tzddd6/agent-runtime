@@ -156,6 +156,13 @@ impl CheckpointSnapshot {
                 }
                 if let Some(res) = result {
                     self.results.insert(task_id.clone(), res);
+                } else if state == "succeeded"
+                    && event
+                        .as_ref()
+                        .is_some_and(|ev| ev["result_is_null"] == true)
+                {
+                    // Option<Value> maps a JSON null to None on deserialization.
+                    self.results.insert(task_id.clone(), Value::Null);
                 } else if state == "running" || state == "waiting" {
                     self.results.remove(&task_id);
                 }
@@ -282,6 +289,28 @@ impl CheckpointStore {
     /// Returns the configured checkpoint directory, if any.
     pub fn checkpoint_dir(&self) -> Option<&Path> {
         self.checkpoint_dir.as_deref()
+    }
+
+    /// Hold the workflow identity across resume, execution and compaction.
+    /// Never unlink this inode during ordinary cleanup: a contender may
+    /// already have opened it. The OS releases ownership on process exit.
+    pub(crate) fn try_lock_run(&self, workflow_id: &str) -> Result<Option<File>, String> {
+        validate_workflow_id(workflow_id)?;
+        let Some(dir) = self.checkpoint_dir() else {
+            return Ok(None);
+        };
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(format!(".{workflow_id}.run.lock")))
+            .map_err(|e| format!("Failed to open workflow lock: {e}"))?;
+        file.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => "Workflow is already running".to_owned(),
+            std::fs::TryLockError::Error(error) => format!("Failed to lock workflow: {error}"),
+        })?;
+        Ok(Some(file))
     }
 
     fn json_path(&self, workflow_id: &str) -> Option<PathBuf> {
@@ -478,67 +507,6 @@ impl CheckpointStore {
             event,
             &[],
         )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn append_terminal_async(
-        &self,
-        workflow_id: &str,
-        plan_sig: Option<&str>,
-        task_id: &str,
-        state: TaskState,
-        result: Option<&Value>,
-        context_ref: Option<&str>,
-        event: &Value,
-    ) -> Result<(), String> {
-        self.append_transition_async(
-            workflow_id,
-            plan_sig,
-            task_id,
-            state,
-            result,
-            context_ref,
-            event,
-            &[],
-            &[],
-            None,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn append_transition_async(
-        &self,
-        workflow_id: &str,
-        plan_sig: Option<&str>,
-        task_id: &str,
-        state: TaskState,
-        result: Option<&Value>,
-        context_ref: Option<&str>,
-        event: &Value,
-        spawned_ids: &[String],
-        spawned_specs: &[DagNodeSpec],
-        lease: Option<&LeaseRecord>,
-    ) -> Result<(), String> {
-        if self.checkpoint_dir.is_none() {
-            return Ok(());
-        }
-        self.append_batch_async(
-            workflow_id,
-            vec![transition_record(
-                workflow_id,
-                plan_sig,
-                task_id,
-                state,
-                result,
-                context_ref,
-                event,
-                spawned_ids,
-                spawned_specs,
-                lease,
-            )],
-        )
-        .await
     }
 
     pub(crate) async fn append_batch_async(
@@ -889,11 +857,33 @@ impl CheckpointStore {
             CheckpointSnapshot::new(workflow_id, None)
         };
 
+        if snapshot.workflow_id != workflow_id {
+            return Err("Checkpoint workflow mismatch".to_owned());
+        }
         if has_wal {
             File::open(&wal_path)
                 .and_then(|mut file| {
                     file.lock_shared()?;
-                    replay_wal(&mut file, |rec| snapshot.apply_record(rec))
+                    let mut mismatch = false;
+                    replay_wal(&mut file, |rec| {
+                        let record_id = match &rec {
+                            CheckpointRecord::Init { workflow_id, .. }
+                            | CheckpointRecord::Reset { workflow_id, .. }
+                            | CheckpointRecord::State { workflow_id, .. }
+                            | CheckpointRecord::Complete { workflow_id, .. } => workflow_id,
+                        };
+                        if record_id != workflow_id {
+                            mismatch = true;
+                        }
+                        snapshot.apply_record(rec);
+                    })?;
+                    if mismatch {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "checkpoint WAL workflow mismatch",
+                        ));
+                    }
+                    Ok(())
                 })
                 .map_err(|e| {
                     format!(

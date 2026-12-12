@@ -7,6 +7,7 @@ use crate::contract::validate_contract;
 use crate::dag::{
     validate_workflow_id, DagNodeSpec, TaskState, WorkflowDag, WorkflowGraphSnapshot,
 };
+use crate::frontier::Frontier;
 use aios_proto::{LeaseRecord, ReconcileDecision};
 use aios_scheduler::drf::{AdmitOutcome, DRFAdmissionController};
 use aios_scheduler::error::SchedulerError;
@@ -270,6 +271,10 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+fn enabled(feature: &str) -> bool {
+    !std::env::var("AIOS_NN_DISABLE").is_ok_and(|v| v.split(',').any(|s| s.trim() == feature))
+}
+
 /// Pure-Rust async DAG workflow engine built on `tokio::task::JoinSet`, DRF admission,
 /// incremental WAL checkpoints, dynamic task spawning, and branch fault isolation.
 #[derive(Clone)]
@@ -280,6 +285,9 @@ pub struct NativeWorkflowEngine {
     graph_store: GraphStore,
     context_hook: Option<Arc<dyn WorkflowContextHook>>,
     fifo: bool,
+    indexed: bool,
+    batch_completions: bool,
+    remaining_budget: bool,
 }
 
 impl NativeWorkflowEngine {
@@ -295,6 +303,9 @@ impl NativeWorkflowEngine {
             checkpoint_store: CheckpointStore::new(checkpoint_dir)?,
             graph_store: GraphStore::new(),
             context_hook: None,
+            indexed: enabled("A3"),
+            batch_completions: enabled("A4"),
+            remaining_budget: enabled("A1"),
             fifo: std::env::var_os("AIOS_WORKFLOW_SCHEDULER").is_some_and(|mode| mode == "fifo"),
         })
     }
@@ -367,6 +378,9 @@ impl NativeWorkflowEngine {
         }
 
         let started = Instant::now();
+        if self.remaining_budget && options.deadline.is_some() {
+            options.submitted_at.get_or_insert(started);
+        }
         let submission_delay_ms = options
             .submitted_at
             .map(|t| started.saturating_duration_since(t).as_secs_f64() * 1000.0)
@@ -384,6 +398,11 @@ impl NativeWorkflowEngine {
             completed: false,
         };
 
+        let _run_lock = if enabled("A6") {
+            self.checkpoint_store.try_lock_run(workflow_id)?
+        } else {
+            None
+        };
         let mut dag = WorkflowDag::new(workflow_id, tasks)?;
         let mut events: Vec<Value> = Vec::new();
 
@@ -610,8 +629,14 @@ impl NativeWorkflowEngine {
         let mut blocked_since: Option<Instant> = None;
         let mut retry_deadlines = restore_retry_deadlines(dag, events);
 
+        let mut frontier = self
+            .indexed
+            .then(|| Frontier::new(dag, options.strategy == SchedulingStrategy::CriticalPath));
         loop {
-            let skipped = dag.propagate_fault_isolation();
+            let skipped = match frontier.as_mut() {
+                Some(index) => index.isolate(dag),
+                None => dag.propagate_fault_isolation(),
+            };
             if !skipped.is_empty() {
                 let mut skipped_records = Vec::with_capacity(skipped.len());
                 for tid in skipped {
@@ -650,7 +675,11 @@ impl NativeWorkflowEngine {
 
             let now = Instant::now();
             retry_deadlines.retain(|_, deadline| *deadline > now);
-            let mut ready_ids = dag.ready_ids();
+            let mut ready_ids = match frontier.as_ref() {
+                Some(_) if join_set.len() == options.max_workers => Vec::new(),
+                Some(index) => index.ready_ids(dag),
+                None => dag.ready_ids(),
+            };
             ready_ids.retain(|id| !retry_deadlines.contains_key(id));
             let next_retry = retry_deadlines.values().copied().min();
             if ready_ids.is_empty() && join_set.is_empty() && next_retry.is_none() {
@@ -661,17 +690,21 @@ impl NativeWorkflowEngine {
             let mut dispatched_any = false;
             let mut terminated_or_unschedulable = false;
             if !ready_ids.is_empty() && join_set.len() < options.max_workers {
-                let cp_depths = (options.strategy == SchedulingStrategy::CriticalPath)
+                let cp_depths = (frontier.is_none()
+                    && options.strategy == SchedulingStrategy::CriticalPath)
                     .then(|| dag.critical_path_depths());
-                let order_pos: std::collections::HashMap<&str, usize> = dag
-                    .node_ids()
-                    .iter()
-                    .enumerate()
-                    .map(|(i, id)| (id.as_str(), i))
-                    .collect();
+                let order_pos: Option<std::collections::HashMap<&str, usize>> =
+                    frontier.is_none().then(|| {
+                        dag.node_ids()
+                            .iter()
+                            .enumerate()
+                            .map(|(i, id)| (id.as_str(), i))
+                            .collect()
+                    });
                 let mut candidates: Vec<(usize, f64, usize, String)> = ready_ids
                     .iter()
-                    .filter_map(|tid| {
+                    .enumerate()
+                    .filter_map(|(rank, tid)| {
                         dag.get(tid).map(|n| {
                             let share = if options.strategy == SchedulingStrategy::Fifo {
                                 0.0
@@ -681,8 +714,13 @@ impl NativeWorkflowEngine {
                             let depth = cp_depths
                                 .as_ref()
                                 .and_then(|m| m.get(tid).copied())
+                                .or_else(|| frontier.as_ref().map(|index| index.depth(tid)))
                                 .unwrap_or(0);
-                            let idx = order_pos.get(tid.as_str()).copied().unwrap_or(usize::MAX);
+                            let idx = order_pos
+                                .as_ref()
+                                .and_then(|m| m.get(tid.as_str()))
+                                .copied()
+                                .unwrap_or(rank);
                             (depth, share, idx, tid.clone())
                         })
                     })
@@ -762,7 +800,6 @@ impl NativeWorkflowEngine {
                                 &[],
                                 None,
                             ));
-                            self.graph_store.publish(dag.graph_snapshot());
                             terminated_or_unschedulable = true;
                         }
                         AdmitOutcome::RejectedExceedsCapacity => {
@@ -790,7 +827,6 @@ impl NativeWorkflowEngine {
                                 &[],
                                 None,
                             ));
-                            self.graph_store.publish(dag.graph_snapshot());
                             terminated_or_unschedulable = true;
                         }
                         AdmitOutcome::WaitPaused | AdmitOutcome::WaitCapacity => {
@@ -802,8 +838,15 @@ impl NativeWorkflowEngine {
                         }
                     }
                 }
-                self.flush_dispatch_batch(workflow_id, batch, join_set, executor)
-                    .await?;
+                self.flush_dispatch_batch(
+                    workflow_id,
+                    batch,
+                    join_set,
+                    executor,
+                    dag,
+                    frontier.as_mut(),
+                )
+                .await?;
             }
 
             if dispatched_any || terminated_or_unschedulable {
@@ -820,6 +863,14 @@ impl NativeWorkflowEngine {
                     .admission_timeout
                     .checked_sub(elapsed)
                     .ok_or("Workflow resource admission timed out")?;
+                let remaining = if self.remaining_budget {
+                    deadline_remaining(options).map_or(remaining, |left| left.min(remaining))
+                } else {
+                    remaining
+                };
+                if remaining.is_zero() {
+                    return Err("Workflow resource admission timed out".into());
+                }
                 waiters.extend(ready_ids.iter().filter_map(|id| {
                     let spec = &dag.get(id)?.spec;
                     let agent = spec.agent_name().to_owned();
@@ -857,9 +908,11 @@ impl NativeWorkflowEngine {
                 joined = join_set.join_next(), if !join_set.is_empty() => {
                     if let Some(joined) = joined {
                         blocked_since = None;
-                        self.handle_task_completion(
-                            workflow_id, plan_sig, joined, dag, events, &mut retry_deadlines,
-                        ).await?;
+                        self.flush_completions(joined, join_set, CompletionState {
+                            workflow_id, plan_sig, dag, events,
+                            retry_deadlines: &mut retry_deadlines,
+                            frontier: &mut frontier,
+                        }).await?;
                     }
                     continue;
                 }
@@ -881,8 +934,15 @@ impl NativeWorkflowEngine {
                         events,
                         &mut batch,
                     )?;
-                    self.flush_dispatch_batch(workflow_id, batch, join_set, executor)
-                        .await?;
+                    self.flush_dispatch_batch(
+                        workflow_id,
+                        batch,
+                        join_set,
+                        executor,
+                        dag,
+                        frontier.as_mut(),
+                    )
+                    .await?;
                 }
                 Ok(_) => continue,
                 Err(SchedulerError::SchedulerStopped) => {
@@ -988,14 +1048,12 @@ impl NativeWorkflowEngine {
                 &[],
                 None,
             ));
-            self.graph_store.publish(dag.graph_snapshot());
             return Ok(false);
         }
 
         if let Some(node) = dag.get_mut(chosen_id) {
             node.state = TaskState::Running;
         }
-        self.graph_store.publish(dag.graph_snapshot());
 
         let running_ev = json!({
             "workflow_id": workflow_id,
@@ -1016,10 +1074,13 @@ impl NativeWorkflowEngine {
             worker_pid: None,
             cgroup_path: None,
             started_at: now_unix_secs(),
-            ttl_secs: options
-                .deadline
-                .unwrap_or(Duration::from_secs(300))
-                .as_secs_f64(),
+            ttl_secs: if self.remaining_budget {
+                deadline_remaining(options)
+            } else {
+                options.deadline
+            }
+            .unwrap_or(Duration::from_secs(300))
+            .as_secs_f64(),
             idempotent: replayable,
         };
         batch.records.push(transition_record(
@@ -1049,6 +1110,8 @@ impl NativeWorkflowEngine {
         batch: DispatchBatch,
         join_set: &mut InFlightTasks,
         executor: &Arc<dyn WorkflowTaskExecutor>,
+        dag: &WorkflowDag,
+        frontier: Option<&mut Frontier>,
     ) -> Result<(), String> {
         // Validate admission delegation for every task before durably writing Running records.
         let mut delegated_flags = Vec::with_capacity(batch.tasks.len());
@@ -1057,9 +1120,23 @@ impl NativeWorkflowEngine {
         }
         // Any error during this barrier drops all prepared reservations and
         // launches no side effect from this batch.
+        let changed: Vec<_> = batch
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                CheckpointRecord::State { task_id, .. } => Some(task_id.clone()),
+                _ => None,
+            })
+            .collect();
         self.checkpoint_store
             .append_batch_async(workflow_id, batch.records)
             .await?;
+        if let Some(index) = frontier {
+            index.committed(dag, &changed);
+        }
+        if !changed.is_empty() {
+            self.graph_store.publish(dag.graph_snapshot());
+        }
         for (task, delegates) in batch.tasks.into_iter().zip(delegated_flags) {
             let PendingDispatch {
                 spec,
@@ -1088,21 +1165,80 @@ impl NativeWorkflowEngine {
         Ok(())
     }
 
-    async fn handle_task_completion(
+    async fn flush_completions(
         &self,
-        workflow_id: &str,
-        plan_sig: &str,
         joined: Result<TaskOutcome, String>,
-        dag: &mut WorkflowDag,
-        events: &mut Vec<Value>,
-        retry_deadlines: &mut HashMap<String, Instant>,
+        join_set: &mut InFlightTasks,
+        mut state: CompletionState<'_>,
     ) -> Result<(), String> {
-        let outcome = joined?;
+        let workflow_id = state.workflow_id;
+        // Drain only tasks already complete, never wait for a slow
+        // sibling. The frontier is invisible until sync_data succeeds.
+        let mut next = Some(joined);
+        let mut records = Vec::new();
+        let mut changed = Vec::new();
+        let initial_len = state.dag.node_ids().len();
+        while let Some(result) = next.take() {
+            let outcome = match result {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    self.checkpoint_store
+                        .append_batch_async(workflow_id, records)
+                        .await?;
+                    return Err(error);
+                }
+            };
+            let id = outcome.task_id.clone();
+            match self.prepare_completion(outcome, &mut state) {
+                Ok(record) => {
+                    if let Some(record) = record {
+                        records.push(record);
+                    }
+                    changed.push(id);
+                }
+                Err(error) => {
+                    // A malformed later spawn must not discard an earlier
+                    // successful side effect awaiting its acknowledgement.
+                    self.checkpoint_store
+                        .append_batch_async(workflow_id, records)
+                        .await?;
+                    return Err(error);
+                }
+            }
+            // Rewiring must be durable before using it for another
+            // child's inherited context permissions.
+            if !self.batch_completions || state.dag.node_ids().len() != initial_len {
+                break;
+            }
+            next = join_set.try_join_next();
+        }
+        self.checkpoint_store
+            .append_batch_async(workflow_id, records)
+            .await?;
+        if let Some(index) = state.frontier.as_mut() {
+            index.committed(state.dag, &changed);
+        }
+        self.graph_store.publish(state.dag.graph_snapshot());
+        Ok(())
+    }
+
+    fn prepare_completion(
+        &self,
+        outcome: TaskOutcome,
+        state: &mut CompletionState<'_>,
+    ) -> Result<Option<CheckpointRecord>, String> {
+        let workflow_id = state.workflow_id;
+        let plan_sig = state.plan_sig;
+        let dag = &mut *state.dag;
+        let events = &mut *state.events;
+        let frontier = state.frontier.as_ref();
+        let retry_deadlines = &mut *state.retry_deadlines;
+        let durable = self.checkpoint_store.checkpoint_dir().is_some();
 
         let task_id = outcome.task_id;
         let attempt_no = outcome.attempt_no;
         let Some(spec) = dag.get(&task_id).map(|n| n.spec.clone()) else {
-            return Ok(());
+            return Err(format!("Missing completed node '{task_id}'"));
         };
         let agent_name = spec.agent_name().to_string();
 
@@ -1126,8 +1262,8 @@ impl NativeWorkflowEngine {
                         "retry_not_before": time + backoff.as_secs_f64(),
                     });
                     events.push(ev.clone());
-                    self.checkpoint_store
-                        .append_terminal_async(
+                    let record = durable.then(|| {
+                        transition_record(
                             workflow_id,
                             Some(plan_sig),
                             &task_id,
@@ -1135,9 +1271,13 @@ impl NativeWorkflowEngine {
                             None,
                             None,
                             &ev,
+                            &[],
+                            &[],
+                            None,
                         )
-                        .await?;
+                    });
                     retry_deadlines.insert(task_id, deadline);
+                    Ok(record)
                 } else {
                     let err_val = json!({ "error": task_error });
                     if let Some(node) = dag.get_mut(&task_id) {
@@ -1154,8 +1294,8 @@ impl NativeWorkflowEngine {
                         "time": now_unix_secs(),
                     });
                     events.push(ev.clone());
-                    self.checkpoint_store
-                        .append_terminal_async(
+                    Ok(durable.then(|| {
+                        transition_record(
                             workflow_id,
                             Some(plan_sig),
                             &task_id,
@@ -1163,11 +1303,12 @@ impl NativeWorkflowEngine {
                             Some(&err_val),
                             None,
                             &ev,
+                            &[],
+                            &[],
+                            None,
                         )
-                        .await?;
+                    }))
                 }
-                self.graph_store.publish(dag.graph_snapshot());
-                Ok(())
             }
             Ok(output_value) => {
                 if let Some(node) = dag.get_mut(&task_id) {
@@ -1176,15 +1317,17 @@ impl NativeWorkflowEngine {
                 }
 
                 let spawn_list = extract_spawn_list(&output_value, &spec)?;
-                let mut authorized = dag.downstream_agents_for(&task_id);
-                for sp in &spawn_list {
-                    authorized.push(sp.agent_name().to_string());
-                }
-                authorized.sort();
-                authorized.dedup();
-
                 let mut ctx_ref: Option<String> = None;
                 if let Some(hook) = self.context_hook.as_ref() {
+                    let mut authorized = match frontier {
+                        Some(index) => index.downstream_agents(dag, &task_id),
+                        None => dag.downstream_agents_for(&task_id),
+                    };
+                    for sp in &spawn_list {
+                        authorized.push(sp.agent_name().to_string());
+                    }
+                    authorized.sort();
+                    authorized.dedup();
                     let cid = hook.put(&agent_name, &output_value, &authorized)?;
                     if let Some(node) = dag.get_mut(&task_id) {
                         node.context_ref = Some(cid.clone());
@@ -1212,7 +1355,7 @@ impl NativeWorkflowEngine {
                     }
                 }
 
-                let ev = json!({
+                let mut ev = json!({
                     "workflow_id": workflow_id,
                     "task_id": task_id,
                     "agent": agent_name,
@@ -1222,14 +1365,17 @@ impl NativeWorkflowEngine {
                     "spawned": spawned_ids,
                     "time": now_unix_secs(),
                 });
+                if output_value.is_null() {
+                    ev["result_is_null"] = Value::Bool(true);
+                }
                 events.push(ev.clone());
                 let persisted_specs = dag
                     .spawned_batches()
                     .last()
                     .filter(|batch| batch.parent == task_id)
                     .map_or(&[][..], |batch| batch.tasks.as_slice());
-                self.checkpoint_store
-                    .append_transition_async(
+                Ok(durable.then(|| {
+                    transition_record(
                         workflow_id,
                         Some(plan_sig),
                         &task_id,
@@ -1241,12 +1387,16 @@ impl NativeWorkflowEngine {
                         persisted_specs,
                         None,
                     )
-                    .await?;
-                self.graph_store.publish(dag.graph_snapshot());
-                Ok(())
+                }))
             }
         }
     }
+}
+
+fn deadline_remaining(options: &WorkflowRunOptions) -> Option<Duration> {
+    options.deadline.map(|limit| {
+        limit.saturating_sub(options.submitted_at.map_or(Duration::ZERO, |t| t.elapsed()))
+    })
 }
 
 fn retry_delay(attempt: u32) -> Duration {
@@ -1362,7 +1512,20 @@ impl InFlightTasks {
     }
 
     async fn join_next(&mut self) -> Option<Result<TaskOutcome, String>> {
-        let (id, result, join_failed) = match self.tasks.join_next_with_id().await? {
+        let result = self.tasks.join_next_with_id().await?;
+        Some(self.remove(result))
+    }
+
+    fn try_join_next(&mut self) -> Option<Result<TaskOutcome, String>> {
+        let result = self.tasks.try_join_next_with_id()?;
+        Some(self.remove(result))
+    }
+
+    fn remove(
+        &mut self,
+        joined: Result<(Id, Result<Value, String>), tokio::task::JoinError>,
+    ) -> Result<TaskOutcome, String> {
+        let (id, result, join_failed) = match joined {
             Ok((id, result)) => (id, result, false),
             Err(error) => {
                 let reason = if error.is_panic() {
@@ -1374,18 +1537,25 @@ impl InFlightTasks {
             }
         };
 
-        Some(
-            self.metadata
-                .remove(&id)
-                .map(|(task_id, attempt_no)| TaskOutcome {
-                    task_id,
-                    attempt_no,
-                    result,
-                    join_failed,
-                })
-                .ok_or_else(|| format!("Missing workflow metadata for Tokio task {id}")),
-        )
+        self.metadata
+            .remove(&id)
+            .map(|(task_id, attempt_no)| TaskOutcome {
+                task_id,
+                attempt_no,
+                result,
+                join_failed,
+            })
+            .ok_or_else(|| format!("Missing workflow metadata for Tokio task {id}"))
     }
+}
+
+struct CompletionState<'a> {
+    workflow_id: &'a str,
+    plan_sig: &'a str,
+    dag: &'a mut WorkflowDag,
+    events: &'a mut Vec<Value>,
+    retry_deadlines: &'a mut HashMap<String, Instant>,
+    frontier: &'a mut Option<Frontier>,
 }
 
 struct TaskOutcome {

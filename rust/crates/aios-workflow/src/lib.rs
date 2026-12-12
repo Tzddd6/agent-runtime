@@ -7,4 +7,5 @@ pub mod checkpoint;
 pub mod contract;
 pub mod dag;
 pub mod engine;
+mod frontier;
 pub mod reconciler;

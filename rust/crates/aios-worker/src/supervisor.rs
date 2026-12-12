@@ -516,6 +516,9 @@ impl ResidentWorker {
         if let Some(path) = std::env::var_os("PATH") {
             environment.push((OsString::from("PATH"), path));
         }
+        if !crate::prewarm_enabled() {
+            environment.push((OsString::from("AIOS_NN_DISABLE"), OsString::from("A5")));
+        }
         environment.push((
             OsString::from("AIOS_BACKEND"),
             OsString::from(&self.backend),
@@ -1013,6 +1016,43 @@ impl WorkerSupervisor {
             owns_zygote_manager: false,
             workers: parking_lot::RwLock::new(HashMap::new()),
         })
+    }
+
+    /// Prestart a bounded set of explicitly named residents. Each keeps its
+    /// own launch policy, cgroup, socket and heartbeat. A failed prewarm rolls
+    /// back only new residents, never an agent already serving work. One-shot
+    /// jobs, Python project tests and ZIP delivery never enter this pool.
+    pub fn prewarm_agents(&mut self, agents: &[&str]) -> Result<usize, SupervisorError> {
+        if !crate::prewarm_enabled() {
+            return Ok(0);
+        }
+        if agents.len() > 32
+            || agents
+                .iter()
+                .any(|agent| agent.is_empty() || agent.len() > 128)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected at most 32 bounded agent names",
+            )
+            .into());
+        }
+        let mut added = Vec::new();
+        for &agent in agents {
+            if self.workers.read().contains_key(agent) {
+                continue;
+            }
+            if let Err(error) = self.ensure_worker(agent) {
+                for name in added {
+                    if let Some(worker) = self.workers.get_mut().remove(name) {
+                        worker.stop();
+                    }
+                }
+                return Err(error);
+            }
+            added.push(agent);
+        }
+        Ok(added.len())
     }
 
     /// Ensure one resident worker exists for `agent` and return its handle.

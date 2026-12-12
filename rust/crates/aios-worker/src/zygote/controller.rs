@@ -55,6 +55,9 @@ impl Controller {
             .env("AIOS_BACKEND", backend)
             .stdin(Stdio::from(OwnedFd::from(remote.try_clone()?)))
             .stdout(Stdio::from(OwnedFd::from(remote)));
+        if !crate::prewarm_enabled() {
+            launch.env("AIOS_NN_DISABLE", "A5");
+        }
         if let Some(path) = std::env::var_os("PATH") {
             launch.env("PATH", path);
         }

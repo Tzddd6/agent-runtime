@@ -518,7 +518,7 @@ impl Services {
                 .map_err(|_| (400, "Storage request failed")),
             SyscallTarget::Memory => self.memory(&info.agent_name, &body, data),
             SyscallTarget::Tool => self.tool(&info, data),
-            SyscallTarget::Llm => self.llm(&info.agent_name, data),
+            SyscallTarget::Llm => self.llm(&info.agent_name, data, info.time_limit),
         };
         match result {
             Ok(value) => {
@@ -605,7 +605,8 @@ impl Services {
             operation,
             &calls[0]["parameters"],
             Some(limits),
-            3.0,
+            info.time_limit
+                .map_or(3.0, |limit| limit.as_secs_f64().min(3.0)),
             None,
         ) {
             Ok(value) => Ok(response(value)),
@@ -622,7 +623,7 @@ impl Services {
         }
     }
 
-    fn llm(&self, agent: &str, data: &Value) -> SubsystemResult {
+    fn llm(&self, agent: &str, data: &Value, remaining: Option<Duration>) -> SubsystemResult {
         use aios_model_service::client::ClientError;
         let model = self
             .model
@@ -634,7 +635,13 @@ impl Services {
             .as_u64()
             .unwrap_or(1024)
             .clamp(1, MAX_OUTPUT_TOKENS_CAP);
-        let timeout_ms = llm_deadline_ms(data);
+        let requested = llm_deadline_ms(data);
+        let timeout_ms = remaining.map_or(requested, |limit| {
+            limit.as_millis().min(u128::from(requested)) as u64
+        });
+        if timeout_ms == 0 {
+            return Err((504, "Model request expired before dispatch"));
+        }
         query["max_new_tokens"] = json!(output);
         query["timeout_ms"] = json!(timeout_ms);
         query.as_object_mut().unwrap().retain(|name, _| {
@@ -655,7 +662,11 @@ impl Services {
         self.budgets
             .consume_model_budget(agent, 1, input_bytes + output)
             .map_err(|_| (429, "Model budget exhausted"))?;
-        let ipc_deadline = Duration::from_millis(timeout_ms).saturating_add(Duration::from_secs(2));
+        let ipc_deadline = if timeout_ms < requested {
+            Duration::from_millis(timeout_ms)
+        } else {
+            Duration::from_millis(timeout_ms).saturating_add(Duration::from_secs(2))
+        };
         let mut value = model
             .request("complete", query, &mut |_| {}, ipc_deadline)
             .map_err(|err| match err {

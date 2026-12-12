@@ -165,6 +165,10 @@ def measure(runtime, psi_binary=None, *, enable_preemption=True):
                 "background_cpu_weight": int((background / "cpu.weight").read_text()),
                 "shared_cpu_affinity": cpus,
             }
+            # Only the foreground completion ledger is sent to the watcher.
+            # Both the fixed and adaptive arms account for the same feedback.
+            if watcher is not None and watcher.stdin.write(b"Q" * len(jobs)) != len(jobs):
+                raise OSError("PSI watcher did not receive the urgent batch")
             released = time.perf_counter_ns()
             for process in pressure:
                 process.stdin.write(b"G")
@@ -174,7 +178,11 @@ def measure(runtime, psi_binary=None, *, enable_preemption=True):
 
             def execute(name):
                 checksum = pool.submit(_checksum, name, rounds).result(timeout=10)
-                return {"checksum": checksum, "completed_ns": time.perf_counter_ns() - released}
+                elapsed = time.perf_counter_ns() - released
+                if watcher is not None:
+                    if watcher.stdin.write(b"H" if elapsed <= SLO_NS else b"M") != 1:
+                        raise OSError("PSI watcher did not receive completion")
+                return {"checksum": checksum, "completed_ns": elapsed}
 
             wal = {} if psi_binary is not None and runtime == "aios" else None
             result = batch(runtime, jobs, execute, checkpoint_metrics=wal)
