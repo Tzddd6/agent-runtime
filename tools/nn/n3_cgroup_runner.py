@@ -110,6 +110,7 @@ def cleanup(root: Path, original_subtree: str, coordinator: Path, leaf: Path,
             remove_group(leaf)
     except OSError as exc:
         errors.append(f"leaf: {exc}")
+    coordinator_remaining = False
     try:
         (root / "cgroup.procs").write_text(str(os.getpid()))
         if coordinator.exists():
@@ -123,7 +124,11 @@ def cleanup(root: Path, original_subtree: str, coordinator: Path, leaf: Path,
                     # unit owns final cgroup teardown. Keep an empty-but-busy
                     # coordinator as an explicit warning, not a failed run.
                     warnings.append(f"coordinator: {exc}")
-        (root / "cgroup.subtree_control").write_text(original_subtree)
+                    coordinator_remaining = True
+        if coordinator_remaining:
+            warnings.append("root subtree_control left unchanged for systemd unit teardown")
+        else:
+            (root / "cgroup.subtree_control").write_text(original_subtree)
     except OSError as exc:
         errors.append(f"coordinator: {exc}")
     if warnings and warning_path is not None:
