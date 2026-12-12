@@ -351,6 +351,72 @@ case "$mode" in
         "$bench" -B "$src/tools/nn/runtime_measure.py" observer "$command" "${@:2}" \
             --root "$D" --label "$label" --out "$dest/run"
         ;;
+    n3)
+        verify
+        blocks=${3:-6}
+        workers=${4:-8}
+        [[ $blocks =~ ^[1-9][0-9]*$ && $workers =~ ^[1-9][0-9]*$ ]] || exit 64
+        out="$D/diagnostic/n3-$label-$(date -Iseconds)-$$"
+        rc=0
+        systemd-run --user --quiet --wait --pipe --collect \
+            -p Delegate=yes -p PrivateNetwork=yes --working-directory="$src" \
+            bash -c '
+                set -euo pipefail
+                unit=${N3_UNIT_CGROUP:-"/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)"}
+                bench=$1; src=$2; label=$3; aiosd=$4; out=$5; workers=$6; blocks=$7
+                coordinator="$unit/n3-coordinator"
+                leaf="$unit/n3-aiosd"
+                original=$(cat "$unit/cgroup.subtree_control")
+                cleanup() {
+                    status=$?
+                    cleanup_status=0
+                    trap - EXIT
+                    printf "%s\n" "$$" > "$unit/cgroup.procs" 2>/dev/null || true
+                    if [ -d "$leaf" ]; then
+                        if [ -f "$leaf/cgroup.kill" ]; then printf "1\n" > "$leaf/cgroup.kill" 2>/dev/null || true; fi
+                        for _ in {1..100}; do
+                            if find "$leaf" -depth -type d -exec rmdir {} + 2>/dev/null; then break; fi
+                            sleep 0.05
+                        done
+                        if [ -d "$leaf" ]; then cleanup_status=1; fi
+                    fi
+                    printf "%s\n" "$original" > "$unit/cgroup.subtree_control" 2>/dev/null || cleanup_status=1
+                    if ! rmdir "$coordinator" 2>/dev/null; then cleanup_status=1; fi
+                    if [ "$status" -ne 0 ]; then exit "$status"; fi
+                    exit "$cleanup_status"
+                }
+                trap cleanup EXIT
+                for controller in cpu memory pids; do
+                    case " $(cat "$unit/cgroup.controllers") " in
+                        *" $controller "*) ;;
+                        *) echo "DELEGATION_FAILED available $controller" >&2; exit 92 ;;
+                    esac
+                done
+                mkdir "$coordinator" "$leaf"
+                printf "%s\n" "$$" > "$coordinator/cgroup.procs"
+                printf "+cpu +memory +pids\n" > "$unit/cgroup.subtree_control"
+                printf "+cpu +memory +pids\n" > "$leaf/cgroup.subtree_control"
+                for controller in cpu memory pids; do
+                    controls=$(tr "+" " " < "$leaf/cgroup.subtree_control")
+                    case " $controls " in
+                        *" $controller "*) ;;
+                        *) echo "DELEGATION_FAILED $controller" >&2; exit 92 ;;
+                    esac
+                done
+                test -f "$leaf/cgroup.kill"
+                test -z "$(find "$leaf" -mindepth 1 -maxdepth 1 -type d -print -quit)"
+                "$bench" -I -B "$src/benchmarks_v2/nn/n3_side_by_side.py" run \
+                    --label "$label" --source "$src" --aiosd "$aiosd" \
+                    --cgroup-root "$leaf" --out "$out" --count 160 \
+                    --workers "$workers" --blocks "$blocks" --warmup-blocks 1 \
+                    --cooldown-s 2 --round-timeout-s 120 --route /api/status
+                test -z "$(find "$leaf" -mindepth 1 -maxdepth 1 -type d -print -quit)"
+            ' _ "$bench" "$src" "$label" "$target/release/aiosd" \
+                "$out" "$workers" "$blocks" || rc=$?
+        verify
+        [[ $rc -eq 0 ]] || exit $rc
+        printf "%s\n" "$out"
+        ;;
     readback)
         # 只读复核一次 accept 的证据目录（T1）；不改门禁、不改证据
         verify
@@ -368,6 +434,6 @@ case "$mode" in
         "$bench" -B "$h/report.py" --root "$D" --label "$label"
         ;;
     *)
-        echo "source /var/tmp/nn-bcae/env, then $0 {baseline|candidate LABEL|paired LABEL|orders LABEL|resume LABEL|probe LABEL [--disable B7 --track B4]|single LABEL|ablate LABEL B1|diag LABEL [--daemon-env K=V] [--tag NAME]|scale LABEL|matrix LABEL jobs|matrix LABEL dag|accept LABEL|system LABEL|diagnostic-system LABEL|micro LABEL COMMAND [ARGS...]|selftest [LABEL]|observer LABEL {b4|order} [ARGS...]|coldstart LABEL [--rounds N] [--m2-json FILE] [--fork-increment-us N] [--order-zip FILE] [--order-zip-sha256 SHA256]|zygote-probe LABEL|readback LABEL formal/accept-<标签>.<后缀>/evidence|report LABEL|demo LABEL|recovery LABEL}"
+        echo "source /var/tmp/nn-bcae/env, then $0 {baseline|candidate LABEL|paired LABEL|orders LABEL|resume LABEL|probe LABEL [--disable B7 --track B4]|single LABEL|ablate LABEL B1|diag LABEL [--daemon-env K=V] [--tag NAME]|scale LABEL|matrix LABEL jobs|matrix LABEL dag|accept LABEL|system LABEL|diagnostic-system LABEL|micro LABEL COMMAND [ARGS...]|selftest [LABEL]|observer LABEL {b4|order} [ARGS...]|coldstart LABEL [--rounds N] [--m2-json FILE] [--fork-increment-us N] [--order-zip FILE] [--order-zip-sha256 SHA256]|zygote-probe LABEL|n3 LABEL [BLOCKS] [WORKERS]|readback LABEL formal/accept-<标签>.<后缀>/evidence|report LABEL|demo LABEL|recovery LABEL}"
         ;;
 esac
