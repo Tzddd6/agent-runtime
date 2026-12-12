@@ -366,7 +366,7 @@ fbe2b373bc43296f733a60fb06710f0801a5d834d05db421b1b42c96497a4479  rust/crates/ai
 0411b85c8b68adc0336f09c6948845ec69ddac042353621f23c7af225116554a  rust/crates/aios-web/src/bin/aiosd/chat.rs
 a0d7338be6bfe9b5cef58b4b47ffabd58bf9c5886184e82585fbbd2d796ef2fa  rust/crates/aios-web/src/bin/aiosd/litecua.rs
 bc6fa3a3442b093d6dee022609dfaafeab58d7108bf7fdbe82912bb53949cd73  rust/crates/aios-web/src/bin/aiosd/mcp.rs
-5f41b3a41d0e7bce9ef554f19345bc578abcbba669f0cda2f6f7d13609fae6d9  rust/crates/aios-web/src/bin/aiosd/native_engineering.rs
+e1ce22f3d01c00ed34eaab3949697729454919623328d8d6471f01a1ac07faf7  rust/crates/aios-web/src/bin/aiosd/native_engineering.rs
 c9cff4c2ada2187db15a302b0156492a81d6f39c7c1b6f8ef0a094f1a96d5bd3  rust/crates/aios-web/src/bin/aiosd/records.rs
 6f558a9eb5a9e324ff94d19f2c05058c39b98f94722a29aa2bcaa0b75823c773  rust/crates/aios-web/src/bin/aiosd/sdk.rs
 33a7672c91afed0ba7c85fec6db129888a1900b879b27ea2b5d6f722a62267fa  rust/crates/aios-web/src/engineering.rs

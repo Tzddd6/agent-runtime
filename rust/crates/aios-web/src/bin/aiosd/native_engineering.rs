@@ -3748,7 +3748,7 @@ mod tests {
             max_calls: 1,
             max_patch_rounds: 1,
             allow_repair_round_2: false,
-            thinking_mode: "provider_default".into(),
+            thinking_mode: "provider_default",
             worker_timeout_s: 5.0,
             context_byte_budget: 8192,
             tester_cpu_milli: configured_tester_cpu_milli(None, Some("1250")),
