@@ -104,34 +104,17 @@ def remove_group(group: Path):
 def cleanup(root: Path, original_subtree: str, coordinator: Path, leaf: Path,
             warning_path: Path | None = None):
     errors = []
-    warnings = []
     try:
         if leaf.exists():
             remove_group(leaf)
     except OSError as exc:
         errors.append(f"leaf: {exc}")
-    coordinator_remaining = False
-    try:
-        (root / "cgroup.procs").write_text(str(os.getpid()))
-        if coordinator.exists():
-            try:
-                remove_group(coordinator)
-            except OSError as exc:
-                if "stayed populated" in str(exc):
-                    errors.append(f"coordinator: {exc}")
-                else:
-                    # The measurement is complete and the transient systemd
-                    # unit owns final cgroup teardown. Keep an empty-but-busy
-                    # coordinator as an explicit warning, not a failed run.
-                    warnings.append(f"coordinator: {exc}")
-                    coordinator_remaining = True
-        if coordinator_remaining:
-            warnings.append("root subtree_control left unchanged for systemd unit teardown")
-        else:
-            (root / "cgroup.subtree_control").write_text(original_subtree)
-    except OSError as exc:
-        errors.append(f"coordinator: {exc}")
-    if warnings and warning_path is not None:
+    # The runner itself is still in coordinator. Moving it back to the
+    # controller-enabled root is rejected by cgroup v2's no-internal-process
+    # rule, and removing coordinator would kill the runner. The transient
+    # systemd unit owns final teardown, so record that explicitly.
+    warnings = ["coordinator and root subtree_control left to systemd unit teardown"]
+    if warning_path is not None:
         warning_path.write_text(json.dumps({"kind": "development-diagnostic",
                                             "warnings": warnings}, indent=2) + "\n")
     if errors:
