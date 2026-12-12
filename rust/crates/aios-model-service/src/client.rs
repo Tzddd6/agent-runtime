@@ -245,6 +245,9 @@ impl ServiceClient {
         let mut cmd = Command::new(binary);
         cmd.env_clear();
         cmd.envs(Self::child_env());
+        if !crate::fast_routing() {
+            cmd.env("AIOS_NN_DISABLE", "B8");
+        }
         cmd.stderr(if opts.capture_stderr {
             Stdio::piped()
         } else {

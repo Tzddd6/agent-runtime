@@ -533,6 +533,18 @@ impl Broker {
         })
     }
 
+    pub(crate) fn selected_configured(&self) -> bool {
+        let state = self.state.read().unwrap_or_else(|error| error.into_inner());
+        if state.selected == "legacy" {
+            !state.legacy_key.is_empty()
+        } else {
+            state
+                .profiles
+                .iter()
+                .any(|p| p.id == state.selected && !p.key.is_empty())
+        }
+    }
+
     pub fn status(&self) -> Value {
         let state = self.state.read().expect("broker lock poisoned");
         self.status_from_state(&state)

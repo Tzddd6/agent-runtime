@@ -23,6 +23,9 @@ struct PrefixRouteState {
 struct PrefixRoutingState {
     profiles: HashMap<String, PrefixRouteState>,
     sequence: u64,
+    // Only successful profile revisions are remembered. Keys are SHA-256
+    // digests, never prompts or provider credentials.
+    warm: HashMap<String, (String, u64)>,
 }
 
 #[derive(Default)]
@@ -31,6 +34,7 @@ pub(crate) struct PrefixLatencyRouter(Arc<Mutex<PrefixRoutingState>>);
 pub(crate) struct PrefixLease {
     state: Arc<Mutex<PrefixRoutingState>>,
     pub(crate) profile: String,
+    prefix: Option<String>,
 }
 
 impl PrefixLatencyRouter {
@@ -69,13 +73,21 @@ impl PrefixLatencyRouter {
                 .filter(|name| eligible(name) && load(name) <= fewest.saturating_add(MAX_LOAD_SKEW))
         };
         let fastest = available().min_by(|a, b| score(a).total_cmp(&score(b)))?;
+        let fast = crate::fast_routing();
         let profile = prefix
             .and_then(|prefix| {
-                // Rendezvous affinity stays stable as candidates enter or leave.
-                // It can only override the fastest estimate inside a bounded window.
-                available()
-                    .filter(|name| score(name) <= score(fastest) * 1.25)
-                    .max_by_key(|name| affinity(prefix, name))
+                let warm = fast.then(|| state.warm.get(prefix)).flatten();
+                // Keep the original eligibility, cooldown and one-request skew.
+                // Prefer a proven hit inside the same latency window, otherwise
+                // use deterministic rendezvous placement.
+                let limit = score(fastest) * 1.25;
+                let candidates = || available().filter(|name| score(name) <= limit);
+                if let Some((known, _)) = warm {
+                    if let Some(hit) = candidates().find(|name| *name == known) {
+                        return Some(hit);
+                    }
+                }
+                candidates().max_by_key(|name| affinity(prefix, name))
             })
             .unwrap_or(fastest)
             .clone();
@@ -97,6 +109,7 @@ impl PrefixLatencyRouter {
         Some(PrefixLease {
             state: Arc::clone(&self.0),
             profile,
+            prefix: prefix.filter(|_| fast).map(str::to_owned),
         })
     }
 }
@@ -109,6 +122,31 @@ impl PrefixLease {
         retry_after: Option<u64>,
     ) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(prefix) = &self.prefix {
+            if (200..300).contains(&status) && first_token.is_some() {
+                const MAX_PREFIXES: usize = 256;
+                if !state.warm.contains_key(prefix) && state.warm.len() >= MAX_PREFIXES {
+                    if let Some(victim) = state
+                        .warm
+                        .iter()
+                        .min_by_key(|(_, (_, tick))| *tick)
+                        .map(|(key, _)| key.clone())
+                    {
+                        state.warm.remove(&victim);
+                    }
+                }
+                let tick = state.sequence;
+                state
+                    .warm
+                    .insert(prefix.clone(), (self.profile.clone(), tick));
+            } else if state
+                .warm
+                .get(prefix)
+                .is_some_and(|(name, _)| name == &self.profile)
+            {
+                state.warm.remove(prefix);
+            }
+        }
         if let Some(profile) = state.profiles.get_mut(&self.profile) {
             if let Some(first_token) = first_token {
                 let sample = (first_token.as_secs_f64() * 1000.0).clamp(0.01, 120_000.0);
@@ -344,6 +382,31 @@ mod tests {
             router.reserve(&profiles, Some("stable")).unwrap().profile,
             preferred
         );
+    }
+
+    #[test]
+    fn warm_routes_require_success_and_are_evicted_on_overload() {
+        let router = PrefixLatencyRouter::default();
+        let profiles = vec!["p:1".to_owned(), "q:1".to_owned()];
+        let active = router.reserve(&profiles, Some("digest")).unwrap();
+        assert!(router.0.lock().unwrap().warm.is_empty());
+        active.observe(Some(Duration::from_millis(90)), 200, None);
+        assert_eq!(
+            router.0.lock().unwrap().warm.contains_key("digest"),
+            crate::fast_routing()
+        );
+        active.observe(None, 503, None);
+        assert!(router.0.lock().unwrap().warm.is_empty());
+        let next = router.reserve(&profiles, Some("digest")).unwrap();
+        assert_ne!(active.profile, next.profile);
+        drop((active, next));
+        assert!(router
+            .0
+            .lock()
+            .unwrap()
+            .profiles
+            .values()
+            .all(|entry| entry.in_flight == 0));
     }
 
     #[test]

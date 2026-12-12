@@ -25,3 +25,12 @@ pub mod sse;
 pub mod streaming;
 #[cfg(feature = "service")]
 pub mod upstream;
+
+/// This switch is read once per process. Never pass arbitrary environment
+/// values through the service's clean spawn boundary.
+pub(crate) fn fast_routing() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var("AIOS_NN_DISABLE").is_ok_and(|v| v.split(',').any(|item| item == "B8"))
+    })
+}
