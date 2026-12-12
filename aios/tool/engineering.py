@@ -7,8 +7,15 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import io
 import json
+import os
+import selectors
+import signal
+import subprocess
 import sys
+import time
+import unittest
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -702,93 +709,274 @@ def _unittest_outcome(stdout: str, stderr: str, exit_code: int, timed_out: bool)
     }
 
 
-# The supervisor imports only trusted stdlib code under -I -S. Candidate code
-# and each suite are loaded after fork, in separate, single-use processes.
-# Neither suite can pollute the other's module cache or Python globals.
-_PAIRED_JUDGE = r"""
-import io, json, os, signal, sys, time, unittest
+# The evaluator imports only trusted stdlib code and trusted fixtures before
+# forking. Candidate code and each suite are loaded after fork, in separate,
+# single-use processes with fresh exec globals. The evaluator itself never
+# executes candidate code.
+_REPLY_LIMIT = 4 * 1024 * 1024
 
-boot_cpu_ns = time.process_time_ns()
-deadline = float(sys.argv[1])
-runner = compile(sys.argv[2], "<isolated unittest>", "exec")
-cpu = {"supervisor_boot_us": boot_cpu_ns / 1000.0, "fork_parent_us": [], "suite_us": [], "resolution": "ns"}
-try:
-    import resource
-    def children_cpu_ns():
-        usage = resource.getrusage(resource.RUSAGE_CHILDREN)
-        return int((usage.ru_utime + usage.ru_stime) * 1e9)
-except ImportError:
-    def children_cpu_ns():
-        times = os.times()
-        return int((times.user + times.system) * 1e9)
-for name in ("test_public.py", "test_hidden.py"):
-    parent_start = time.process_time_ns()
-    children_start = children_cpu_ns()
+
+class _PairedJudgeTimeout(Exception):
+    pass
+
+
+def _fork_one_suite(workspace: Path, name: str, runner: Any, timeout: float,
+                    close_fds: Tuple[int, ...] = ()) -> Tuple[int, int, float]:
+    """Fork one suite and return its PID, receipt-read FD, and parent fork CPU."""
+    read_fd, write_fd = os.pipe()
+    fork_start = time.process_time_ns()
     try:
         pid = os.fork()
-    except BlockingIOError:
-        if name == "test_public.py":
-            # No suite has started. A two-PID cgroup can use the exec path.
-            sys.exit(75)
+    except BaseException:
+        os.close(read_fd)
+        os.close(write_fd)
         raise
+    fork_us = (time.process_time_ns() - fork_start) / 1000.0
     if pid == 0:
         try:
+            os.close(read_fd)
+            for fd in close_fds:
+                os.close(fd)
+            null_fd = os.open(os.devnull, os.O_RDWR)
+            try:
+                os.dup2(null_fd, 1)
+                os.dup2(null_fd, 2)
+            finally:
+                if null_fd > 2:
+                    os.close(null_fd)
             signal.signal(signal.SIGALRM, signal.SIG_DFL)
-            signal.setitimer(signal.ITIMER_REAL, deadline)
+            signal.setitimer(signal.ITIMER_REAL, timeout)
             sys.stdout = io.StringIO()
             sys.stderr = io.StringIO()
+            sys.__stdout__ = sys.stdout
+            sys.__stderr__ = sys.stderr
+            os.chdir(workspace)
             sys.path.insert(0, os.getcwd())
             sys.argv = ["-c", os.path.join(os.getcwd(), "tests"), name]
-            exec(runner, {"__name__": "__main__"})
-            print(json.dumps([name, os.getpid(), sys.stdout.getvalue(), sys.stderr.getvalue()]),
-                  file=sys.__stdout__, flush=True)
+            try:
+                exec(runner, {"__name__": "__main__"})
+                payload = [name, os.getpid(), sys.stdout.getvalue(), sys.stderr.getvalue()]
+            except BaseException:
+                payload = [name, os.getpid(), "", "", 1]
+            receipt = json.dumps(payload).encode("utf-8") + b"\n"
+            view = memoryview(receipt)
+            while view:
+                written = os.write(write_fd, view)
+                view = view[written:]
+            os.close(write_fd)
         except BaseException:
             os._exit(1)
         os._exit(0)
-    _, status = os.waitpid(pid, 0)
-    cpu["fork_parent_us"].append((time.process_time_ns() - parent_start) / 1000.0)
-    cpu["suite_us"].append((children_cpu_ns() - children_start) / 1000.0)
-    if status:
-        print(json.dumps([name, pid, "", "", os.waitstatus_to_exitcode(status)]), flush=True)
-print("__JUDGE_CPU__:" + json.dumps(cpu), file=sys.stderr, flush=True)
-"""
+    os.close(write_fd)
+    return pid, read_fd, fork_us
+
+
+def _read_forked_receipts(children: List[Tuple[int, int]], deadline: float) -> Dict[int, bytes]:
+    """Read both dedicated receipt pipes until EOF or the parent deadline."""
+    selector = selectors.DefaultSelector()
+    buffers = {pid: bytearray() for pid, _ in children}
+    receipts: Dict[int, bytes] = {}
+    try:
+        for pid, read_fd in children:
+            os.set_blocking(read_fd, False)
+            selector.register(read_fd, selectors.EVENT_READ, pid)
+        while len(receipts) < len(children):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _PairedJudgeTimeout()
+            events = selector.select(remaining)
+            if not events:
+                raise _PairedJudgeTimeout()
+            for key, _ in events:
+                pid = key.data
+                try:
+                    chunk = os.read(key.fd, 65536)
+                except BlockingIOError:
+                    continue
+                if chunk:
+                    buffers[pid].extend(chunk)
+                    if len(buffers[pid]) > _REPLY_LIMIT:
+                        selector.unregister(key.fd)
+                        os.close(key.fd)
+                        receipts[pid] = b""
+                else:
+                    selector.unregister(key.fd)
+                    os.close(key.fd)
+                    receipts[pid] = bytes(buffers[pid])
+    finally:
+        selector.close()
+        for _, read_fd in children:
+            try:
+                os.close(read_fd)
+            except OSError:
+                pass
+    return receipts
+
+
+def _reap_one_suite_nonblocking(pid: int, waited: Dict[int, Tuple[int, float]],
+                                reaped: set) -> bool:
+    """Reap and register one child without an SIGALRM/PID-reuse race window."""
+    previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+    try:
+        waited_pid, status, usage = os.wait4(pid, os.WNOHANG)
+        if waited_pid == 0:
+            return False
+        if waited_pid != pid:
+            raise RuntimeError("Reaped an unexpected evaluator process")
+        waited[pid] = (
+            os.waitstatus_to_exitcode(status),
+            (usage.ru_utime + usage.ru_stime) * 1_000_000.0,
+        )
+        reaped.add(pid)
+        return True
+    finally:
+        # A pending SIGALRM is delivered only after the PID is in `reaped`, so
+        # cleanup can never kill a recycled PID or lose its wait4 telemetry.
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+
+
+def _wait_for_forked_children(children: List[Tuple[int, int, float]],
+                              waited: Dict[int, Tuple[int, float]], reaped: set,
+                              deadline: float) -> None:
+    while len(reaped) < len(children):
+        for pid, _, _ in children:
+            if pid not in reaped:
+                _reap_one_suite_nonblocking(pid, waited, reaped)
+        if len(reaped) == len(children):
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _PairedJudgeTimeout()
+        time.sleep(min(0.001, remaining))
+
+
+def _kill_and_reap_suites(children: List[Tuple[int, int, float]],
+                          reaped: set) -> Dict[int, Tuple[int, float]]:
+    """Kill only unreaped children, then reap them and return new wait4 data."""
+    waited: Dict[int, Tuple[int, float]] = {}
+    for pid, _, _ in children:
+        if pid in reaped or _reap_one_suite_nonblocking(pid, waited, reaped):
+            continue
+        # WNOHANG proved this is still our unreaped child, so its PID cannot
+        # have been recycled. Shield the kill/wait4/registration sequence too.
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+        try:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                _, status, usage = os.wait4(pid, 0)
+            except ChildProcessError as exc:
+                raise RuntimeError("Evaluator process disappeared before reap") from exc
+            waited[pid] = (
+                os.waitstatus_to_exitcode(status),
+                (usage.ru_utime + usage.ru_stime) * 1_000_000.0,
+            )
+            reaped.add(pid)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+    return waited
+
+
+def _run_forked_order_suites(workspace: Path, timeout: float,
+                             stats: Optional[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    runner = compile(_UNITTEST_RUNNER, "<isolated unittest>", "exec")
+    children: List[Tuple[int, int, float]] = []
+    try:
+        for index, name in enumerate(("test_public.py", "test_hidden.py")):
+            inherited = (children[0][1],) if index else ()
+            children.append(_fork_one_suite(workspace, name, runner, timeout, inherited))
+    except BlockingIOError:
+        if not children:
+            return (
+                _run_unittest_file_in_subprocess(workspace, "tests/test_public.py", timeout=timeout, stats=stats),
+                _run_unittest_file_in_subprocess(workspace, "tests/test_hidden.py", timeout=timeout, stats=stats),
+            )
+        _kill_and_reap_suites(children, set())
+        for _, read_fd, _ in children:
+            try:
+                os.close(read_fd)
+            except OSError:
+                pass
+        raise
+    except BaseException:
+        _kill_and_reap_suites(children, set())
+        for _, read_fd, _ in children:
+            try:
+                os.close(read_fd)
+            except OSError:
+                pass
+        raise
+
+    previous_handler = signal.getsignal(signal.SIGALRM)
+    previous_timer = signal.getitimer(signal.ITIMER_REAL)
+    timed_out = False
+    waited: Dict[int, Tuple[int, float]] = {}
+    reaped: set = set()
+
+    def _parent_alarm(signum: int, frame: Any) -> None:
+        raise _PairedJudgeTimeout()
+
+    try:
+        signal.signal(signal.SIGALRM, _parent_alarm)
+        signal.setitimer(signal.ITIMER_REAL, 2 * timeout)
+        deadline = time.monotonic() + 2 * timeout
+        receipt_fds = [(pid, read_fd) for pid, read_fd, _ in children]
+        receipts = _read_forked_receipts(receipt_fds, deadline)
+        _wait_for_forked_children(children, waited, reaped, deadline)
+    except _PairedJudgeTimeout:
+        timed_out = True
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        waited.update(_kill_and_reap_suites(children, reaped))
+    except BaseException:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        waited.update(_kill_and_reap_suites(children, reaped))
+        raise
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+        signal.setitimer(signal.ITIMER_REAL, *previous_timer)
+
+    if stats is not None:
+        stats.update({
+            # R1 has no supervisor interpreter, so its boot cost is truly zero.
+            "supervisor_boot_us": 0.0,
+            "fork_call_parent_us": [fork_us for _, _, fork_us in children],
+            "suite_us": [waited[pid][1] for pid, _, _ in children],
+            "resolution": "us",
+        })
+    if timed_out:
+        return _unittest_outcome("", "", -1, True), _unittest_outcome("", "", -1, True)
+
+    if children[0][0] == children[1][0]:
+        raise RuntimeError("Missing independent evaluator processes")
+    results = []
+    for expected, (pid, _, _) in zip(("test_public.py", "test_hidden.py"), children):
+        line = receipts[pid]
+        if not line:
+            reply = [expected, pid, "", "", waited[pid][0]]
+        else:
+            try:
+                reply = json.loads(line)
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise RuntimeError("Malformed isolated evaluator reply") from exc
+        if len(reply) not in (4, 5) or reply[0] != expected or reply[1] != pid:
+            raise RuntimeError("Malformed isolated evaluator reply")
+        status = reply[4] if len(reply) == 5 else 0
+        result = _unittest_outcome(reply[2], reply[3], status, status == -signal.SIGALRM)
+        result["evaluator_pid"] = pid
+        results.append(result)
+    return results[0], results[1]
 
 
 def _run_order_suites(workspace: Path, timeout: float,
                       stats: Optional[Dict[str, Any]] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    import os
-    import signal
-    import subprocess
-
+    # io/json/os/signal/subprocess/sys/time/unittest are imported at module
+    # load, before the first fork, so both suites inherit the runner modules.
     disabled = {flag.strip() for flag in os.getenv("AIOS_NN_DISABLE", "").split(",")}
     if sys.platform == "linux" and timeout > 0 and "B5" not in disabled:
-        try:
-            completed = subprocess.run(
-                [sys.executable, "-I", "-S", "-B", "-X", "utf8", "-c", _PAIRED_JUDGE, str(timeout), _UNITTEST_RUNNER],
-                cwd=workspace, stdin=subprocess.DEVNULL,
-                env={"PATH": os.defpath, "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"},
-                capture_output=True, text=True, encoding="utf-8", timeout=2 * timeout,
-            )
-        except subprocess.TimeoutExpired:
-            return _unittest_outcome("", "", -1, True), _unittest_outcome("", "", -1, True)
-        if stats is not None:
-            for line in completed.stderr.splitlines():
-                if line.startswith("__JUDGE_CPU__:"):
-                    stats.update(json.loads(line.split("__JUDGE_CPU__:", 1)[1]))
-        if completed.returncode != 75 or completed.stdout:
-            completed.check_returncode()
-            replies = [json.loads(line) for line in completed.stdout.splitlines()]
-            if len(replies) != 2 or replies[0][1] == replies[1][1]:
-                raise RuntimeError("Missing independent evaluator processes")
-            results = []
-            for expected, reply in zip(("test_public.py", "test_hidden.py"), replies):
-                if len(reply) not in (4, 5) or reply[0] != expected:
-                    raise RuntimeError("Malformed isolated evaluator reply")
-                status = reply[4] if len(reply) == 5 else 0
-                result = _unittest_outcome(reply[2], reply[3], status, status == -signal.SIGALRM)
-                result["evaluator_pid"] = reply[1]
-                results.append(result)
-            return results[0], results[1]
+        return _run_forked_order_suites(workspace, timeout, stats)
     return (
         _run_unittest_file_in_subprocess(workspace, "tests/test_public.py", timeout=timeout, stats=stats),
         _run_unittest_file_in_subprocess(workspace, "tests/test_hidden.py", timeout=timeout, stats=stats),
