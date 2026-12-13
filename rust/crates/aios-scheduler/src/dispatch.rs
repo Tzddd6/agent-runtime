@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
-pub const POLICIES: [&str; 6] = ["fifo", "drf", "edf", "fewest", "joint", "adaptive"];
+pub const POLICIES: [&str; 7] = [
+    "fifo", "drf", "edf", "fewest", "joint", "adaptive", "balanced",
+];
 const WINDOW: usize = 32;
 
 /// Concurrent millicores, concurrent MiB, remaining or charged model calls.
@@ -265,6 +267,11 @@ pub fn choose(
         return Vec::new();
     }
     match policy {
+        "balanced" => {
+            return crate::balanced::Feedback::from_usage(usage)
+                .plan(now, ready, free, capacity)
+                .take
+        }
         "adaptive" => {
             if ids.len() == ready.len() {
                 return crate::adaptive::choose(now, ready, free, capacity, usage);

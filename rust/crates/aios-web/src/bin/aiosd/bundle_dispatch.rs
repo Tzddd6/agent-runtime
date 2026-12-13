@@ -1,6 +1,7 @@
 //! Offline multi-order admissions over one private harness connection.
 //! The harness reaps client cgroups. This ledger owns all reservations,
 //! independently of the model service's per-identity hard limit.
+use aios_scheduler::balanced::Feedback;
 use aios_scheduler::dispatch::{choose, Job, Resources, Usage, POLICIES};
 use serde_json::{json, Value};
 use std::{
@@ -13,6 +14,7 @@ use std::{
 
 #[derive(Default)]
 struct Ledger {
+    feedback: Feedback,
     now: u64,
     known: BTreeMap<String, Job>,
     active: BTreeSet<String>,
@@ -74,7 +76,40 @@ impl Ledger {
         }
         usage.insert("\0long".into(), [0, 0, long_calls]);
         let start = Instant::now();
-        let take = choose(policy, now, &ready, free, cap, &usage);
+        let mut feedback = self.feedback.clone();
+        let mut trace = None;
+        let take = if policy == "balanced" {
+            let reports = input["reports"]
+                .as_object()
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            if reports.len() != self.active.len() - running.len() {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            for id in self.active.difference(&running) {
+                let row = reports.get(id).ok_or(io::ErrorKind::InvalidInput)?;
+                let end = row["end_ns"].as_u64().ok_or(io::ErrorKind::InvalidInput)?;
+                let valid = row["verified"]
+                    .as_bool()
+                    .ok_or(io::ErrorKind::InvalidInput)?;
+                if end >= (now + 1) * 1_000_000 || !feedback.settle(id, end, valid) {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+            }
+            let plan = feedback.plan(now, &ready, free, cap);
+            for id in &plan.take {
+                feedback.started(
+                    &self.known[id],
+                    now,
+                    plan.estimates[id],
+                    running.len() + plan.take.len() > 1,
+                );
+            }
+            let ids = plan.take.clone();
+            trace = Some(plan);
+            ids
+        } else {
+            choose(policy, now, &ready, free, cap, &usage)
+        };
         let ns = start.elapsed().as_nanos();
         let mut remaining = free;
         let mut next = running;
@@ -88,10 +123,11 @@ impl Ledger {
             }
         }
         self.now = now;
+        self.feedback = feedback;
         self.active = next;
         self.booked.extend(take.iter().cloned());
         Ok(
-            json!({"policy":policy,"pid":std::process::id(),"take":take,"free":free,"long_calls":long_calls,"ns":ns}),
+            json!({"plan":trace,"policy":policy,"pid":std::process::id(),"take":take,"free":free,"long_calls":long_calls,"ns":ns}),
         )
     }
 }
@@ -144,6 +180,28 @@ pub(super) fn start() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_observed_completions_earn_credit() {
+        let mut ledger = Ledger::default();
+        let cap = [1000, 384, 4];
+        let job = json!({"id":"x","tenant":"t","cpu":500,"memory":128,"calls":3,"arrival":0,"deadline":500,"duration":300});
+        ledger
+            .admit(
+                "balanced",
+                cap,
+                json!({"now":0,"ready":[job],"running":[],"reports":{}}),
+            )
+            .unwrap();
+        let mut event = json!({"now":310,"ready":[],"running":[],"reports":{}});
+        assert!(ledger.admit("balanced", cap, event.clone()).is_err());
+        event["reports"]["x"] = json!({"end_ns":320000000,"verified":true});
+        assert!(ledger.admit("balanced", cap, event.clone()).is_err());
+        event["now"] = json!(320);
+        let result = ledger.admit("balanced", cap, event).unwrap();
+        assert_eq!(result["free"], json!([1000, 384, 1]));
+        assert_eq!(result["plan"]["credit"]["t"], 1.0);
+    }
+
     #[test]
     fn reaping_returns_only_renewables() {
         let mut ledger = Ledger::default();

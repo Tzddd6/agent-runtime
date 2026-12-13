@@ -3,6 +3,7 @@
 #![deny(unsafe_code)]
 
 pub mod adaptive;
+pub mod balanced;
 pub mod context;
 pub mod dispatch;
 pub mod drf;

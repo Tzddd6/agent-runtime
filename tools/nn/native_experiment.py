@@ -14,7 +14,7 @@ from deadline_experiment import ab, check, read, run, ENV, prepare_delegation, C
 from deadline_policy import choose
 
 CAPS = {'calls': (2000, 768, 12), 'cpu': (1000, 768, 32), 'memory': (2000, 384, 32)}
-POLICIES = ('fifo', 'drf', 'edf', 'fewest', 'joint', 'adaptive')
+POLICIES = ('fifo', 'drf', 'edf', 'fewest', 'joint', 'adaptive', 'balanced')
 
 
 def held_out(seed):
@@ -54,8 +54,8 @@ class Controller:
         self.pid, _, _ = struct.unpack('3i', sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
         self.channel = self.stack.enter_context(sock.makefile('rwb'))
 
-    def __call__(self, now, ready, running):
-        raw = json.dumps(dict(now=now, ready=ready, running=running))
+    def __call__(self, now, ready, running, reports):
+        raw = json.dumps(dict(now=now, ready=ready, running=running, reports=reports))
         self.channel.write(raw.encode()+b'\n')
         self.channel.flush()
         reply = json.loads(self.channel.readline(65536))
@@ -89,7 +89,7 @@ def replay(args):
     data = read(args.out/'input.json')
     tasks = {j['id']: j for j in data['tasks']}
     for event in read(args.out/'events.json'):
-        if args.policy != 'adaptive':
+        if args.policy not in ('adaptive','balanced'):
             baseline = choose(args.policy, event['now'], [tasks[k] for k in event['ready']],
                               event['free'], data['capacity'], event['usage'])
             check(baseline == event['take'], 'reference policy drift')

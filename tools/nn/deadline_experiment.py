@@ -58,13 +58,15 @@ def worker(job, port, out, origin):
     expected = job['memory'] // 2 << 20
     context = bytearray([int(job['id'][1:])+1])*expected
     digest = zlib.crc32(context)
+    verified = True
     receipts = []
     for k in range(job['calls']):
         idx = 3*int(job['id'][1:])+k
         row = ab.order(port, os.environ['NN_LOCAL_CSRF'], idx, origin+job['arrival']*10**6, out)
         ab.write(out / f'order-{idx}.json', row)
+        verified = verified and row.get('verified', False)
         receipts.append(idx)
-    print(json.dumps(dict(orders=receipts, context_crc32=digest, context_bytes=expected,
+    print(json.dumps(dict(orders=receipts, verified=verified, context_crc32=digest, context_bytes=expected,
                           intact=zlib.crc32(context)==digest)))
 
 
@@ -94,10 +96,14 @@ def schedule(policy, jobs, capacity, invoke, out, decide=None):
     with ThreadPoolExecutor(max_workers=4) as pool:
         origin = CLOCK()
         while pending or active:
+            reports = {}
             for future in list(active):
                 if future.done():
                     j = active.pop(future)
-                    done[j['id']] = future.result()
+                    v = done[j['id']] = future.result()
+                    result = v['result']
+                    reports[j['id']] = dict(end_ns=v['end_ns']-origin,
+                                            verified=bool(result and result['verified'] and result['intact']))
             now = (CLOCK()-origin)//10**6
             usage = {t:[0,0,v] for t,v in assigned.items()}
             for j in active.values():
@@ -111,7 +117,7 @@ def schedule(policy, jobs, capacity, invoke, out, decide=None):
             if decide is None:
                 take = choose(policy, now, ready, free, capacity, dict(usage)) if ready else []
             else:
-                native = decide(now, ready, running)
+                native = decide(now, ready, running, reports)
                 check(native['free'] == list(free) and native['policy'] == policy, 'native ledger')
                 take = native['take']
             cost = CLOCK()-start
