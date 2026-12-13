@@ -632,6 +632,7 @@ mod tests {
                 worker_binary: root.join("aios-worker"),
                 backend: "rust".to_owned(),
                 env_path: ".".to_owned(),
+                oneshot_zygote: None,
             },
         );
         ProcessService::new(config).expect("process service")

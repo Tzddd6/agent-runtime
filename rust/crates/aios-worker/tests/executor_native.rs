@@ -94,6 +94,7 @@ fn config(python: PathBuf, backend: &str) -> ExecutorConfig {
         worker_binary: worker_binary(),
         backend: backend.to_owned(),
         env_path: std::env::var("PATH").unwrap_or_default(),
+        oneshot_zygote: None,
     }
 }
 
@@ -650,4 +651,40 @@ must_fail(host_bind, {{errno.EACCES, errno.EPERM, errno.EADDRNOTAVAIL}})
             "worker_reclaimed": true,
         })
     );
+}
+
+#[test]
+fn default_executor_config_keeps_oneshot_zygote_disabled() {
+    assert!(config(python_or_placeholder(), "rust")
+        .oneshot_zygote
+        .is_none());
+}
+
+#[test]
+fn default_launch_uses_cold_path_without_starting_a_zygote() {
+    let executor = executor();
+    #[cfg(target_os = "linux")]
+    assert!(executor.oneshot_zygote_pid().is_none());
+    let temp = tempfile::tempdir().expect("tempdir");
+    let directory = attempt_directory(&temp, "default-cold");
+    let handle = executor
+        .launch(
+            request(
+                "default-cold",
+                "agent_default",
+                Operation::MathCalculate,
+                json!({"expression": "2+2"}),
+                10.0,
+                directory,
+            ),
+            ResourceLimits::default(),
+        )
+        .expect("default cold launch");
+    assert_ne!(
+        handle.spawn_method(),
+        aios_cgroup::SpawnMethod::ZygoteOneShot
+    );
+    assert_eq!(executor.wait(&handle, Duration::from_secs(30)).unwrap(), 0);
+    assert_eq!(executor.read_result(&handle).unwrap(), json!({"result": 4}));
+    executor.cleanup(&handle).expect("default cold cleanup");
 }

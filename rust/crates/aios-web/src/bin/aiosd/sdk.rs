@@ -127,6 +127,9 @@ impl Sdk {
                             worker_binary,
                             backend: "rust".into(),
                             env_path: "/usr/bin:/bin".into(),
+                            // R2 has no approved caller token. Keep the cold
+                            // order/runtime default unchanged.
+                            oneshot_zygote: None,
                         },
                     ),
                     engineering_enabled,

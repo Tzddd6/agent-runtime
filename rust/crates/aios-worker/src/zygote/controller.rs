@@ -3,14 +3,16 @@
 use aios_proto::SandboxPolicy;
 use parking_lot::Mutex;
 use serde::Deserialize;
+use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
-use super::{invalid, write_event, MAX_CONTROL_BYTES};
+use super::{invalid, write_event, OneShotProbe, OneShotProfile, PythonPaths, MAX_CONTROL_BYTES};
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -19,8 +21,9 @@ struct Process {
     wire: BufReader<UnixStream>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Controller {
-    process: Mutex<Option<Process>>,
+    process: Arc<Mutex<Option<Process>>>,
 }
 
 #[derive(Deserialize)]
@@ -33,9 +36,16 @@ struct Ready {
 struct Reply {
     ok: bool,
     pid: Option<u32>,
+    starttime: Option<u64>,
     exit: Option<i32>,
+    awaiting_fd: Option<bool>,
     error: Option<String>,
     errno: Option<i32>,
+}
+
+pub(crate) enum ZygoteObservation {
+    Exited(i32),
+    Running(aios_cgroup::Pidfd),
 }
 
 impl Controller {
@@ -74,7 +84,47 @@ impl Controller {
             return Err(invalid("Unexpected native zygote readiness event"));
         }
         Ok(Self {
-            process: Mutex::new(Some(process)),
+            process: Arc::new(Mutex::new(Some(process))),
+        })
+    }
+
+    /// Start the experimental Python one-shot template with exactly the cold
+    /// judge worker's allow-listed environment. In particular, do not inherit
+    /// `AIOS_NN_DISABLE` or `AIOS_SANDBOX_POLICY` from the coordinator.
+    pub(crate) fn start_oneshot(
+        binary: &Path,
+        root: &Path,
+        paths: PythonPaths<'_>,
+        backend: &str,
+        env_path: &str,
+    ) -> io::Result<Self> {
+        let (local, remote) = UnixStream::pair()?;
+        local.set_read_timeout(Some(CONTROL_TIMEOUT))?;
+        local.set_write_timeout(Some(CONTROL_TIMEOUT))?;
+        let child = Command::new(binary)
+            .arg("--zygote-python")
+            .arg(root)
+            .arg(paths.library)
+            .arg(paths.executable)
+            .arg(paths.project)
+            .env_clear()
+            .env("PATH", env_path)
+            .env("LANG", "C.UTF-8")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env("AIOS_BACKEND", backend)
+            .stdin(Stdio::from(OwnedFd::from(remote.try_clone()?)))
+            .stdout(Stdio::from(OwnedFd::from(remote)))
+            .spawn()?;
+        let mut process = Process {
+            child,
+            wire: BufReader::new(local),
+        };
+        let ready: Ready = read_reply(&mut process.wire)?;
+        if ready.ready != process.child.id() || ready.mechanism != "python_cow_clone3" {
+            return Err(invalid("Unexpected Python zygote readiness event"));
+        }
+        Ok(Self {
+            process: Arc::new(Mutex::new(Some(process))),
         })
     }
 
@@ -93,13 +143,102 @@ impl Controller {
             .ok_or_else(|| invalid("Missing native zygote child PID"))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_oneshot(
+        &self,
+        profile: OneShotProfile,
+        cgroup: &Path,
+        cwd: &Path,
+        log: &Path,
+        ticket: &Path,
+        result: &Path,
+        probe: Option<OneShotProbe>,
+        gate: &File,
+    ) -> io::Result<(u32, u64)> {
+        let result = (|| {
+            let mut guard = self.process.lock();
+            let process = guard.as_mut().ok_or_else(controller_stopped)?;
+            let peer = aios_ipc::unix_fd::peer_credentials(process.wire.get_mut())?;
+            let awaiting = process.request(serde_json::json!({
+                "op": "spawn_oneshot", "profile": profile.as_str(),
+                "cgroup": cgroup, "cwd": cwd, "log": log,
+                "ticket": ticket, "result": result, "probe": probe,
+            }))?;
+            if awaiting.awaiting_fd != Some(true) {
+                return Err(invalid("Zygote did not request the Go-gate descriptor"));
+            }
+            // The request/reply handshake guarantees the zygote's BufReader
+            // holds no descriptor bytes: it waits for this SCM_RIGHTS message.
+            aios_ipc::unix_fd::send_fd(process.wire.get_mut(), gate.as_fd(), peer)?;
+            let reply = process.read_reply()?.into_result()?;
+            let pid = reply
+                .pid
+                .filter(|pid| *pid > 0)
+                .ok_or_else(|| invalid("Missing one-shot zygote child PID"))?;
+            let starttime = reply
+                .starttime
+                .ok_or_else(|| invalid("Missing one-shot zygote child starttime"))?;
+            Ok((pid, starttime))
+        })();
+        if result.is_err() {
+            // The request may already be on the wire even if reading or
+            // parsing awaiting_fd failed. Drop the channel and wait for the
+            // controller process so no later request can cross this exchange.
+            self.close();
+        }
+        result
+    }
+
     pub(crate) fn poll(&self, pid: u32) -> io::Result<Option<i32>> {
+        self.poll_with_start_time(pid, None)
+    }
+
+    pub(crate) fn poll_with_start_time(
+        &self,
+        pid: u32,
+        starttime: Option<u64>,
+    ) -> io::Result<Option<i32>> {
         self.process
             .lock()
             .as_mut()
             .ok_or_else(controller_stopped)?
-            .request(serde_json::json!({"op":"poll","pid":pid}))
+            .request(serde_json::json!({"op":"poll","pid":pid,"starttime":starttime}))
             .map(|reply| reply.exit)
+    }
+
+    /// Eager-reap Poll and pidfd_open are one critical section. If another
+    /// control request reaps the child first, Poll returns its cached code; if
+    /// it is still running, the pidfd is opened before the lock is released.
+    pub(crate) fn poll_or_open_pidfd(
+        &self,
+        pid: u32,
+        starttime: u64,
+    ) -> io::Result<ZygoteObservation> {
+        let mut process = self.process.lock();
+        let process = process.as_mut().ok_or_else(controller_stopped)?;
+        let reply = process.request(serde_json::json!({
+            "op":"poll","pid":pid,"starttime":starttime,
+        }))?;
+        if let Some(code) = reply.exit {
+            return Ok(ZygoteObservation::Exited(code));
+        }
+        let pidfd = aios_cgroup::Pidfd::open(pid).map_err(io::Error::other)?;
+        Ok(ZygoteObservation::Running(pidfd))
+    }
+
+    pub(crate) fn pid(&self) -> Option<u32> {
+        self.process
+            .lock()
+            .as_ref()
+            .map(|process| process.child.id())
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        let mut process = self.process.lock();
+        match process.as_mut() {
+            None => true,
+            Some(process) => matches!(process.child.try_wait(), Ok(Some(_))),
+        }
     }
 
     pub(crate) fn close(&self) {
@@ -115,16 +254,23 @@ fn controller_stopped() -> io::Error {
 impl Process {
     fn request(&mut self, request: serde_json::Value) -> io::Result<Reply> {
         write_event(self.wire.get_mut(), &request)?;
-        let reply: Reply = read_reply(&mut self.wire)?;
-        if reply.ok {
-            Ok(reply)
-        } else if let Some(errno) = reply.errno {
+        self.read_reply()?.into_result()
+    }
+
+    fn read_reply(&mut self) -> io::Result<Reply> {
+        read_reply(&mut self.wire)
+    }
+}
+
+impl Reply {
+    fn into_result(self) -> io::Result<Self> {
+        if self.ok {
+            Ok(self)
+        } else if let Some(errno) = self.errno {
             Err(io::Error::from_raw_os_error(errno))
         } else {
             Err(io::Error::other(
-                reply
-                    .error
-                    .unwrap_or_else(|| "Zygote request failed".into()),
+                self.error.unwrap_or_else(|| "Zygote request failed".into()),
             ))
         }
     }

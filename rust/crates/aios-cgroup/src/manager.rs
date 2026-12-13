@@ -20,6 +20,8 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -78,19 +80,24 @@ pub enum SpawnMethod {
     JobObject,
     /// Degraded process-group spawn (no kernel cap).
     ProcessGroup,
+    /// Experimental Python zygote `clone3(CLONE_INTO_CGROUP)` one-shot child.
+    ZygoteOneShot,
 }
 
 /// Piped stdin owned by the caller after a spawn.
 ///
-/// The `Go`-gate write (`'G'`) must work for every spawn path, so both the
-/// low-level `clone3` pipe and the `std::process::ChildStdin` of the `Command`
-/// fallback are represented here.
+/// The `Go`-gate write (`'G'`) must work for every spawn path, so the low-level
+/// `clone3` pipe, the `std::process::ChildStdin` of the `Command` fallback, and
+/// the experimental one-shot socket are represented here.
 #[derive(Debug)]
 pub enum SpawnedStdin {
     /// Raw pipe write end created for the `clone3` path.
     Pipe(std::fs::File),
     /// `Command::spawn` piped stdin.
     Child(std::process::ChildStdin),
+    /// Experimental one-shot Go-gate socket write end.
+    #[cfg(unix)]
+    Socket(UnixStream),
 }
 
 impl Write for SpawnedStdin {
@@ -98,6 +105,8 @@ impl Write for SpawnedStdin {
         match self {
             SpawnedStdin::Pipe(file) => file.write(buffer),
             SpawnedStdin::Child(stdin) => stdin.write(buffer),
+            #[cfg(unix)]
+            SpawnedStdin::Socket(stream) => stream.write(buffer),
         }
     }
 
@@ -105,6 +114,8 @@ impl Write for SpawnedStdin {
         match self {
             SpawnedStdin::Pipe(file) => file.flush(),
             SpawnedStdin::Child(stdin) => stdin.flush(),
+            #[cfg(unix)]
+            SpawnedStdin::Socket(stream) => stream.flush(),
         }
     }
 }

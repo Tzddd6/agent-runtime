@@ -32,6 +32,31 @@ pub const EXIT_OPERATION_FAILED: i32 = 1;
 /// no parameter content can leak into a log or receipt.
 pub const FAILURE_MESSAGE: &str = "Isolated operation failed";
 
+/// Test-only one-shot behaviour overrides. Normal launches leave this unset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OneShotProbe {
+    Ping,
+    Fail,
+    Hang,
+    /// Stall before readiness so tests can kill the zygote mid-launch.
+    HangBeforeReady,
+}
+
+/// Experimental Python zygote template configuration.
+///
+/// This is opt-in only. R2 has no production caller; the default executor
+/// configuration leaves it unset and keeps the cold launch path unchanged.
+#[derive(Debug, Clone)]
+pub struct OneShotZygoteConfig {
+    /// Trusted shared library exporting the CPython C API.
+    pub library: PathBuf,
+    /// Trusted Python executable used to retain its virtual-environment path.
+    pub executable: PathBuf,
+    /// Trusted project root containing `aios/tool/worker.py`.
+    pub project: PathBuf,
+}
+
 /// Configuration of a one-shot worker invocation.
 #[derive(Debug, Clone)]
 pub struct OneShotConfig {

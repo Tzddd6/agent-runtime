@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 
 use aios_cgroup::{
     AttemptGroup, CgroupError, CgroupManager, OrphanPolicy, SpawnMethod, SpawnSpec, SpawnedProcess,
+    SpawnedStdin,
 };
 use aios_proto::{
     IsolationMode, Operation, ResourceLimits, ResourceUsage, Ticket, WorkerOutcome,
@@ -181,6 +182,9 @@ pub struct ExecutorConfig {
     pub backend: String,
     /// Value of `PATH` propagated to workers (`os.defpath` in Python).
     pub env_path: String,
+    /// Experimental Python zygote one-shot template. `None` keeps the existing
+    /// cold launch path and is the default for every current caller.
+    pub oneshot_zygote: Option<oneshot::OneShotZygoteConfig>,
 }
 
 /// One launch request, matching the Python `Executor.launch(payload, dir, limits)`.
@@ -273,6 +277,12 @@ pub struct CleanupReport {
     pub method: SpawnMethod,
 }
 
+#[derive(Debug, Clone)]
+enum CleanupOutcome {
+    Completed(CleanupReport),
+    Unconfirmed(String),
+}
+
 /// Errors raised by the native executor.
 #[derive(Debug, thiserror::Error)]
 pub enum ExecutorError {
@@ -298,6 +308,9 @@ pub enum ExecutorError {
     /// starts with `CLEANUP_FAILED: ` for the Python facade.
     #[error("CLEANUP_FAILED: {0}")]
     CleanupFailed(String),
+    /// The process exited but its owner could no longer provide an exit code.
+    #[error("CLEANUP_FAILED: unconfirmed worker exit: {0}")]
+    CleanupUnconfirmed(String),
     /// No valid result document was produced.
     #[error("Worker did not return a valid result")]
     InvalidResult,
@@ -438,6 +451,22 @@ impl LaunchHandle {
     }
 }
 
+#[cfg(target_os = "linux")]
+use crate::zygote::{Controller, ZygoteObservation};
+
+/// Process ownership shape. Zygote children are not children of aiosd, so their
+/// exit must be observed with a pidfd and their code fetched from the zygote.
+enum HandleShape {
+    /// Cold clone3/Command launch. `child` is `None` for raw clone3 handles.
+    Spawned { child: Mutex<Option<Child>> },
+    /// Experimental one-shot child owned by the Python zygote.
+    #[cfg(target_os = "linux")]
+    Zygote {
+        controller: Controller,
+        starttime: u64,
+    },
+}
+
 /// Internal shared state of one launch. Kept behind an `Arc` so the deadline
 /// timer can hold only a [`Weak`] reference (no reference cycle).
 struct HandleInner {
@@ -447,16 +476,16 @@ struct HandleInner {
     log_path: PathBuf,
     group: AttemptGroup,
     method: SpawnMethod,
-    /// `Some` for the `Command::spawn` path; `None` only for raw clone3 handles
-    /// (which the executor never uses, but the type is shared).
-    child: Mutex<Option<Child>>,
+    shape: HandleShape,
+    gate: Mutex<Option<SpawnedStdin>>,
+    gate_opened: AtomicBool,
     exit_code: Mutex<Option<i32>>,
     expired: AtomicBool,
     reclaimed: AtomicBool,
     fallback_errno: Option<i32>,
     deadline_cancelled: AtomicBool,
     deadline_signal: Mutex<()>,
-    cleanup_result: Mutex<Option<CleanupReport>>,
+    cleanup_result: Mutex<Option<CleanupOutcome>>,
 }
 
 impl HandleInner {
@@ -468,36 +497,76 @@ impl HandleInner {
         if let Some(code) = *self.exit_code.lock() {
             return Some(code);
         }
-        let has_child = self.child.lock().is_some();
-        if has_child {
-            let mut guard = self.child.lock();
-            if let Some(child) = guard.as_mut() {
-                return match child.try_wait() {
-                    Ok(Some(status)) => {
-                        let code = exit_code_of(&status);
+        match &self.shape {
+            HandleShape::Spawned { child } => {
+                let mut guard = child.lock();
+                if let Some(child) = guard.as_mut() {
+                    return match child.try_wait() {
+                        Ok(Some(status)) => {
+                            let code = exit_code_of(&status);
+                            *self.exit_code.lock() = Some(code);
+                            Some(code)
+                        }
+                        Ok(None) => None,
+                        Err(error) => {
+                            tracing::warn!(pid = self.pid, %error, "try_wait failed for worker pid");
+                            None
+                        }
+                    };
+                }
+                // Raw clone3 handles have no `std::process::Child`; poll them
+                // with a zero-timeout waitpid.
+                match aios_cgroup::wait_pid(self.pid, Some(Duration::ZERO)) {
+                    Ok(Some(code)) => {
                         *self.exit_code.lock() = Some(code);
                         Some(code)
                     }
                     Ok(None) => None,
                     Err(error) => {
-                        tracing::warn!(pid = self.pid, %error, "try_wait failed for worker pid");
+                        tracing::warn!(pid = self.pid, %error, "waitpid failed for worker pid");
                         None
                     }
-                };
-            }
-            None
-        } else {
-            // Raw clone3 handles have no `std::process::Child`; poll them with a
-            // zero-timeout `waitpid` (`Ok(None)` means still running).
-            match aios_cgroup::wait_pid(self.pid, Some(Duration::ZERO)) {
-                Ok(Some(code)) => {
-                    *self.exit_code.lock() = Some(code);
-                    Some(code)
                 }
-                Ok(None) => None,
-                Err(error) => {
-                    tracing::warn!(pid = self.pid, %error, "waitpid failed for worker pid");
-                    None
+            }
+            #[cfg(target_os = "linux")]
+            HandleShape::Zygote {
+                controller,
+                starttime,
+            } => {
+                let observation = match controller.poll_or_open_pidfd(self.pid, *starttime) {
+                    Ok(observation) => observation,
+                    Err(error) => {
+                        tracing::warn!(pid = self.pid, %error, "zygote Poll failed for one-shot worker");
+                        return None;
+                    }
+                };
+                let pidfd = match observation {
+                    ZygoteObservation::Exited(code) => {
+                        *self.exit_code.lock() = Some(code);
+                        return Some(code);
+                    }
+                    ZygoteObservation::Running(pidfd) => pidfd,
+                };
+                let exited = match pidfd.wait(Some(Duration::ZERO)) {
+                    Ok(exited) => exited,
+                    Err(error) => {
+                        tracing::warn!(pid = self.pid, %error, "pidfd poll failed for one-shot worker");
+                        return None;
+                    }
+                };
+                if !exited {
+                    return None;
+                }
+                match controller.poll_with_start_time(self.pid, Some(*starttime)) {
+                    Ok(Some(code)) => {
+                        *self.exit_code.lock() = Some(code);
+                        Some(code)
+                    }
+                    Ok(None) => None,
+                    Err(error) => {
+                        tracing::warn!(pid = self.pid, %error, "zygote Poll failed for one-shot worker");
+                        None
+                    }
                 }
             }
         }
@@ -511,35 +580,116 @@ impl HandleInner {
         if let Some(code) = *self.exit_code.lock() {
             return Some(code);
         }
-        let has_child = self.child.lock().is_some();
-        if !has_child {
-            return match aios_cgroup::wait_pid(self.pid, timeout) {
-                Ok(Some(code)) => {
-                    *self.exit_code.lock() = Some(code);
-                    Some(code)
+        match &self.shape {
+            HandleShape::Spawned { child } => {
+                let has_child = child.lock().is_some();
+                if !has_child {
+                    return match aios_cgroup::wait_pid(self.pid, timeout) {
+                        Ok(Some(code)) => {
+                            *self.exit_code.lock() = Some(code);
+                            Some(code)
+                        }
+                        Ok(None) => None,
+                        Err(error) => {
+                            tracing::warn!(pid = self.pid, %error, "waitpid failed for worker pid");
+                            None
+                        }
+                    };
                 }
-                Ok(None) => None,
-                Err(error) => {
-                    tracing::warn!(pid = self.pid, %error, "waitpid failed for worker pid");
-                    None
+                let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
+                loop {
+                    if let Some(code) = self.try_reap() {
+                        return Some(code);
+                    }
+                    if let Some(deadline) = deadline {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            return None;
+                        }
+                        std::thread::sleep((deadline - now).min(Duration::from_millis(2)));
+                    } else {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
                 }
-            };
-        }
-        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
-        loop {
-            if let Some(code) = self.try_reap() {
-                return Some(code);
             }
-            if let Some(deadline) = deadline {
-                let now = Instant::now();
-                if now >= deadline {
+            #[cfg(target_os = "linux")]
+            HandleShape::Zygote {
+                controller,
+                starttime,
+            } => {
+                let observation = match controller.poll_or_open_pidfd(self.pid, *starttime) {
+                    Ok(observation) => observation,
+                    Err(error) => {
+                        tracing::warn!(pid = self.pid, %error, "zygote Poll failed for one-shot worker");
+                        return None;
+                    }
+                };
+                let pidfd = match observation {
+                    ZygoteObservation::Exited(code) => {
+                        *self.exit_code.lock() = Some(code);
+                        return Some(code);
+                    }
+                    ZygoteObservation::Running(pidfd) => pidfd,
+                };
+                let exited = match pidfd.wait(timeout) {
+                    Ok(exited) => exited,
+                    Err(error) => {
+                        tracing::warn!(pid = self.pid, %error, "pidfd wait failed for one-shot worker");
+                        return None;
+                    }
+                };
+                if !exited {
                     return None;
                 }
-                std::thread::sleep((deadline - now).min(Duration::from_millis(2)));
-            } else {
-                std::thread::sleep(Duration::from_millis(2));
+                match controller.poll_with_start_time(self.pid, Some(*starttime)) {
+                    Ok(Some(code)) => {
+                        *self.exit_code.lock() = Some(code);
+                        Some(code)
+                    }
+                    Ok(None) => None,
+                    Err(error) => {
+                        tracing::warn!(pid = self.pid, %error, "zygote Poll failed for one-shot worker");
+                        None
+                    }
+                }
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn exited_but_unconfirmed(&self) -> bool {
+        let HandleShape::Zygote {
+            controller,
+            starttime,
+        } = &self.shape
+        else {
+            return false;
+        };
+        match controller.poll_or_open_pidfd(self.pid, *starttime) {
+            Ok(ZygoteObservation::Exited(code)) => {
+                *self.exit_code.lock() = Some(code);
+                false
+            }
+            Ok(ZygoteObservation::Running(pidfd)) => {
+                if !matches!(pidfd.wait(Some(Duration::ZERO)), Ok(true)) {
+                    return false;
+                }
+                match controller.poll_with_start_time(self.pid, Some(*starttime)) {
+                    Ok(Some(code)) => {
+                        *self.exit_code.lock() = Some(code);
+                        false
+                    }
+                    Ok(None) => true,
+                    Err(_) => true,
+                }
+            }
+            Err(_) => controller.is_stopped(),
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn exited_but_unconfirmed(&self) -> bool {
+        false
     }
 
     /// Kill the attempt tree (group first, then the root process). Best effort:
@@ -551,14 +701,16 @@ impl HandleInner {
         if let Err(error) = self.group.kill() {
             diagnostics.push(error.to_string());
         }
-        let mut guard = self.child.lock();
-        if let Some(child) = guard.as_mut() {
-            match child.try_wait() {
-                Ok(Some(_)) => {}
-                _ => {
-                    if let Err(error) = child.kill() {
-                        if error.kind() != std::io::ErrorKind::NotFound {
-                            diagnostics.push(error.to_string());
+        if let HandleShape::Spawned { child } = &self.shape {
+            let mut guard = child.lock();
+            if let Some(child) = guard.as_mut() {
+                match child.try_wait() {
+                    Ok(Some(_)) => {}
+                    _ => {
+                        if let Err(error) = child.kill() {
+                            if error.kind() != std::io::ErrorKind::NotFound {
+                                diagnostics.push(error.to_string());
+                            }
                         }
                     }
                 }
@@ -723,6 +875,8 @@ pub struct NativeExecutor {
     sandbox_policy: Option<aios_proto::SandboxPolicy>,
     stats: Mutex<ExecutorStats>,
     python_fixture_only: bool,
+    #[cfg(target_os = "linux")]
+    oneshot_zygote: Option<Controller>,
 }
 
 impl std::fmt::Debug for NativeExecutor {
@@ -733,6 +887,15 @@ impl std::fmt::Debug for NativeExecutor {
             .field("mode", &self.manager.mode())
             .field("config", &self.config)
             .finish()
+    }
+}
+
+impl Drop for NativeExecutor {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(controller) = &self.oneshot_zygote {
+            controller.close();
+        }
     }
 }
 
@@ -776,6 +939,33 @@ impl NativeExecutor {
         } else {
             config.backend.clone()
         };
+        #[cfg(target_os = "linux")]
+        let oneshot_zygote = if let Some(paths) = &config.oneshot_zygote {
+            let root = manager.root().ok_or_else(|| {
+                ExecutorError::DelegationInvalid(
+                    "experimental one-shot zygote requires a delegated cgroup root".to_owned(),
+                )
+            })?;
+            Some(Controller::start_oneshot(
+                &config.worker_binary,
+                root,
+                crate::zygote::PythonPaths {
+                    library: &paths.library,
+                    executable: &paths.executable,
+                    project: &paths.project,
+                },
+                &backend,
+                &config.env_path,
+            )?)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        if config.oneshot_zygote.is_some() {
+            return Err(ExecutorError::DelegationInvalid(
+                "experimental one-shot zygote requires Linux".to_owned(),
+            ));
+        }
         Ok(Self {
             manager: Arc::new(manager),
             config,
@@ -783,6 +973,8 @@ impl NativeExecutor {
             deadlines: DeadlineWheel::new()?,
             retain_attempt_dirs: false,
             sandbox_policy: None,
+            #[cfg(target_os = "linux")]
+            oneshot_zygote,
             stats: Mutex::new(ExecutorStats {
                 backend,
                 ..ExecutorStats::default()
@@ -868,6 +1060,29 @@ impl NativeExecutor {
         request: LaunchRequest,
         limits: ResourceLimits,
     ) -> Result<Arc<LaunchHandle>, ExecutorError> {
+        self.launch_inner(request, limits, None, true)
+    }
+
+    /// Experimental test entry point. It may defer opening the Go gate or use a
+    /// bounded test probe; production callers must continue to use `launch`.
+    #[cfg(target_os = "linux")]
+    pub fn launch_experimental(
+        &self,
+        request: LaunchRequest,
+        limits: ResourceLimits,
+        probe: Option<oneshot::OneShotProbe>,
+        open_gate: bool,
+    ) -> Result<Arc<LaunchHandle>, ExecutorError> {
+        self.launch_inner(request, limits, probe, open_gate)
+    }
+
+    fn launch_inner(
+        &self,
+        request: LaunchRequest,
+        limits: ResourceLimits,
+        _probe: Option<oneshot::OneShotProbe>,
+        open_gate: bool,
+    ) -> Result<Arc<LaunchHandle>, ExecutorError> {
         let started = Instant::now();
         let delay = if request.timeout.is_finite() && request.timeout > 0.0 {
             Duration::try_from_secs_f64(request.timeout)
@@ -914,12 +1129,84 @@ impl NativeExecutor {
             }
         };
         let spawn_started = Instant::now();
-        let spawned = match group.spawn(&spec) {
-            Ok(spawned) => spawned,
-            Err(error) => {
-                let _ = group.remove();
-                let _ = std::fs::remove_file(&payload_path);
-                return Err(error.into());
+        #[cfg(target_os = "linux")]
+        let mut zygote: Option<(Controller, u64)> = None;
+        let spawned = {
+            #[cfg(target_os = "linux")]
+            {
+                let profile = match request.operation {
+                    Operation::MathCalculate | Operation::TextStats => {
+                        Some(crate::zygote::OneShotProfile::Zip)
+                    }
+                    _ => None,
+                };
+                if let (Some(controller), Some(profile)) = (&self.oneshot_zygote, profile) {
+                    let (gate_rx, gate_tx) = std::os::unix::net::UnixStream::pair()?;
+                    match controller.spawn_oneshot(
+                        profile,
+                        group.path(),
+                        &self.config.project_root,
+                        &log_path,
+                        &payload_path,
+                        &result_path,
+                        _probe,
+                        &gate_rx,
+                    ) {
+                        Ok((pid, starttime)) => {
+                            drop(gate_rx);
+                            zygote = Some((controller.clone(), starttime));
+                            SpawnedProcess {
+                                pid,
+                                child: None,
+                                stdin: Some(SpawnedStdin::Socket(gate_tx)),
+                                method: SpawnMethod::ZygoteOneShot,
+                                fallback_errno: None,
+                            }
+                        }
+                        Err(error) => {
+                            drop(gate_rx);
+                            drop(gate_tx);
+                            tracing::warn!(
+                                id = %request.id,
+                                %error,
+                                "one-shot zygote launch failed before the Go gate; verifying an empty attempt before cold fallback"
+                            );
+                            // A lost response can occur after fork. Never run a
+                            // cold worker beside an unconfirmed zygote child.
+                            group.kill()?;
+                            group.wait_empty(CLEANUP_GRACE)?;
+                            match group.spawn(&spec) {
+                                Ok(spawned) => spawned,
+                                Err(error) => {
+                                    let _ = group.remove();
+                                    let _ = std::fs::remove_file(&payload_path);
+                                    return Err(error.into());
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    match group.spawn(&spec) {
+                        Ok(spawned) => spawned,
+                        Err(error) => {
+                            let _ = group.remove();
+                            let _ = std::fs::remove_file(&payload_path);
+                            return Err(error.into());
+                        }
+                    }
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = _probe;
+                match group.spawn(&spec) {
+                    Ok(spawned) => spawned,
+                    Err(error) => {
+                        let _ = group.remove();
+                        let _ = std::fs::remove_file(&payload_path);
+                        return Err(error.into());
+                    }
+                }
             }
         };
 
@@ -946,7 +1233,22 @@ impl NativeExecutor {
             log_path,
             group,
             method,
-            child: Mutex::new(child),
+            #[cfg(target_os = "linux")]
+            shape: match zygote {
+                Some((controller, starttime)) => HandleShape::Zygote {
+                    controller,
+                    starttime,
+                },
+                None => HandleShape::Spawned {
+                    child: Mutex::new(child),
+                },
+            },
+            #[cfg(not(target_os = "linux"))]
+            shape: HandleShape::Spawned {
+                child: Mutex::new(child),
+            },
+            gate: Mutex::new(gate),
+            gate_opened: AtomicBool::new(false),
             exit_code: Mutex::new(None),
             expired: AtomicBool::new(false),
             reclaimed: AtomicBool::new(false),
@@ -970,20 +1272,12 @@ impl NativeExecutor {
         // the same absolute deadline as execution.
         self.deadlines.schedule(&inner, deadline);
 
-        let Some(mut gate) = gate else {
-            let _ = self.cleanup(&handle);
-            return Err(ExecutorError::LaunchFailed(
-                "worker stdin pipe is unavailable; the Go-gate cannot be released".to_owned(),
-            ));
-        };
-        // Go-gate: release the worker, then close its stdin. A broken pipe while
-        // the attempt already expired is tolerated (Python does the same).
-        let gate_result = gate.write_all(b"G").and_then(|()| gate.flush());
-        drop(gate);
-        if let Err(error) = gate_result {
-            if !inner.expired.load(Ordering::SeqCst) {
-                let _ = self.cleanup(&handle);
-                return Err(ExecutorError::Io(error));
+        if open_gate {
+            if let Err(error) = self.open_gate_experimental(&handle) {
+                if !inner.expired.load(Ordering::SeqCst) {
+                    let _ = self.cleanup(&handle);
+                    return Err(error);
+                }
             }
         }
 
@@ -993,6 +1287,42 @@ impl NativeExecutor {
             stats.launch_seconds += started.elapsed().as_secs_f64();
         }
         Ok(handle)
+    }
+
+    /// Release a deferred experimental launch's Go gate. Idempotent.
+    ///
+    /// This is intentionally separate from `launch`; production callers keep
+    /// using `launch`, which opens the gate before returning.
+    pub fn open_gate_experimental(&self, handle: &Arc<LaunchHandle>) -> Result<(), ExecutorError> {
+        let inner = &handle.inner;
+        if inner.gate_opened.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let mut slot = inner.gate.lock();
+        if inner.gate_opened.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let Some(mut gate) = slot.take() else {
+            return Err(ExecutorError::LaunchFailed(
+                "worker Go-gate is unavailable".to_owned(),
+            ));
+        };
+        let result = gate.write_all(b"G").and_then(|()| gate.flush());
+        drop(gate);
+        match result {
+            Ok(()) => {
+                inner.gate_opened.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            Err(error) if inner.expired.load(Ordering::SeqCst) => Ok(()),
+            Err(error) => Err(ExecutorError::Io(error)),
+        }
+    }
+
+    /// Close a deferred experimental launch's gate without sending `G`.
+    pub fn close_gate_experimental(&self, handle: &Arc<LaunchHandle>) {
+        let mut slot = handle.inner.gate.lock();
+        let _ = slot.take();
     }
 
     /// Block until the worker exits or `timeout` elapses.
@@ -1049,8 +1379,8 @@ impl NativeExecutor {
         }
     }
 
-    /// Verify and reclaim one attempt. Idempotent: the report of the first
-    /// successful cleanup is cached and returned again.
+    /// Verify and reclaim one attempt. Idempotent: the first successful report
+    /// or terminal `CleanupUnconfirmed` outcome is cached and returned again.
     ///
     /// # Errors
     /// Returns [`ExecutorError::CleanupFailed`] (message prefixed
@@ -1059,30 +1389,47 @@ impl NativeExecutor {
     pub fn cleanup(&self, handle: &Arc<LaunchHandle>) -> Result<CleanupReport, ExecutorError> {
         let inner = &handle.inner;
         let mut cached = inner.cleanup_result.lock();
-        if let Some(report) = cached.as_ref() {
-            return Ok(report.clone());
+        if let Some(outcome) = cached.as_ref() {
+            return match outcome {
+                CleanupOutcome::Completed(report) => Ok(report.clone()),
+                CleanupOutcome::Unconfirmed(message) => {
+                    Err(ExecutorError::CleanupUnconfirmed(message.clone()))
+                }
+            };
         }
 
         self.deadlines.cancel(inner);
         let mut diagnostics = Vec::new();
         let mut usage = ResourceUsage::new();
         let mut failure: Option<String> = None;
+        let mut unconfirmed = false;
         let mut child_exited = inner.exit_code.lock().is_some();
 
         if !inner.reclaimed.load(Ordering::SeqCst) {
             diagnostics.extend(inner.signal());
             if inner.wait_for_exit(Some(CLEANUP_GRACE)).is_some() {
                 child_exited = true;
+            } else if inner.exited_but_unconfirmed() {
+                child_exited = true;
+                unconfirmed = true;
+                failure = Some("zygote exit code is unavailable".to_owned());
+            } else if inner.exit_code.lock().is_some() {
+                child_exited = true;
             } else {
                 failure = Some("worker process did not exit within 5s".to_owned());
             }
-            if failure.is_none() {
+            if failure.is_none() || unconfirmed {
                 match inner.group.remove() {
                     Ok(captured_usage) => {
                         usage = captured_usage;
                         inner.reclaimed.store(true, Ordering::SeqCst);
                     }
-                    Err(error) => failure = Some(error.to_string()),
+                    Err(error) => {
+                        // A failed remove is retryable cleanup failure, not a
+                        // terminal unconfirmed exit. Do not cache it as such.
+                        unconfirmed = false;
+                        failure = Some(error.to_string());
+                    }
                 }
             }
         }
@@ -1109,6 +1456,10 @@ impl NativeExecutor {
             }
         };
         if let Some(message) = failure {
+            if unconfirmed {
+                *cached = Some(CleanupOutcome::Unconfirmed(message.clone()));
+                return Err(ExecutorError::CleanupUnconfirmed(message));
+            }
             return Err(ExecutorError::CleanupFailed(message));
         }
 
@@ -1151,7 +1502,7 @@ impl NativeExecutor {
             usage,
             method: inner.method,
         };
-        *cached = Some(report.clone());
+        *cached = Some(CleanupOutcome::Completed(report.clone()));
         Ok(report)
     }
 
@@ -1216,8 +1567,27 @@ impl NativeExecutor {
     /// # Errors
     /// Propagates [`CgroupError`] when residual state could not be reclaimed.
     pub fn close(&self) -> Result<(), ExecutorError> {
+        #[cfg(target_os = "linux")]
+        if let Some(controller) = &self.oneshot_zygote {
+            controller.close();
+        }
         self.manager.close()?;
         Ok(())
+    }
+
+    /// PID of the experimental zygote, for fault-injection tests only.
+    #[cfg(target_os = "linux")]
+    pub fn oneshot_zygote_pid(&self) -> Option<u32> {
+        self.oneshot_zygote.as_ref().and_then(Controller::pid)
+    }
+
+    /// Stop only the experimental zygote so the next launch exercises the
+    /// pre-gate cold fallback. The cgroup manager remains usable.
+    #[cfg(target_os = "linux")]
+    pub fn stop_oneshot_zygote_experimental(&self) {
+        if let Some(controller) = &self.oneshot_zygote {
+            controller.close();
+        }
     }
 
     /// Build the spawn specification for one request.

@@ -17,6 +17,7 @@
 
 use std::ffi::CString;
 use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -206,6 +207,79 @@ fn poll_timeout_millis(timeout: Option<Duration>) -> i32 {
 }
 
 fn wait_via_pidfd(fd: i32, pid: u32, timeout: Option<Duration>) -> CgroupResult<Option<i32>> {
+    if poll_pidfd(fd, pid, timeout)? {
+        if let Some(status) = reap(pid)? {
+            return Ok(Some(status));
+        }
+    }
+    Ok(None)
+}
+
+/// An owned pidfd for a process that is not necessarily our child.
+///
+/// Opening the pidfd is separate from waiting so a controller can open it
+/// under the same lock that performs the owner's eager-reaping `Poll`.
+#[derive(Debug)]
+pub struct Pidfd {
+    fd: OwnedFd,
+    pid: u32,
+}
+
+impl Pidfd {
+    /// Open a pidfd without waiting for process exit.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid PID, a vanished process, or a kernel
+    /// without usable `pidfd_open`.
+    pub fn open(pid: u32) -> CgroupResult<Self> {
+        if pid == 0 {
+            return Err(CgroupError::Spawn("cannot wait for pid 0".to_owned()));
+        }
+        let pid_raw =
+            i32::try_from(pid).map_err(|_| CgroupError::Spawn(format!("invalid pid {pid}")))?;
+        // SAFETY: plain syscall with integer arguments.
+        let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid_raw, 0u32) };
+        if pidfd < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                return Err(CgroupError::Spawn(format!("pid {pid} does not exist")));
+            }
+            return Err(CgroupError::io(format!("pidfd_open({pid})"), error));
+        }
+        let fd = i32::try_from(pidfd)
+            .map_err(|_| CgroupError::Spawn("pidfd_open returned an invalid fd".to_owned()))?;
+        // SAFETY: `fd` is a fresh descriptor returned by pidfd_open.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        Ok(Self { fd, pid })
+    }
+
+    /// Wait for exit without calling `waitpid`.
+    ///
+    /// Returns `Ok(true)` when the pidfd became readable and `Ok(false)` on
+    /// timeout. The caller obtains the exit code from the process owner.
+    ///
+    /// # Errors
+    /// Poll failures are returned; there is deliberately no `waitpid`
+    /// fallback because a non-child has no waitable status.
+    pub fn wait(&self, timeout: Option<Duration>) -> CgroupResult<bool> {
+        poll_pidfd(self.fd.as_raw_fd(), self.pid, timeout)
+    }
+}
+
+/// Wait for a non-child process to exit through a pidfd, without calling
+/// `waitpid`. The caller obtains the exit code from the process owner (the
+/// zygote controller for one-shot workers).
+///
+/// Returns `Ok(true)` when the pidfd became readable, `Ok(false)` on timeout,
+/// and an error when pidfds are unavailable or the poll fails.
+///
+/// # Errors
+/// I/O failures, an invalid PID, or a kernel without usable `pidfd_open`.
+pub fn wait_pidfd(pid: u32, timeout: Option<Duration>) -> CgroupResult<bool> {
+    Pidfd::open(pid)?.wait(timeout)
+}
+
+fn poll_pidfd(fd: i32, pid: u32, timeout: Option<Duration>) -> CgroupResult<bool> {
     let mut pollfd = libc::pollfd {
         fd,
         events: libc::POLLIN,
@@ -223,12 +297,16 @@ fn wait_via_pidfd(fd: i32, pid: u32, timeout: Option<Duration>) -> CgroupResult<
                 return Err(CgroupError::io(format!("poll(pidfd {pid})"), error));
             }
         } else if ready > 0 {
-            if let Some(status) = reap(pid)? {
-                return Ok(Some(status));
+            if pollfd.revents & libc::POLLIN != 0 {
+                return Ok(true);
             }
+            return Err(CgroupError::io(
+                format!("poll(pidfd {pid})"),
+                io::Error::other("pidfd poll returned no POLLIN event"),
+            ));
         }
         if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
-            return Ok(None);
+            return Ok(false);
         }
     }
 }

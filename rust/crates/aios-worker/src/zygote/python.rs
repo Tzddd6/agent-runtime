@@ -165,6 +165,40 @@ impl Interpreter {
         result
     }
 
+    pub(super) fn serve_oneshot(
+        &self,
+        ticket: &Path,
+        result: &Path,
+        profile: &str,
+        probe: Option<super::OneShotProbe>,
+        sandbox: &impl Serialize,
+    ) -> io::Result<()> {
+        let ticket = ticket
+            .to_str()
+            .ok_or_else(|| invalid("Invalid one-shot ticket path"))?;
+        let result = result
+            .to_str()
+            .ok_or_else(|| invalid("Invalid one-shot result path"))?;
+        let probe = match probe {
+            Some(probe) => python_literal(match probe {
+                super::OneShotProbe::Ping => "ping",
+                super::OneShotProbe::Fail => "fail",
+                super::OneShotProbe::Hang => "hang",
+                super::OneShotProbe::HangBeforeReady => "hang_before_ready",
+            })?,
+            None => "None".to_owned(),
+        };
+        let sandbox = serde_json::to_string(sandbox)?;
+        self.eval(&format!(
+            "aios_resident_oneshot({}, {}, {}, {}, {})",
+            python_literal(ticket)?,
+            python_literal(result)?,
+            python_literal(profile)?,
+            probe,
+            python_literal(&sandbox)?
+        ))
+    }
+
     fn eval(&self, program: &str) -> io::Result<()> {
         let program = CString::new(program).map_err(io::Error::other)?;
         // SAFETY: program is live and NUL-terminated, and this is Python's

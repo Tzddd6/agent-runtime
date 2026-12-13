@@ -243,6 +243,36 @@ case "$mode" in
                 --diagnostic-root "$D/diagnostic" \
                 --out "$dest"
         ;;
+    zygote-test)
+        verify
+        shift 2
+        [[ $# -eq 0 ]] || exit 64
+        zygote_python=/var/tmp/aiosqa-home/toolchain/python312
+        systemd-run --user --wait --pipe --collect -p Delegate=yes \
+            --working-directory="$src/rust" \
+            --setenv="PATH=$PATH" \
+            --setenv="LANG=${LANG:-C.UTF-8}" \
+            --setenv="LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" \
+            --setenv="LIBRARY_PATH=${LIBRARY_PATH:-}" \
+            --setenv=PYTHONDONTWRITEBYTECODE=1 \
+            --setenv="CARGO_TARGET_DIR=$target" \
+            --setenv="AIOS_TEST_PYTHON_ZYGOTE=$zygote_python/lib/libpython3.12.so,$zygote_python/bin/python3,$src" \
+            --setenv=AIOS_ZYGOTE_TEST_REQUIRE_DELEGATED=1 \
+            bash -c '
+                set -euo pipefail
+                cg_rel=$(awk -F: '\''$1 == "0" { print $3 }'\'' /proc/self/cgroup)
+                cg_parent="/sys/fs/cgroup${cg_rel}"
+                cg="$cg_parent/workers"
+                mkdir -p "$cg_parent/aios_self" "$cg"
+                printf "%s\n" "$$" >"$cg_parent/aios_self/cgroup.procs"
+                printf "+cpu +memory +pids\n" >"$cg_parent/cgroup.subtree_control"
+                printf "+cpu +memory +pids\n" >"$cg/cgroup.subtree_control"
+                export AIOS_TEST_CGROUP_ROOT="$cg"
+                cargo test --offline --locked -p aios-worker --lib zygote::tests
+                cargo test --offline --locked -p aios-ipc unix_fd::tests
+                cargo test --offline --locked -p aios-worker --test zygote_oneshot -- --test-threads=1 --nocapture
+            '
+        ;;
     probe)
         verify
         shift 2
@@ -386,6 +416,6 @@ case "$mode" in
         "$bench" -B "$h/report.py" --root "$D" --label "$label"
         ;;
     *)
-        echo "source /var/tmp/nn-bcae/env, then $0 {baseline|candidate LABEL|paired LABEL|orders LABEL|resume LABEL|probe LABEL [--disable B7 --track B4]|single LABEL|ablate LABEL B1|diag LABEL [--daemon-env K=V] [--tag NAME]|scale LABEL|matrix LABEL jobs|matrix LABEL dag|accept LABEL|system LABEL|diagnostic-system LABEL|micro LABEL COMMAND [ARGS...]|selftest [LABEL]|observer LABEL {b4|order} [ARGS...]|coldstart LABEL [--rounds N] [--m2-json FILE] [--fork-increment-us N] [--order-zip FILE] [--order-zip-sha256 SHA256]|zygote-probe LABEL|n3 LABEL [BLOCKS] [WORKERS]|readback LABEL formal/accept-<标签>.<后缀>/evidence|report LABEL|demo LABEL|recovery LABEL}"
+        echo "source /var/tmp/nn-bcae/env, then $0 {baseline|candidate LABEL|paired LABEL|orders LABEL|resume LABEL|probe LABEL [--disable B7 --track B4]|single LABEL|ablate LABEL B1|diag LABEL [--daemon-env K=V] [--tag NAME]|scale LABEL|matrix LABEL jobs|matrix LABEL dag|accept LABEL|system LABEL|diagnostic-system LABEL|micro LABEL COMMAND [ARGS...]|selftest [LABEL]|observer LABEL {b4|order} [ARGS...]|coldstart LABEL [--rounds N] [--m2-json FILE] [--fork-increment-us N] [--order-zip FILE] [--order-zip-sha256 SHA256]|zygote-probe LABEL|zygote-test LABEL|n3 LABEL [BLOCKS] [WORKERS]|readback LABEL formal/accept-<标签>.<后缀>/evidence|report LABEL|demo LABEL|recovery LABEL}"
         ;;
 esac

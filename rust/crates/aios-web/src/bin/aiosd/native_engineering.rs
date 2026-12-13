@@ -4084,6 +4084,7 @@ mod tests {
                 worker_binary: PathBuf::from("/bin/true"),
                 backend: "rust".into(),
                 env_path: "/usr/bin:/bin".into(),
+                oneshot_zygote: None,
             },
         ))
         .unwrap();
@@ -4149,6 +4150,7 @@ mod tests {
                 worker_binary: PathBuf::from("/bin/true"),
                 backend: "rust".into(),
                 env_path: "/usr/bin:/bin".into(),
+                oneshot_zygote: None,
             },
         ))
         .unwrap();
@@ -4225,6 +4227,7 @@ mod tests {
                 worker_binary: PathBuf::from("/bin/true"),
                 backend: "rust".into(),
                 env_path: "/usr/bin:/bin".into(),
+                oneshot_zygote: None,
             },
         ))
         .unwrap();
@@ -4284,6 +4287,7 @@ mod tests {
                 worker_binary: PathBuf::from("/bin/true"),
                 backend: "rust".into(),
                 env_path: "/usr/bin:/bin".into(),
+                oneshot_zygote: None,
             },
         ))
         .unwrap();
