@@ -1317,6 +1317,7 @@ mod pycache_tests {
 
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "/bin/sleep 30 & wait"]);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
         command.process_group(0);
         let began = Instant::now();
         let error = run_command_with_timeout(command, Duration::from_millis(50))
