@@ -7,7 +7,7 @@ per-job CPU and memory limits cover the client, its context and its judges.
 import argparse
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
-import hashlib
+import zlib
 import json
 import os
 from pathlib import Path
@@ -24,7 +24,7 @@ from isolation import prepare_delegation, counters, run_isolated
 from deadline_policy import choose
 
 POLICIES = ('fifo', 'drf', 'edf', 'joint')
-CAP = (2000, 768, 24)
+CAP = (2000, 768, 14)
 TENANTS = ('a', 'b', 'c')
 CLOCK = time.monotonic_ns
 ENV = dict(AIOS_NN_ORDER_MAX_CALLS='121', AIOS_NN_ONESHOT='both',
@@ -40,12 +40,12 @@ def trace(seed, scenario):
         cpu = [500, 500, 800, 800, 1000, 1000]
         mem = [128, 128, 256, 256, 384, 384]
         clients = list(TENANTS)*2
-        slack = [600, 900, 1200, 1600, 2100, 2700]
+        slack = [800, 1250, 1750, 2400, 3200, 4200]
         for seq in (calls, cpu, mem, clients, slack):
             rng.shuffle(seq)
         for n, c, m, tenant, extra in zip(calls, cpu, mem, clients, slack):
-            arrival = wave*650
-            duration = 100 + n*400
+            arrival = wave*1150
+            duration = 140*n + (200 + m*2//5 + 165*n)*1000//c
             tasks.append(dict(id=f'j{len(tasks):02d}', tenant=tenant, calls=n, cpu=c,
                               memory=m, arrival=arrival, duration=duration,
                               deadline=arrival+(12000 if scenario == 'loose' else duration+extra)))
@@ -57,15 +57,15 @@ def worker(job, port, out, origin):
     # execution. No contents from one client are visible to another client.
     expected = job['memory'] // 2 << 20
     context = bytearray([int(job['id'][1:])+1])*expected
-    digest = hashlib.sha256(context).hexdigest()
+    digest = zlib.crc32(context)
     receipts = []
     for k in range(job['calls']):
         idx = 3*int(job['id'][1:])+k
         row = ab.order(port, os.environ['NN_LOCAL_CSRF'], idx, origin+job['arrival']*10**6, out)
         ab.write(out / f'order-{idx}.json', row)
         receipts.append(idx)
-    print(json.dumps(dict(orders=receipts, context_sha=digest, context_bytes=expected,
-                          intact=hashlib.sha256(context).hexdigest()==digest)))
+    print(json.dumps(dict(orders=receipts, context_crc32=digest, context_bytes=expected,
+                          intact=zlib.crc32(context)==digest)))
 
 
 def execute(parent, job, port, csrf, out, origin):
