@@ -73,6 +73,10 @@ class DeadlinePolicyTest(unittest.TestCase):
         jobs = [task("flexible", duration=150), task("urgent", deadline=520)]
         self.assertEqual(choose("joint", 0, jobs, (500, 128, 24), CAP, {}), ["urgent"])
 
+    def test_drf_never_reuses_the_same_job(self):
+        jobs = [task("only")]
+        self.assertEqual(choose("drf", 0, jobs, CAP, CAP, {}), ["only"])
+
     def test_random_capacity_maximality_and_no_lookahead(self):
         rng = random.Random(20261213)
         for _ in range(40):

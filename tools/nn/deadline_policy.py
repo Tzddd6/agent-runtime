@@ -54,7 +54,7 @@ def _drf(ready, free, capacity, usage):
         ledger[tenant] = _charge(job, ledger.get(tenant, _ZERO))
         batch.append(job["id"])
         free = _reserve(job, free)
-        ready = [j for j in ready if _fits(j, free)]
+        ready = [j for j in ready if j["id"] != job["id"] and _fits(j, free)]
     return batch
 
 
