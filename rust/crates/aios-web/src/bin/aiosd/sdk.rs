@@ -328,7 +328,6 @@ fn run_command_with_timeout(
         stderr.read_to_end(&mut bytes).map(|_| bytes)
     });
     let began = Instant::now();
-    let mut timed_out = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -342,24 +341,21 @@ fn run_command_with_timeout(
             }
         }
         if began.elapsed() >= timeout {
-            timed_out = true;
             terminate_precompile_child(&mut child);
-            break child.wait()?;
+            let _ = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "trusted Python precompile timed out after {} ms",
+                    timeout.as_millis()
+                ),
+            )
+            .into());
         }
         thread::sleep(Duration::from_millis(10).min(timeout.saturating_sub(began.elapsed())));
     };
-    if timed_out {
-        let _ = stdout_reader.join();
-        let _ = stderr_reader.join();
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!(
-                "trusted Python precompile timed out after {} ms",
-                timeout.as_millis()
-            ),
-        )
-        .into());
-    }
     let stdout = stdout_reader
         .join()
         .map_err(|_| io::Error::other("Python precompile stdout reader failed"))??;
