@@ -38,6 +38,10 @@ pub struct WorkerTiming {
     pub spawn_us: u64,
     pub execution_us: u64,
     pub cleanup_us: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spawn_method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_errno: Option<i32>,
     #[serde(skip)]
     pub evaluator: Option<Value>,
 }
@@ -258,6 +262,31 @@ impl ProcessService {
         timeout: f64,
         observer: Option<&(dyn Fn(&Receipt) + Send + Sync)>,
     ) -> Result<Value, ProcessServiceError> {
+        Operation::parse(aios_proto::OP_PROJECT_ZIP_VERIFY).ok_or_else(|| {
+            ProcessServiceError::InvalidParameters(
+                "project.zip_verify is not in the worker protocol allowlist".to_owned(),
+            )
+        })?;
+        self.verify_project_zip_measured(
+            agent,
+            zip_path,
+            resources,
+            timeout,
+            observer,
+            &mut WorkerTiming::default(),
+        )
+    }
+
+    /// Measured variant of [`Self::verify_project_zip`] used by delivery receipts.
+    pub fn verify_project_zip_measured(
+        &self,
+        agent: &str,
+        zip_path: &std::path::Path,
+        resources: Option<ResourceLimits>,
+        timeout: f64,
+        observer: Option<&(dyn Fn(&Receipt) + Send + Sync)>,
+        timing: &mut WorkerTiming,
+    ) -> Result<Value, ProcessServiceError> {
         let operation = Operation::parse(aios_proto::OP_PROJECT_ZIP_VERIFY).ok_or_else(|| {
             ProcessServiceError::InvalidParameters(
                 "project.zip_verify is not in the worker protocol allowlist".to_owned(),
@@ -270,7 +299,7 @@ impl ProcessService {
             resources,
             timeout,
             observer,
-            &mut WorkerTiming::default(),
+            timing,
             Some(zip_path),
         )
     }
@@ -329,6 +358,10 @@ impl ProcessService {
         timing.launch_us = launch_started.elapsed().as_micros() as u64;
         let handle = launched?;
         timing.spawn_us = handle.spawn_us;
+        timing.spawn_method = serde_json::to_value(handle.spawn_method())
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned));
+        timing.fallback_errno = handle.fallback_errno();
         self.inner
             .active
             .lock()
@@ -599,6 +632,7 @@ mod tests {
                 worker_binary: root.join("aios-worker"),
                 backend: "rust".to_owned(),
                 env_path: ".".to_owned(),
+                oneshot_zygote: None,
             },
         );
         ProcessService::new(config).expect("process service")

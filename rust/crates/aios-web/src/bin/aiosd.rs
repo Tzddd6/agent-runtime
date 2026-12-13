@@ -9,6 +9,9 @@ use serde_json::{json, Value};
 use std::{env, error::Error, fs, io, path::PathBuf, sync::Arc};
 use uuid::Uuid;
 
+#[cfg(target_os = "linux")]
+#[path = "aiosd/bundle_dispatch.rs"]
+mod bundle_dispatch;
 #[path = "aiosd/chat.rs"]
 mod chat;
 #[path = "aiosd/litecua.rs"]
@@ -17,6 +20,8 @@ mod litecua;
 mod mcp;
 #[path = "aiosd/native_engineering.rs"]
 mod native_engineering;
+#[path = "aiosd/order_budget.rs"]
+mod order_budget;
 #[path = "aiosd/records.rs"]
 mod records;
 #[path = "aiosd/sdk.rs"]
@@ -458,9 +463,8 @@ impl Backend for ConsoleRuntime {
             _ => {}
         }
         match (method, path) {
-            ("GET", "/core/status") => Reply::json(
-                200,
-                json!({
+            ("GET", "/core/status") => {
+                let mut status = json!({
                     "runtime_available": true,
                     "rpc_available": true,
                     "harmony_available": true,
@@ -469,12 +473,16 @@ impl Backend for ConsoleRuntime {
                     "supported_projects": native_engineering::SUPPORTED_PROJECTS,
                     "drf": self.sdk.drf_snapshot(),
                     "psi_preemption": self.runtime_psi.snapshot(),
-                }),
-            ),
+                });
+                if let Some(stats) = self.records.summary_stats() {
+                    status["console_summary"] = stats;
+                }
+                Reply::json(200, status)
+            }
             ("GET", "/api/status") => {
                 let jobs = self
                     .records
-                    .list_console_jobs()
+                    .status_jobs()
                     .unwrap_or_default()
                     .into_iter()
                     .map(|job| {
@@ -624,6 +632,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             engine
                 .with_harmony(Arc::clone(&harmony))
                 .with_runtime_psi(Arc::clone(&runtime_psi))
+                .with_order_budget(sdk.order_budget)
         });
     if engineering_online {
         let Some(engine) = engineering.take() else {
@@ -655,6 +664,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     let engineering = engineering.map(Arc::new);
     if let Some(ref eng) = engineering {
         eng.start_dispatcher()?;
+        #[cfg(target_os = "linux")]
+        bundle_dispatch::start()?;
     }
     let csrf = Uuid::new_v4().simple().to_string();
     let backend = Arc::new(ConsoleRuntime {

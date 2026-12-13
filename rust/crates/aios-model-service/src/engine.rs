@@ -172,12 +172,17 @@ impl Engine {
             }
             None => None,
         };
-        let configured = self
-            .broker
-            .status()
-            .get("configured")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        // The status endpoint also builds provider, model and revision JSON.
+        // A request with an explicit profile set never needs this snapshot.
+        let configured = if crate::fast_routing() {
+            is_mock_requested || allowed_profiles.is_some() || self.broker.selected_configured()
+        } else {
+            self.broker
+                .status()
+                .get("configured")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        };
 
         if !is_mock_requested && !configured && allowed_profiles.is_none() {
             return Err(ServerFrame::error(
@@ -211,7 +216,9 @@ impl Engine {
                     .iter()
                     .map(|(profile, _)| profile.clone())
                     .collect::<Vec<_>>();
-                let prefix = prefix_affinity.then(|| prefix_key(&frame.value)).flatten();
+                let prefix = (prefix_affinity && (profiles.len() > 1 || !crate::fast_routing()))
+                    .then(|| prefix_key(&frame.value))
+                    .flatten();
                 let lease = self
                     .routing
                     .reserve(&profiles, prefix.as_deref())

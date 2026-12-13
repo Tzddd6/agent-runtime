@@ -369,10 +369,8 @@ pub fn verify_delivery_zip_bytes(
             continue;
         }
         let mut raw = Vec::new();
-        let read_bytes = io::Read::read_to_end(
-            &mut (&mut entry).take(remaining_expanded + 1),
-            &mut raw,
-        )? as u64;
+        let read_bytes =
+            io::Read::read_to_end(&mut (&mut entry).take(remaining_expanded + 1), &mut raw)? as u64;
         if read_bytes > remaining_expanded {
             return Err(invalid("Delivery ZIP expanded size exceeds 64 MiB limit"));
         }

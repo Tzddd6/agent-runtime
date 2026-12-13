@@ -63,6 +63,7 @@ pub struct Sdk {
     scheduler: NativeSchedulerEngine,
     services: Arc<Services>,
     engineering_enabled: bool,
+    pub(super) order_budget: super::order_budget::OrderBudget,
 }
 
 fn companion(var: &str, name: &str) -> Option<PathBuf> {
@@ -110,11 +111,54 @@ impl Sdk {
             ),
         };
         let engineering_enabled = evaluator.is_some();
+        let order_budget = super::order_budget::OrderBudget::parse(
+            env::var_os("AIOS_NN_ORDER_MAX_CALLS").as_deref(),
+            engineering_enabled
+                && cgroup.is_some()
+                && env::var("AIOS_ENGINEERING_ONLINE").as_deref() == Ok("1"),
+        )?;
         let binary = companion("AIOS_WORKER_BIN", "aios-worker");
         if engineering_enabled && binary.is_none() {
             return Err("engineering evaluator requires the aios-worker companion".into());
         }
         let (python, project_root) = evaluator.unwrap_or_else(|| (PathBuf::new(), data.to_owned()));
+        let oneshot_zygote =
+            match env::var("AIOS_NN_ONESHOT") {
+                Err(env::VarError::NotPresent) => None,
+                Ok(mode)
+                    if engineering_enabled
+                        && cgroup.is_some()
+                        && matches!(mode.as_str(), "zip" | "judge" | "both") =>
+                {
+                    let library = PathBuf::from(
+                        env::var_os("AIOS_NN_LIBPYTHON").ok_or("missing AIOS_NN_LIBPYTHON")?,
+                    );
+                    if !library.is_absolute() || !library.is_file() {
+                        return Err("AIOS_NN_LIBPYTHON must name an absolute shared library".into());
+                    }
+                    Some(aios_worker::oneshot::OneShotZygoteConfig {
+                        library: library.canonicalize()?,
+                        executable: python.clone(),
+                        project: project_root.clone(),
+                        zip: mode != "judge",
+                        judge: mode != "zip",
+                    })
+                }
+                _ => return Err(
+                    "AIOS_NN_ONESHOT requires zip, judge or both and delegated engineering workers"
+                        .into(),
+                ),
+            };
+        if let Some(mode) = env::var_os("AIOS_NN_TEMPLATE_COW") {
+            if !matches!(mode.to_str(), Some("freeze" | "prepare" | "both"))
+                || !oneshot_zygote
+                    .as_ref()
+                    .is_some_and(|cfg| cfg.zip && cfg.judge)
+                || order_budget != super::order_budget::OrderBudget::Capacity121
+            {
+                return Err("AIOS_NN_TEMPLATE_COW needs an explicit 121-call dual-template diagnostic and freeze, prepare or both".into());
+            }
+        }
         let worker = binary
             .map(|worker_binary| {
                 ProcessService::with_python_fixture(
@@ -127,6 +171,7 @@ impl Sdk {
                             worker_binary,
                             backend: "rust".into(),
                             env_path: "/usr/bin:/bin".into(),
+                            oneshot_zygote,
                         },
                     ),
                     engineering_enabled,
@@ -138,6 +183,7 @@ impl Sdk {
             .transpose()?;
         let budgets =
             DRFAdmissionController::new(2000, 512 * 1024 * 1024, 32, 1.0, 1000, 1_000_000);
+        order_budget.register(&budgets);
         if let Some(worker) = &worker {
             let manager = worker.cgroup_manager();
             if manager.root().is_some() {
@@ -177,6 +223,7 @@ impl Sdk {
             scheduler,
             services,
             engineering_enabled,
+            order_budget,
         })
     }
 
@@ -207,7 +254,10 @@ impl Sdk {
             "llm" => SyscallTarget::Llm,
             _ => return Reply::json(400, json!({"error":"Unsupported query type"})),
         };
-        if !valid_name(&name) || !body["query_data"].is_object() {
+        if !valid_name(&name)
+            || self.order_budget.reserved(&name)
+            || !body["query_data"].is_object()
+        {
             return Reply::json(400, json!({"error":"Invalid agent or query data"}));
         }
         if let Some(raw) = body.get("priority_class") {
@@ -271,7 +321,10 @@ impl Sdk {
     }
 
     pub fn control_agent(&self, name: &str, op: &str) -> Reply {
-        if !valid_name(name) || self.services.budgets.get_agent(name).is_none() {
+        if !valid_name(name)
+            || self.order_budget.reserved(name)
+            || self.services.budgets.get_agent(name).is_none()
+        {
             return Reply::json(404, json!({"error": "Agent 不存在"}));
         }
         match op {
@@ -311,6 +364,12 @@ impl Sdk {
         let Some(client) = self.services.model.as_ref() else {
             return Reply::json(503, json!({"error": "Model service unavailable"}));
         };
+        if !self.order_budget.allows_profile(method, &body) {
+            return Reply::json(
+                400,
+                json!({"error": "NN capacity requires the loopback fixture"}),
+            );
+        }
         match client.request(method, body, &mut |_| {}, CONTROL_DEADLINE) {
             Ok(value) => Reply::json(200, value),
             Err(ClientError::Remote { code, .. }) if code == "MODEL_SERVICE_BUSY" => {
@@ -518,7 +577,7 @@ impl Services {
                 .map_err(|_| (400, "Storage request failed")),
             SyscallTarget::Memory => self.memory(&info.agent_name, &body, data),
             SyscallTarget::Tool => self.tool(&info, data),
-            SyscallTarget::Llm => self.llm(&info.agent_name, data),
+            SyscallTarget::Llm => self.llm(&info.agent_name, data, info.time_limit),
         };
         match result {
             Ok(value) => {
@@ -605,7 +664,8 @@ impl Services {
             operation,
             &calls[0]["parameters"],
             Some(limits),
-            3.0,
+            info.time_limit
+                .map_or(3.0, |limit| limit.as_secs_f64().min(3.0)),
             None,
         ) {
             Ok(value) => Ok(response(value)),
@@ -622,7 +682,7 @@ impl Services {
         }
     }
 
-    fn llm(&self, agent: &str, data: &Value) -> SubsystemResult {
+    fn llm(&self, agent: &str, data: &Value, remaining: Option<Duration>) -> SubsystemResult {
         use aios_model_service::client::ClientError;
         let model = self
             .model
@@ -634,7 +694,13 @@ impl Services {
             .as_u64()
             .unwrap_or(1024)
             .clamp(1, MAX_OUTPUT_TOKENS_CAP);
-        let timeout_ms = llm_deadline_ms(data);
+        let requested = llm_deadline_ms(data);
+        let timeout_ms = remaining.map_or(requested, |limit| {
+            limit.as_millis().min(u128::from(requested)) as u64
+        });
+        if timeout_ms == 0 {
+            return Err((504, "Model request expired before dispatch"));
+        }
         query["max_new_tokens"] = json!(output);
         query["timeout_ms"] = json!(timeout_ms);
         query.as_object_mut().unwrap().retain(|name, _| {
@@ -655,7 +721,11 @@ impl Services {
         self.budgets
             .consume_model_budget(agent, 1, input_bytes + output)
             .map_err(|_| (429, "Model budget exhausted"))?;
-        let ipc_deadline = Duration::from_millis(timeout_ms).saturating_add(Duration::from_secs(2));
+        let ipc_deadline = if timeout_ms < requested {
+            Duration::from_millis(timeout_ms)
+        } else {
+            Duration::from_millis(timeout_ms).saturating_add(Duration::from_secs(2))
+        };
         let mut value = model
             .request("complete", query, &mut |_| {}, ipc_deadline)
             .map_err(|err| match err {

@@ -96,6 +96,16 @@ impl NativeSharedContext {
     ) -> PyResult<usize> {
         let timeout = deadline(timeout_s)?;
         py.detach(|| -> io::Result<usize> {
+            let expected = credentials(peer);
+            let mut stream = UnixStream::connect(socket_path)?;
+            stream.set_write_timeout(Some(timeout))?;
+            check_peer(&stream, expected)?;
+            if aios_storage::optimization_enabled("B7") {
+                let (fd, frame) = self.arena.sealed_offer(MAX_HANDLE_BYTES)?;
+                stream.write_all(frame)?;
+                send_fd(&stream, fd, expected)?;
+                return Ok(frame.len() + 1);
+            }
             let fd = self.arena.try_clone_fd()?;
             let metadata = serde_json::to_vec(self.arena.handle())?;
             if metadata.len() > MAX_HANDLE_BYTES {
@@ -104,10 +114,6 @@ impl NativeSharedContext {
                     "Context handle exceeds its size limit",
                 ));
             }
-            let expected = credentials(peer);
-            let mut stream = UnixStream::connect(socket_path)?;
-            stream.set_write_timeout(Some(timeout))?;
-            check_peer(&stream, expected)?;
             stream.write_all(&(metadata.len() as u32).to_be_bytes())?;
             stream.write_all(&metadata)?;
             send_fd(&stream, fd.as_fd(), expected)?;

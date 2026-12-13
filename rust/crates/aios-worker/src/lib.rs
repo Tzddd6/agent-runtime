@@ -53,3 +53,7 @@ pub use process_service::{
     ProcessService, ProcessServiceConfig, ProcessServiceError, QuarantineEntry,
 };
 pub use supervisor::{ResidentWorker, SupervisorConfig, WorkerSupervisor};
+
+pub(crate) fn prewarm_enabled() -> bool {
+    !std::env::var("AIOS_NN_DISABLE").is_ok_and(|v| v.split(',').any(|s| s.trim() == "A5"))
+}

@@ -20,6 +20,7 @@ const MAX_BASE64_UPLOAD_BYTES: usize = 12 * 1024 * 1024;
 pub struct Records {
     pub conversations: ChatStore,
     jobs: JobStore,
+    summary_enabled: bool,
     jobs_root: PathBuf,
     attachments_root: PathBuf,
     pub database: RuntimeDatabase,
@@ -30,11 +31,32 @@ impl Records {
         self.jobs.clone()
     }
 
-    pub fn list_console_jobs(&self) -> io::Result<Vec<Value>> {
-        self.jobs.load(30)
+    // /api/status is the sole consumer of the projection. /api/jobs, SSE,
+    // delivery and recovery continue to read the full records.
+    pub fn status_jobs(&self) -> io::Result<Vec<Value>> {
+        if self.summary_enabled {
+            self.jobs.load_console_summaries()
+        } else {
+            self.jobs.load(30)
+        }
+    }
+
+    pub fn summary_stats(&self) -> Option<Value> {
+        self.summary_enabled
+            .then(|| self.jobs.console_summary_stats())
     }
 
     pub fn open(root: &Path) -> io::Result<Self> {
+        let summary_enabled = match std::env::var_os("AIOS_NN_STATUS_SUMMARY") {
+            None => false,
+            Some(s) if s == "1" => true,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "AIOS_NN_STATUS_SUMMARY must be 1 or unset",
+                ))
+            }
+        };
         let jobs_root = root.join("jobs");
         let attachments_root = root.join("attachments");
         fs::create_dir_all(&attachments_root)?;
@@ -48,6 +70,7 @@ impl Records {
             .map_err(io::Error::other)?;
         Ok(Self {
             conversations,
+            summary_enabled,
             jobs,
             jobs_root,
             attachments_root,
@@ -289,6 +312,38 @@ fn failure(status: u16) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn console_summary_preserves_status_fields_without_narrowing_job_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut records = Records::open(dir.path()).unwrap();
+        records.summary_enabled = false;
+        let jobs = records.jobs();
+        let mut job = json!({"id":"native07","status":"running","policy":"native_drf",
+            "project":"order_service","preset":"engineering","results":{"payload":"detail"}});
+        for finished in [Value::Null, json!(1234)] {
+            job["finished"] = finished;
+            jobs.save(&job).unwrap();
+            records.summary_enabled = false;
+            let full = records.status_jobs().unwrap();
+            assert!(records.summary_stats().is_none());
+            records.summary_enabled = true;
+            let compact = records.status_jobs().unwrap();
+            assert_eq!(compact, records.status_jobs().unwrap());
+            assert_eq!(compact.len(), 1);
+            for key in ["id", "status", "policy", "project", "preset", "finished"] {
+                assert_eq!(compact[0][key], full[0][key]);
+            }
+            assert_eq!(compact[0]["status"], "interrupted");
+            assert!(compact[0].get("results").is_none());
+            assert_eq!(jobs.load(30).unwrap()[0]["results"], job["results"]);
+            assert_eq!(
+                jobs.read_console_job("native07").unwrap()["results"],
+                job["results"]
+            );
+        }
+        assert_eq!(records.summary_stats().unwrap()["hits"], 2);
+    }
 
     #[test]
     fn attachments_upload_and_secret_rejection() {

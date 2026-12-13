@@ -13,7 +13,7 @@
 //! *before* the rmdir so receipts carry real kernel numbers.
 
 use parking_lot::Mutex;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -41,12 +41,36 @@ pub const USAGE_FILES: [&str; 5] = [
     "pids.events",
 ];
 
+fn fault_counters(raw: &str) -> String {
+    raw.lines()
+        .filter(|line| {
+            matches!(
+                line.split_whitespace().next(),
+                Some("pgfault" | "pgmajfault")
+            )
+        })
+        .fold(String::new(), |mut result, line| {
+            result.push_str(line);
+            result.push('\n');
+            result
+        })
+}
+
+#[test]
+fn fault_counters_preserve_missing_values() {
+    assert_eq!(
+        fault_counters("pgfault 23\nfile 8\npgmajfault 1\npgfault_other 1\n"),
+        "pgfault 23\npgmajfault 1\n"
+    );
+    assert_eq!(fault_counters("anon 2048\n"), "");
+    assert_eq!(fault_counters("pgfault 0\n"), "pgfault 0\n");
+}
+
 /// Linux cgroup v2 manager state.
 #[derive(Debug)]
 pub struct LinuxManager {
     root: PathBuf,
     agents: Mutex<BTreeMap<String, AgentCgroupSlot>>,
-    next_attempt: Mutex<HashMap<(String, String), u64>>,
     closed: AtomicBool,
 }
 
@@ -56,6 +80,9 @@ struct AgentCgroupSlot {
     explicit_quota: Option<ResourceLimits>,
     freeze: Arc<Mutex<FreezeOwners>>,
     cpu_weight: Option<u32>,
+    // Allocate names under the existing agent lock. ProcessService assigns
+    // unique request IDs, so retaining one counter per ID grows without bound.
+    last_attempt: u64,
 }
 
 #[derive(Debug, Default)]
@@ -71,7 +98,6 @@ impl LinuxManager {
         Self {
             root,
             agents: Mutex::new(BTreeMap::new()),
-            next_attempt: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
         }
     }
@@ -129,6 +155,7 @@ impl LinuxManager {
                     explicit_quota: None,
                     freeze: Arc::new(Mutex::new(FreezeOwners::default())),
                     cpu_weight: None,
+                    last_attempt: 0,
                 }))
             }
         }
@@ -150,20 +177,18 @@ impl LinuxManager {
         attempt: &str,
         limits: ResourceLimits,
     ) -> CgroupResult<LinuxAttempt> {
-        let (agent_path, name) = {
+        let (agent_path, sequence) = {
             let mut agents = self.agents.lock();
             self.ensure_open()?;
-            let name = agent_dir_name(agent);
-            let slot = self.ensure_agent_slot(&mut agents, name.clone())?;
-            (slot.path.clone(), name)
+            let slot = self.ensure_agent_slot(&mut agents, agent_dir_name(agent))?;
+            // Never recycle a suffix, even after reclaim or failed creation.
+            // This also handles different IDs with the same sanitized name.
+            slot.last_attempt = slot.last_attempt.checked_add(1).ok_or_else(|| {
+                CgroupError::delegation("agent cgroup attempt sequence exhausted")
+            })?;
+            (slot.path.clone(), slot.last_attempt)
         };
         let key = sanitize_component(attempt);
-        let sequence = {
-            let mut counters = self.next_attempt.lock();
-            let counter = counters.entry((name, key.clone())).or_insert(0);
-            *counter += 1;
-            *counter
-        };
         let name = format!("{key}-attempt-{sequence}");
         let path = agent_path.join(&name);
         std::fs::create_dir(&path).map_err(|error| CgroupError::io(&path, error))?;
@@ -496,6 +521,18 @@ impl LinuxAttempt {
             let path = self.path.join(name);
             if let Ok(text) = std::fs::read_to_string(&path) {
                 usage.insert(name, text);
+            }
+        }
+        // Isolated template diagnostics only. Read after reclamation, before
+        // removing the cgroup. Faults include first-touch and file-backed pages.
+        static COW_COUNTERS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *COW_COUNTERS.get_or_init(|| std::env::var("AIOS_NN_COW_COUNTERS").as_deref() == Ok("1"))
+        {
+            if let Ok(raw) = std::fs::read_to_string(self.path.join("memory.stat")) {
+                let faults = fault_counters(&raw);
+                if !faults.is_empty() {
+                    usage.insert("memory.stat", faults);
+                }
             }
         }
         usage

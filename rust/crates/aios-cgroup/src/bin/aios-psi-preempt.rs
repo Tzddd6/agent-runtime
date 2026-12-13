@@ -4,7 +4,7 @@
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use aios_cgroup::{CgroupQosPair, PsiTriggerWatcher};
     use aios_proto::{AgentQosHook, CpuWeightPolicy, PsiTriggerConfig};
-    use std::io::{self, Write};
+    use std::io::{self, Read, Write};
     use std::path::Path;
     use std::sync::Arc;
     use std::time::Duration;
@@ -39,7 +39,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         policy.interactive_weight, policy.background_weight
     );
     io::stdout().flush()?;
-    io::copy(&mut io::stdin().lock(), &mut io::sink())?;
+    let mut stdin = io::stdin().lock();
+    let mut buf = [0; 256];
+    loop {
+        let count = stdin.read(&mut buf)?;
+        if count == 0 {
+            break;
+        }
+        for &event in &buf[..count] {
+            watcher.note_urgent(event);
+        }
+    }
     let stats = watcher.stop();
     let mut report = serde_json::to_value(&stats)?;
     report["psi_freeze_ack_timeouts"] = pair.freeze_ack_timeouts().into();

@@ -267,6 +267,11 @@ pub fn serve_stdio() -> io::Result<()> {
 pub fn serve_stdio_with_sandbox(sandbox: Option<&aios_proto::SandboxReport>) -> io::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
+    // StdinLock already implements BufRead. Avoid a second buffer for each
+    // cold worker and write complete, newline-delimited replies directly.
+    if crate::prewarm_enabled() {
+        return serve_with_sandbox(&mut stdin.lock(), &mut stdout.lock(), sandbox);
+    }
     let mut reader = BufReader::new(stdin.lock());
     let mut writer = BufWriter::new(stdout.lock());
     serve_with_sandbox(&mut reader, &mut writer, sandbox)
@@ -300,6 +305,17 @@ pub fn serve_unix_with_sandbox(
 
 #[cfg(target_os = "linux")]
 pub(crate) fn warm_resident() -> io::Result<()> {
+    if crate::prewarm_enabled() {
+        // Only constant, trusted requests run in the pre-fork template.
+        let response = handle_frame(
+            br#"{"op":"exec","operation":"text.stats","params":{"text":"bounded preflight"}}"#,
+            None,
+        );
+        if !matches!(response,Step::Continue(ref payload) if serde_json::from_slice::<ResidentResponse>(payload)?.ok)
+        {
+            return Err(io::Error::other("Text worker prewarm failed"));
+        }
+    }
     match handle_frame(
         br#"{"op":"exec","operation":"math.calculate","params":{"expression":"2+2"}}"#,
         None,

@@ -344,6 +344,8 @@ mod linux {
                         state,
                         fallback,
                         pending: std::array::from_fn(|_| None),
+                        free: u32::MAX,
+                        fast: aios_storage::optimization_enabled("B6"),
                     };
                     if let Err(err) = sockets.serve() {
                         eprintln!("aios-web acceptor {shard} stopped: {err}");
@@ -376,7 +378,11 @@ mod linux {
         state: Arc<HttpState>,
         fallback: Sender<Incoming>,
         pending: [Option<Connection>; PENDING_CAPACITY],
+        free: u32,
+        fast: bool,
     }
+
+    const _: () = assert!(PENDING_CAPACITY == u32::BITS as usize);
 
     impl AcceptLoop {
         fn serve(&mut self) -> Result<()> {
@@ -397,6 +403,7 @@ mod linux {
                     } else {
                         let index = (token - FIRST_SLOT) as usize;
                         if let Some(connection) = self.pending[index].take() {
+                            self.free |= 1 << index;
                             self.drive(connection, index, true)?;
                         }
                     }
@@ -434,7 +441,12 @@ mod linux {
                     },
                     response: None,
                 };
-                if let Some(index) = self.pending.iter().position(Option::is_none) {
+                let available = if self.fast {
+                    (self.free != 0).then(|| self.free.trailing_zeros() as usize)
+                } else {
+                    self.pending.iter().position(Option::is_none)
+                };
+                if let Some(index) = available {
                     self.drive(connection, index, false)?;
                 } else {
                     let _ = self.fallback.blocking_send(connection.input);
@@ -449,7 +461,7 @@ mod linux {
             slot: usize,
             registered: bool,
         ) -> Result<()> {
-            match connection.advance(&self.state) {
+            match connection.advance(&self.state, self.fast) {
                 Disposition::Done => {}
                 Disposition::Fallback => {
                     if registered {
@@ -464,6 +476,7 @@ mod linux {
                     } else {
                         epoll::add(&self.port, &connection.input.stream, tag, interest)?;
                     }
+                    self.free &= !(1 << slot);
                     self.pending[slot] = Some(connection);
                 }
             }
@@ -489,7 +502,7 @@ mod linux {
     }
 
     impl Connection {
-        fn advance(&mut self, state: &HttpState) -> Disposition {
+        fn advance(&mut self, state: &HttpState, fast: bool) -> Disposition {
             let mut stream = &self.input.stream;
             if self.response.is_none() {
                 match stream.read(&mut self.input.prefix) {
@@ -506,14 +519,46 @@ mod linux {
                 let Some(route) = status_request(request, &state.port_text) else {
                     return Disposition::Fallback;
                 };
-                let snapshot = state.snapshots.load_full();
-                if snapshot.fast.response(route).is_none() {
-                    return Disposition::Fallback;
-                }
-                self.response = Some(ResponseWrite {
-                    snapshot,
-                    route,
-                    written: 0,
+                self.response = Some(if fast {
+                    // No Arc refcount traffic when the common one-write response
+                    // completes immediately. A partial write pins the exact same
+                    // frame, even if a refresh occurs before the EPOLLOUT event.
+                    let guard = state.snapshots.load();
+                    let Some(response) = guard.fast.response(route) else {
+                        return Disposition::Fallback;
+                    };
+                    let written = match stream.write(response) {
+                        Ok(n) if n == response.len() => {
+                            let _ = stream.shutdown(Shutdown::Write);
+                            return Disposition::Done;
+                        }
+                        Ok(0) => return Disposition::Done,
+                        Ok(n) => n,
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            0
+                        }
+                        Err(_) => return Disposition::Done,
+                    };
+                    ResponseWrite {
+                        snapshot: arc_swap::Guard::into_inner(guard),
+                        route,
+                        written,
+                    }
+                } else {
+                    let snapshot = state.snapshots.load_full();
+                    if snapshot.fast.response(route).is_none() {
+                        return Disposition::Fallback;
+                    }
+                    ResponseWrite {
+                        snapshot,
+                        route,
+                        written: 0,
+                    }
                 });
             }
             let Some(write) = &mut self.response else {

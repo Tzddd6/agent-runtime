@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Priority 4 verification: Round-2 & delivery WAL 3-point crash and resume on real aiosd."""
+"""Priority 4 verification: Round-2 & delivery WAL 6-point injected interruption and resume on real aiosd."""
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
+import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
@@ -15,7 +17,11 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "nn"))
+from publication_watch import PublicationWatch, publication_counts
 
 PRICING_BUGGY_VALID_AST = """def line_total_cents(unit_cents, quantity, discount_pct):
     if unit_cents < 0 or quantity < 0 or discount_pct < 0 or discount_pct > 100:
@@ -127,6 +133,7 @@ def start_aiosd(
     py_bin: Path,
     data_dir: Path,
     cgroup_root: Path,
+    nn_oneshot: bool = False,
     fault_point: str | None = None,
     fault_dir: Path | None = None,
 ):
@@ -141,8 +148,16 @@ def start_aiosd(
         "AIOS_WORKER_BIN": str(worker_bin),
         "AIOS_MODEL_SERVICE_BIN": str(model_bin),
     }
+    if os.environ.get("AIOS_NN_DISABLE"):
+        env["AIOS_NN_DISABLE"] = os.environ["AIOS_NN_DISABLE"]
     if os.environ.get("AIOS_PROJECT_ZIP_ALLOW_LANDLOCK_ENOSYS") == "1":
         env["AIOS_PROJECT_ZIP_ALLOW_LANDLOCK_ENOSYS"] = "1"
+    if nn_oneshot:
+        import sysconfig
+        if py_bin.resolve() != Path(sys.executable).resolve():
+            raise ValueError("NN recovery requires the running interpreter")
+        library = Path(sys.base_prefix) / "lib" / sysconfig.get_config_var("LDLIBRARY")
+        env.update(AIOS_NN_ONESHOT="both", AIOS_NN_LIBPYTHON=str(library.resolve(strict=True)))
     if fault_point:
         env["AIOS_TEST_FAULT_POINT"] = fault_point
     if fault_dir:
@@ -184,14 +199,20 @@ def stop_proc(proc):
         proc.wait()
 
 
-def verify_point(point: str, args) -> dict:
+def verify_point(point: str, args, evidence: dict | None = None) -> dict:
+    if evidence is None:
+        evidence = {}
     mock = MockTwoRoundServer()
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, ExitStack() as watches:
             td_path = Path(td)
             data_dir = td_path / "data"
             data_dir.mkdir(parents=True, exist_ok=True)
             fault_dir = td_path / "faults"
+
+            jobs = data_dir / "jobs"
+            jobs.mkdir()
+            watch = watches.enter_context(PublicationWatch(jobs))
 
             # Phase 1: submit and trigger fault injection
             proc, port, csrf = start_aiosd(
@@ -202,6 +223,7 @@ def verify_point(point: str, args) -> dict:
                 py_bin=args.python,
                 data_dir=data_dir,
                 cgroup_root=args.cgroup_root,
+                nn_oneshot=args.nn_oneshot,
                 fault_point=point,
                 fault_dir=fault_dir,
             )
@@ -227,14 +249,34 @@ def verify_point(point: str, args) -> dict:
                 }, csrf=csrf)
                 assert st == 200, sub
                 jid = sub["id"]
+                evidence["job_id"] = jid
                 interrupted = wait_job(port, jid)
                 assert interrupted["status"] == "interrupted", f"{point} did not interrupt: {interrupted}"
-                delivery_exists_before_resume = (data_dir / "jobs" / f"{jid}_delivery.zip").is_file()
-                assert not delivery_exists_before_resume, f"{point}: ZIP should not exist before publish"
+                delivery = data_dir / "jobs" / f"{jid}_delivery.zip"
+                delivery_exists_before_resume = delivery.is_file()
+                published = point in {"after_publish_zip", "before_final_state"}
+                assert delivery_exists_before_resume == published, f"{point}: wrong ZIP publication state"
+                if published:
+                    before_sha = hashlib.sha256(delivery.read_bytes()).hexdigest()
+                    before_stat = delivery.stat()
+                    assert http_json(port, "GET", f"/api/jobs/{jid}/download")[0] == 409
+                if point in {"after_publication_intent", "after_publish_zip", "before_final_state"}:
+                    ledger = json.loads((data_dir / "jobs" / f"{jid}_round_two.wal").read_bytes())
+                    assert ledger["phase"] == "publication_ready"
+                    assert ledger["artifact"]["zip_unpacked_test_passed"] is True
+                    assert ledger["artifact"]["zip_worker_reclaimed"] is True
+                    if published:
+                        assert ledger["artifact"]["zip_sha256"] == before_sha
                 calls_at_interrupt = mock.calls
                 assert calls_at_interrupt == 2, f"{point}: expected 2 model calls before fault, got {calls_at_interrupt}"
             finally:
                 stop_proc(proc)
+                before = evidence["before_restart_publication"] = watch.snapshot()
+
+            counts, mutations = publication_counts(before)
+            assert not before["watch_loss"] and not mutations, before
+            assert counts == ({jid: 1} if published else {}), before
+            assert set(before["files"]) == ({jid} if published else set()), before
 
             # Phase 2: clean restart without fault, resume interrupted job
             proc2, port2, csrf2 = start_aiosd(
@@ -245,6 +287,7 @@ def verify_point(point: str, args) -> dict:
                 py_bin=args.python,
                 data_dir=data_dir,
                 cgroup_root=args.cgroup_root,
+                nn_oneshot=args.nn_oneshot,
             )
             try:
                 st, save_res2 = http_json(port2, "POST", "/api/model-profiles/save", {
@@ -273,13 +316,32 @@ def verify_point(point: str, args) -> dict:
                 assert final["model_calls"] == 2
                 assert mock.calls == 2, f"{point}: REPLAY LEAK! mock calls={mock.calls}"
                 assert final["wal_recovery"]["resumed"] is True
-                assert final["wal_recovery"]["zip_publish_count"] == 1
+                assert final["wal_recovery"]["zip_publish_count"] == (0 if published else 1)
+                action = final["wal_recovery"].get("zip_publication")
+                if action is not None:  # legacy baselines only have zip_publish_count
+                    assert action == ("reused" if published else "created"), action
+                if published:
+                    assert "publish_delivery" in final["wal_recovery"]["reused_nodes"]
+                    after_stat = delivery.stat()
+                    assert (before_stat.st_ino, before_stat.st_mtime_ns) == (after_stat.st_ino, after_stat.st_mtime_ns)
+                    assert hashlib.sha256(delivery.read_bytes()).hexdigest() == before_sha
                 assert "patch_round_2" in final["wal_recovery"]["reused_nodes"]
-                if point in ("after_verify_round_2", "before_publish_zip"):
+                if point != "after_patch_round_2":
                     assert "verify_round_2" in final["wal_recovery"]["reused_nodes"]
 
                 st, zbytes = http_json(port2, "GET", f"/api/jobs/{jid}/download")
                 assert st == 200 and isinstance(zbytes, (bytes, bytearray))
+                zip_sha = hashlib.sha256(zbytes).hexdigest()
+                assert zip_sha == final["engineering"]["artifact"]["zip_sha256"]
+                if args.nn_oneshot:
+                    archive = final["engineering"]["artifact"]
+                    assert archive["zip_worker_spawn"] == "ZygoteOneShot"
+                    assert archive["zip_executor"] == {"pid": 1, "ppid": 0}
+                    assert archive["zip_worker_reclaimed"] is True
+                    evidence["zip_worker_spawn"] = archive["zip_worker_spawn"]
+                    evidence["zip_executor"] = archive["zip_executor"]
+                assert zip_sha == hashlib.sha256(delivery.read_bytes()).hexdigest()
+                assert len(list((data_dir / "jobs").glob(f"{jid}*_delivery.zip"))) == 1
                 with tempfile.TemporaryDirectory() as udir:
                     with zipfile.ZipFile(io.BytesIO(zbytes), "r") as zf:
                         zf.extractall(udir)
@@ -289,6 +351,16 @@ def verify_point(point: str, args) -> dict:
                         capture_output=True, text=True, timeout=15,
                     )
                     assert up.returncode == 0, up.stderr
+                # Close writers before sampling the whole two-process history.
+                stop_proc(proc2)
+                after = evidence["after_restart_publication"] = watch.snapshot()
+                counts, mutations = publication_counts(after)
+                assert not after["watch_loss"] and not mutations, after
+                assert dict(counts) == {jid: 1} and set(after["files"]) == {jid}, after
+                assert after["files"][jid]["sha256"] == zip_sha
+                if published:
+                    assert before["files"] == after["files"], "published ZIP replaced on resume"
+                assert mock.calls == calls_at_interrupt
                 return {
                     "fault_point": point,
                     "job_id": jid,
@@ -297,13 +369,23 @@ def verify_point(point: str, args) -> dict:
                     "reported_model_calls": final["model_calls"],
                     "zip_publish_count": final["wal_recovery"]["zip_publish_count"],
                     "reused_nodes": final["wal_recovery"]["reused_nodes"],
+                    "unique_publications": counts[jid],
+                    **evidence,
+                    "runtime_publication_action": action,
+                    "zip_sha256": zip_sha,
+                    "previous_zip_sha256": before_sha if published else None,
+                    "previous_inode": before_stat.st_ino if published else None,
+                    "final_inode": delivery.stat().st_ino,
                     "delivery_exists_before_resume": delivery_exists_before_resume,
                     "unpacked_unittest_ok": True,
                     "zip_bytes": len(zbytes),
                     "passed": True,
                 }
             finally:
-                stop_proc(proc2)
+                if proc2.poll() is None:
+                    stop_proc(proc2)
+                if "after_restart_publication" not in evidence:
+                    evidence["after_restart_publication"] = watch.snapshot()
     finally:
         mock.close()
 
@@ -317,11 +399,23 @@ def main() -> int:
     parser.add_argument("--python", type=Path, default=Path(sys.executable))
     parser.add_argument("--cgroup-root", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--nn-oneshot", action="store_true", help="Exercise both NN one-shot templates")
     args = parser.parse_args()
 
+    if not __debug__:
+        parser.error("verification requires enabled Python assertions")
     results = []
-    for point in ("after_patch_round_2", "after_verify_round_2", "before_publish_zip"):
-        results.append(verify_point(point, args))
+    for point in (
+        "after_patch_round_2", "after_verify_round_2", "before_publish_zip",
+        "after_publication_intent", "after_publish_zip", "before_final_state",
+    ):
+        evidence = {}
+        try:
+            results.append(verify_point(point, args, evidence))
+        except Exception as exc:
+            traceback.print_exc()
+            results.append({"fault_point": point, "passed": False, **evidence,
+                            "error": f"{type(exc).__name__}: {exc}"})
 
     report = {
         "schema": "aios.r64_opt.wal_crash_recovery.v1",
@@ -330,8 +424,9 @@ def main() -> int:
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print("WAL_CRASH_RECOVERY_OK:", json.dumps(report, ensure_ascii=False))
-    return 0
+    label = "OK" if report["passed"] else "FAILED"
+    print(f"WAL_CRASH_RECOVERY_{label}:", json.dumps(report, ensure_ascii=False))
+    return 0 if report["passed"] else 1
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.client
 import io
 import json
@@ -208,12 +209,21 @@ def main() -> int:
 
             st_zip, zip_bytes = http_json(port, "GET", f"/api/jobs/{jid}/download")
             assert st_zip == 200 and isinstance(zip_bytes, bytes)
+            receipt = job["engineering"]["artifact"]
+            assert receipt["zip_sha256"] == hashlib.sha256(zip_bytes).hexdigest()
+            assert receipt["readback_verified"] is True
+            assert receipt["zip_unpacked_test_passed"] is True
+            assert receipt["zip_worker_reclaimed"] is True
             with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
                 assert "execution_evidence.json" in zf.namelist()
                 ev = json.loads(zf.read("execution_evidence.json").decode("utf-8"))
                 assert ev["schema_version"] == 1
                 assert ev["verified_source_sha256"] == ev["candidate_sha256"]
-                assert ev["deadline_met"] is True
+                # The ZIP precedes its own independent recheck and durable
+                # publication. The final value is asserted on the job above.
+                assert ev["deadline_met"] is None
+                assert ev["deadline_scope"] == "pending_publication"
+                assert ev["workflow_deadline_met"] is True
                 assert ev["strategy"] == "critical_path"
 
             st_sse1, frames1 = fetch_sse(port, f"/api/jobs/{jid}/events")
@@ -250,6 +260,9 @@ def main() -> int:
                 "execution_evidence": {
                     "present": True,
                     "schema_version": ev["schema_version"],
+                    "workflow_deadline_met": ev["workflow_deadline_met"],
+                    "deadline_scope": ev["deadline_scope"],
+                    "receipt_zip_sha256": receipt["zip_sha256"],
                     "verified_source_sha256": ev["verified_source_sha256"],
                 },
                 "sse_resume": {

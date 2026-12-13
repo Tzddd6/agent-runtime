@@ -5,9 +5,10 @@
 use aios_proto::{sha256_hex, MemfdContextHandle};
 use std::fs::{File, Metadata, OpenOptions, Permissions};
 use std::io::{self, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::ptr::{self, NonNull};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_CONTEXT_BYTES: usize = 16 * 1024 * 1024;
@@ -19,6 +20,7 @@ pub struct SharedArena {
     mapped: NonNull<u8>,
     len: usize,
     handle: MemfdContextHandle,
+    frame: OnceLock<Vec<u8>>,
 }
 
 // The mapping is read-only and its backing file is either sealed or an
@@ -41,11 +43,32 @@ impl SharedArena {
             }
             Err(error) => return Err(error),
         };
-        let sha256 = sha256_hex(bytes);
-        let handle = MemfdContextHandle {
+        Self::map(
+            file,
+            Self::local_handle(owner, bytes.len(), sealed, sha256_hex(bytes)),
+        )
+    }
+
+    /// Stage directly into a memfd. A store can fall back to its in-memory
+    /// representation when this optional transport isn't available.
+    pub(crate) fn stage(owner: &str, bytes: &[u8]) -> io::Result<Self> {
+        validate_len(bytes.len() as u64)?;
+        let file = sealed_file(bytes)?;
+        let handle = Self::local_handle(owner, bytes.len(), true, String::new());
+        let mut arena = Self::map(file, handle)?;
+        // Hash the actual read-only mapping once, after checking inode and seals.
+        // Keep the handle private until both fields are finalized.
+        let digest = sha256_hex(arena.as_bytes());
+        arena.handle.ctx_id = format!("ctx_{digest}");
+        arena.handle.sha256 = digest;
+        Ok(arena)
+    }
+
+    fn local_handle(owner: &str, len: usize, sealed: bool, sha256: String) -> MemfdContextHandle {
+        MemfdContextHandle {
             ctx_id: format!("ctx_{sha256}"),
             sha256,
-            byte_len: bytes.len() as u64,
+            byte_len: len as u64,
             sealed,
             owner_agent: owner.to_owned(),
             fd_passing_supported: sealed,
@@ -53,8 +76,7 @@ impl SharedArena {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs_f64(),
-        };
-        Self::map(file, handle)
+        }
     }
 
     /// Adopt a peer's descriptor only when the kernel proves it is immutable.
@@ -80,6 +102,37 @@ impl SharedArena {
         // SAFETY: map established this readable region, and Drop unmaps it
         // only after all borrows of self have ended.
         unsafe { std::slice::from_raw_parts(self.mapped.as_ptr(), self.len) }
+    }
+
+    /// The handle is immutable. Share a single length-prefixed encoding across
+    /// authorized sends, but always check the caller's frame limit.
+    pub fn sealed_offer(&self, limit: usize) -> io::Result<(BorrowedFd<'_>, &[u8])> {
+        if !self.handle.sealed {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Unsealed context",
+            ));
+        }
+        if self.frame.get().is_none() {
+            let mut bytes = vec![0; 4];
+            serde_json::to_writer(&mut bytes, &self.handle)?;
+            let len =
+                u32::try_from(bytes.len() - 4).map_err(|_| invalid("Oversize context handle"))?;
+            if len as usize > limit {
+                return Err(invalid("Oversize context handle"));
+            }
+            bytes[..4].copy_from_slice(&len.to_be_bytes());
+            // A concurrent first sender may already have installed identical bytes.
+            let _ = self.frame.set(bytes);
+        }
+        let bytes = self
+            .frame
+            .get()
+            .ok_or_else(|| invalid("Missing context handle"))?;
+        if bytes.len() - 4 > limit {
+            return Err(invalid("Oversize context handle"));
+        }
+        Ok((self.file.as_fd(), bytes))
     }
 
     pub fn try_clone_fd(&self) -> io::Result<OwnedFd> {
@@ -117,6 +170,7 @@ impl SharedArena {
             mapped,
             len,
             handle,
+            frame: OnceLock::new(),
         })
     }
 }
@@ -215,6 +269,23 @@ fn invalid(message: &'static str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_offer_reuses_the_sealed_descriptor_and_identical_frame() {
+        let arena = SharedArena::new("reader", b"sample").unwrap();
+        if !arena.handle().sealed {
+            assert!(arena.sealed_offer(4096).is_err());
+            return;
+        }
+        assert!(arena.sealed_offer(1).is_err());
+        let (fd, encoded) = arena.sealed_offer(4096).unwrap();
+        let (again, second) = arena.sealed_offer(4096).unwrap();
+        assert_eq!(fd.as_raw_fd(), again.as_raw_fd());
+        assert!(std::ptr::eq(encoded, second));
+        assert_eq!(encoded[4..], serde_json::to_vec(arena.handle()).unwrap());
+        assert_eq!(encoded[..4], ((encoded.len() - 4) as u32).to_be_bytes());
+        assert!(arena.sealed_offer(1).is_err());
+    }
 
     #[test]
     fn sealed_fd_round_trip_validates_size_and_hash() {

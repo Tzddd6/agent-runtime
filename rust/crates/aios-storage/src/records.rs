@@ -37,6 +37,11 @@ pub(crate) fn reject_link(path: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn read_json(path: &Path, limit: usize) -> io::Result<Value> {
+    let bytes = read_record_bytes(path, limit)?;
+    serde_json::from_slice(&bytes).map_err(|e| invalid(e.to_string()))
+}
+
+pub(crate) fn read_record_bytes(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(invalid("A regular record file is required"));
     }
@@ -47,7 +52,7 @@ pub(crate) fn read_json(path: &Path, limit: usize) -> io::Result<Value> {
     if bytes.len() > limit {
         return Err(invalid("Stored record exceeds size limit"));
     }
-    serde_json::from_slice(&bytes).map_err(|e| invalid(e.to_string()))
+    Ok(bytes)
 }
 
 pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {

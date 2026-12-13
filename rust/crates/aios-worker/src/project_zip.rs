@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use crate::tools::{invalid, ToolError};
 
 pub(crate) const PYTHON_ENV: &str = "AIOS_ZIP_VERIFY_PYTHON";
-const ARCHIVE_NAME: &str = ".delivery.zip";
+pub(crate) const ARCHIVE_NAME: &str = ".delivery.zip";
 const MAX_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The archive is copied by the trusted process service. Ticket parameters
@@ -85,7 +85,7 @@ pub(crate) fn verify(interpreter: &Path) -> Result<Value, ToolError> {
 // extractall: validate entry types and paths and bound expanded data first.
 // Executes tests in-process inside this already-isolated `-I -S -B` Python
 // worker to eliminate a redundant second interpreter cold start.
-const PYTHON_VERIFY: &str = r#"
+pub(crate) const PYTHON_VERIFY: &str = r#"
 import os
 from pathlib import Path
 import runpy

@@ -32,6 +32,35 @@ pub const EXIT_OPERATION_FAILED: i32 = 1;
 /// no parameter content can leak into a log or receipt.
 pub const FAILURE_MESSAGE: &str = "Isolated operation failed";
 
+/// Test-only one-shot behaviour overrides. Normal launches leave this unset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OneShotProbe {
+    Ping,
+    Fail,
+    Hang,
+    /// Stall before readiness so tests can kill the zygote mid-launch.
+    HangBeforeReady,
+}
+
+/// Experimental Python zygote template configuration.
+///
+/// This is opt-in only. The default executor
+/// configuration leaves it unset and keeps the cold launch path unchanged.
+#[derive(Debug, Clone)]
+pub struct OneShotZygoteConfig {
+    /// Trusted shared library exporting the CPython C API.
+    pub library: PathBuf,
+    /// Trusted Python executable used to retain its virtual-environment path.
+    pub executable: PathBuf,
+    /// Trusted project root containing `aios/tool/worker.py`.
+    pub project: PathBuf,
+    /// Use a dedicated template for isolated archive verification.
+    pub zip: bool,
+    /// Use a separate template for Python fixture evaluation.
+    pub judge: bool,
+}
+
 /// Configuration of a one-shot worker invocation.
 #[derive(Debug, Clone)]
 pub struct OneShotConfig {
@@ -64,6 +93,15 @@ impl OneShotConfig {
 /// Run one one-shot worker invocation, returning the process exit code.
 #[must_use]
 pub fn run(config: &OneShotConfig) -> i32 {
+    run_with_verifier(config, verify_delivery)
+}
+
+/// Cold and preloaded ZIP attempts share the gate, ticket validation, unlink
+/// order, error handling and bounded private result writer.
+pub(crate) fn run_with_verifier(
+    config: &OneShotConfig,
+    verifier: impl FnOnce(&OneShotConfig) -> Result<Value, tools::ToolError>,
+) -> i32 {
     if !wait_for_go_gate() {
         return EXIT_GATE_CLOSED;
     }
@@ -149,7 +187,7 @@ pub fn run(config: &OneShotConfig) -> i32 {
     }
 
     let outcome = if verify_zip {
-        verify_delivery(config)
+        verifier(config)
     } else {
         tools::execute(ticket.operation, &ticket.parameters)
     };
@@ -184,6 +222,16 @@ fn verify_delivery(config: &OneShotConfig) -> Result<Value, tools::ToolError> {
     let Some(policy) = config.zip_sandbox_policy.as_ref() else {
         return crate::project_zip::verify(&interpreter);
     };
+    let (interpreter, report) = apply_zip_policy(policy, &interpreter)?;
+    let mut result = crate::project_zip::verify(&interpreter)?;
+    result["sandbox"] = json!(report);
+    Ok(result)
+}
+
+pub(crate) fn apply_zip_policy(
+    policy: &SandboxPolicy,
+    interpreter: &Path,
+) -> Result<(PathBuf, SandboxReport), tools::ToolError> {
     let workspace = std::env::current_dir()
         .map_err(|error| tools::invalid(format!("resolve trusted ZIP workspace: {error}")))?;
     let interpreter = interpreter
@@ -191,9 +239,7 @@ fn verify_delivery(config: &OneShotConfig) -> Result<Value, tools::ToolError> {
         .map_err(|error| tools::invalid(format!("resolve trusted ZIP interpreter: {error}")))?;
     let report = aios_cgroup::apply_zip_sandbox(policy, &workspace, &interpreter)
         .map_err(|error| tools::invalid(format!("required ZIP sandbox failed: {error}")))?;
-    let mut result = crate::project_zip::verify(&interpreter)?;
-    result["sandbox"] = json!(report);
-    Ok(result)
+    Ok((interpreter, report))
 }
 
 /// Block until the parent writes the Go byte; `true` only for a single `G`.

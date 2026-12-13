@@ -151,10 +151,12 @@ def _worker_events(workers, timeout=25):
         return results
 
 
-def measure(consumers, payload_bytes, worker_binary, *, sealed=True):
+def measure(consumers, payload_bytes, worker_binary, *, sealed=True, observe=None):
     from _aios_native import NativeContextStore
 
     body = Random(42).randbytes(payload_bytes)
+    if observe is not None:
+        observe("input")
     expected = sha256(body).hexdigest()
     readers = [f"reader-{index:02}" for index in range(consumers)]
     peer = os.getpid(), os.getuid(), os.getgid()
@@ -164,6 +166,8 @@ def measure(consumers, payload_bytes, worker_binary, *, sealed=True):
     ) as unix_directory:
         store = NativeContextStore(Path(directory), 16 * 2**20, 64, True)
         context_id = store.put("publisher", body, readers, [])
+        if observe is not None:
+            observe("put")
         try:
             if sealed:
                 store.share(context_id, "unauthorized")
@@ -174,7 +178,11 @@ def measure(consumers, payload_bytes, worker_binary, *, sealed=True):
         else:
             raise RuntimeError("Context publication allowed an unauthorized recipient")
         retained = store.share(context_id, readers[0]) if sealed else None
+        if observe is not None:
+            observe("share")
         del body
+        if observe is not None:
+            observe("release")
         sockets = [Path(unix_directory) / f"r{index}.sock" for index in range(consumers)]
         try:
             started = time.perf_counter_ns()
@@ -217,6 +225,8 @@ def measure(consumers, payload_bytes, worker_binary, *, sealed=True):
                 if not sealed and row.get("received_payload_bytes") != payload_bytes:
                     raise RuntimeError("By-value consumer did not account for payload copying")
             pss = tree_pss([process_cgroup("self")])
+            if observe is not None:
+                observe("verified")
             if retained is not None and not retained.sealed:
                 raise RuntimeError("Publisher lost its sealed reference")
             for worker in workers:

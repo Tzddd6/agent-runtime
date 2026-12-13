@@ -7,8 +7,15 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import io
 import json
+import os
+import selectors
+import signal
+import subprocess
 import sys
+import time
+import unittest
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -584,7 +591,27 @@ def _run_suite(namespace: Dict[str, Any], cases: List[Tuple[str, Tuple, Any]]) -
     }
 
 
-def _run_unittest_file_in_subprocess(workspace_dir: Path, test_rel_path: str, timeout: float = 5.0) -> Dict[str, Any]:
+_UNITTEST_RUNNER = (
+    "import json, sys, unittest\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "loader = unittest.TestLoader()\n"
+    "suite = loader.discover(start_dir=sys.argv[1], pattern=sys.argv[2])\n"
+    "stream = unittest.runner._WritelnDecorator(sys.stderr)\n"
+    "runner = unittest.TextTestRunner(stream=stream, verbosity=2)\n"
+    "res = runner.run(suite)\n"
+    "payload = {\n"
+    "    'tests_run': res.testsRun,\n"
+    "    'skipped': len(res.skipped),\n"
+    "    'failures': len(res.failures),\n"
+    "    'errors': len(res.errors),\n"
+    "    'failure_details': [f'{t}: {msg}' for t, msg in (res.failures + res.errors)],\n"
+    "}\n"
+    "print('__UNITTEST_JSON__:' + json.dumps(payload))\n"
+)
+
+
+def _run_unittest_file_in_subprocess(workspace_dir: Path, test_rel_path: str, timeout: float = 5.0,
+                                      stats: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """
     Guardrail #3 & #4: Run `unittest` against real on-disk `.py` files inside an isolated child process.
     Strictly requires:
@@ -594,23 +621,6 @@ def _run_unittest_file_in_subprocess(workspace_dir: Path, test_rel_path: str, ti
     - `errors == 0`
     - `timed_out == False`
     """
-    runner_code = (
-        "import json, sys, unittest\n"
-        "sys.path.insert(0, sys.argv[1])\n"
-        "loader = unittest.TestLoader()\n"
-        "suite = loader.discover(start_dir=sys.argv[1], pattern=sys.argv[2])\n"
-        "stream = unittest.runner._WritelnDecorator(sys.stderr)\n"
-        "runner = unittest.TextTestRunner(stream=stream, verbosity=2)\n"
-        "res = runner.run(suite)\n"
-        "payload = {\n"
-        "    'tests_run': res.testsRun,\n"
-        "    'skipped': len(res.skipped),\n"
-        "    'failures': len(res.failures),\n"
-        "    'errors': len(res.errors),\n"
-        "    'failure_details': [f'{t}: {msg}' for t, msg in (res.failures + res.errors)],\n"
-        "}\n"
-        "print('__UNITTEST_JSON__:' + json.dumps(payload))\n"
-    )
     import os
     from pathlib import Path
     import subprocess
@@ -623,9 +633,10 @@ def _run_unittest_file_in_subprocess(workspace_dir: Path, test_rel_path: str, ti
         env["SystemRoot"] = os.environ["SystemRoot"]
 
     timed_out = False
+    children_before = _children_cpu_ns()
     try:
         completed = subprocess.run(
-            [sys.executable, "-S", "-B", "-X", "utf8", "-c", runner_code, start_dir, pattern],
+            [sys.executable, "-S", "-B", "-X", "utf8", "-c", _UNITTEST_RUNNER, start_dir, pattern],
             cwd=str(workspace_dir),
             env=env,
             capture_output=True,
@@ -642,6 +653,23 @@ def _run_unittest_file_in_subprocess(workspace_dir: Path, test_rel_path: str, ti
         stderr = (exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or ""))
         exit_code = -1
 
+    result = _unittest_outcome(stdout, stderr, exit_code, timed_out)
+    if stats is not None:
+        stats.setdefault("suite_us", []).append((_children_cpu_ns() - children_before) / 1000.0)
+    return result
+
+
+def _children_cpu_ns() -> int:
+    try:
+        import resource
+        usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return int((usage.ru_utime + usage.ru_stime) * 1_000_000_000)
+    except ImportError:
+        times = os.times()
+        return int((times.user + times.system) * 1_000_000_000)
+
+
+def _unittest_outcome(stdout: str, stderr: str, exit_code: int, timed_out: bool) -> Dict[str, Any]:
     parsed_metrics = {"tests_run": 0, "skipped": 0, "failures": 0, "errors": 1 if timed_out else 0, "failure_details": []}
     for line in stdout.splitlines():
         if line.startswith("__UNITTEST_JSON__:"):
@@ -681,6 +709,294 @@ def _run_unittest_file_in_subprocess(workspace_dir: Path, test_rel_path: str, ti
     }
 
 
+# The evaluator imports only trusted stdlib code and trusted fixtures before
+# forking. Candidate code and each suite are loaded after fork, in separate,
+# single-use processes with fresh exec globals. The evaluator itself never
+# executes candidate code.
+_REPLY_LIMIT = 4 * 1024 * 1024
+
+
+class _PairedJudgeTimeout(Exception):
+    pass
+
+
+def _fork_one_suite(workspace: Path, name: str, runner: Any, timeout: float,
+                    close_fds: Tuple[int, ...] = ()) -> Tuple[int, int, float]:
+    """Fork one suite and return its PID, receipt-read FD, and parent fork CPU."""
+    read_fd, write_fd = os.pipe()
+    fork_start = time.process_time_ns()
+    try:
+        pid = os.fork()
+    except BaseException:
+        os.close(read_fd)
+        os.close(write_fd)
+        raise
+    fork_us = (time.process_time_ns() - fork_start) / 1000.0
+    if pid == 0:
+        try:
+            os.close(read_fd)
+            for fd in close_fds:
+                os.close(fd)
+            null_fd = os.open(os.devnull, os.O_RDWR)
+            try:
+                os.dup2(null_fd, 1)
+                os.dup2(null_fd, 2)
+            finally:
+                if null_fd > 2:
+                    os.close(null_fd)
+            signal.signal(signal.SIGALRM, signal.SIG_DFL)
+            signal.setitimer(signal.ITIMER_REAL, timeout)
+            sys.stdout = io.StringIO()
+            sys.stderr = io.StringIO()
+            sys.__stdout__ = sys.stdout
+            sys.__stderr__ = sys.stderr
+            os.chdir(workspace)
+            sys.path.insert(0, os.getcwd())
+            sys.argv = ["-c", os.path.join(os.getcwd(), "tests"), name]
+            try:
+                exec(runner, {"__name__": "__main__"})
+                payload = [name, os.getpid(), sys.stdout.getvalue(), sys.stderr.getvalue()]
+            except BaseException:
+                payload = [name, os.getpid(), "", "", 1]
+            receipt = json.dumps(payload).encode("utf-8") + b"\n"
+            view = memoryview(receipt)
+            while view:
+                written = os.write(write_fd, view)
+                view = view[written:]
+            os.close(write_fd)
+        except BaseException:
+            os._exit(1)
+        os._exit(0)
+    os.close(write_fd)
+    return pid, read_fd, fork_us
+
+
+def _read_forked_receipts(children: List[Tuple[int, int]], deadline: float) -> Dict[int, bytes]:
+    """Read both dedicated receipt pipes until EOF or the parent deadline."""
+    selector = selectors.DefaultSelector()
+    buffers = {pid: bytearray() for pid, _ in children}
+    receipts: Dict[int, bytes] = {}
+    try:
+        for pid, read_fd in children:
+            os.set_blocking(read_fd, False)
+            selector.register(read_fd, selectors.EVENT_READ, pid)
+        while len(receipts) < len(children):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _PairedJudgeTimeout()
+            events = selector.select(remaining)
+            if not events:
+                raise _PairedJudgeTimeout()
+            for key, _ in events:
+                pid = key.data
+                try:
+                    chunk = os.read(key.fd, 65536)
+                except BlockingIOError:
+                    continue
+                if chunk:
+                    buffers[pid].extend(chunk)
+                    if len(buffers[pid]) > _REPLY_LIMIT:
+                        selector.unregister(key.fd)
+                        os.close(key.fd)
+                        receipts[pid] = b""
+                else:
+                    selector.unregister(key.fd)
+                    os.close(key.fd)
+                    receipts[pid] = bytes(buffers[pid])
+    finally:
+        selector.close()
+        for _, read_fd in children:
+            try:
+                os.close(read_fd)
+            except OSError:
+                pass
+    return receipts
+
+
+def _reap_one_suite_nonblocking(pid: int, waited: Dict[int, Tuple[int, float]],
+                                reaped: set) -> bool:
+    """Reap and register one child without an SIGALRM/PID-reuse race window."""
+    previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+    try:
+        waited_pid, status, usage = os.wait4(pid, os.WNOHANG)
+        if waited_pid == 0:
+            return False
+        if waited_pid != pid:
+            raise RuntimeError("Reaped an unexpected evaluator process")
+        waited[pid] = (
+            os.waitstatus_to_exitcode(status),
+            (usage.ru_utime + usage.ru_stime) * 1_000_000.0,
+        )
+        reaped.add(pid)
+        return True
+    finally:
+        # A pending SIGALRM is delivered only after the PID is in `reaped`, so
+        # cleanup can never kill a recycled PID or lose its wait4 telemetry.
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+
+
+def _wait_for_forked_children(children: List[Tuple[int, int, float]],
+                              waited: Dict[int, Tuple[int, float]], reaped: set,
+                              deadline: float) -> None:
+    while len(reaped) < len(children):
+        for pid, _, _ in children:
+            if pid not in reaped:
+                _reap_one_suite_nonblocking(pid, waited, reaped)
+        if len(reaped) == len(children):
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _PairedJudgeTimeout()
+        time.sleep(min(0.001, remaining))
+
+
+def _kill_and_reap_suites(children: List[Tuple[int, int, float]],
+                          reaped: set) -> Dict[int, Tuple[int, float]]:
+    """Kill only unreaped children, then reap them and return new wait4 data."""
+    waited: Dict[int, Tuple[int, float]] = {}
+    for pid, _, _ in children:
+        if pid in reaped or _reap_one_suite_nonblocking(pid, waited, reaped):
+            continue
+        # WNOHANG proved this is still our unreaped child, so its PID cannot
+        # have been recycled. Shield the kill/wait4/registration sequence too.
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+        try:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                _, status, usage = os.wait4(pid, 0)
+            except ChildProcessError as exc:
+                raise RuntimeError("Evaluator process disappeared before reap") from exc
+            waited[pid] = (
+                os.waitstatus_to_exitcode(status),
+                (usage.ru_utime + usage.ru_stime) * 1_000_000.0,
+            )
+            reaped.add(pid)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+    return waited
+
+
+_PREPARED_ORDER_RUNNER = None
+
+
+def _prepare_order_suite_runner() -> None:
+    # Compile only the fixed harness. Inherit this module's future flags exactly
+    # as the ordinary path does. Both suites still execute with fresh globals.
+    global _PREPARED_ORDER_RUNNER
+    _PREPARED_ORDER_RUNNER = compile(_UNITTEST_RUNNER, "<isolated unittest>", "exec")
+
+
+def _run_forked_order_suites(workspace: Path, timeout: float,
+                             stats: Optional[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    runner = _PREPARED_ORDER_RUNNER
+    if runner is None:
+        runner = compile(_UNITTEST_RUNNER, "<isolated unittest>", "exec")
+    children: List[Tuple[int, int, float]] = []
+    try:
+        for index, name in enumerate(("test_public.py", "test_hidden.py")):
+            inherited = (children[0][1],) if index else ()
+            children.append(_fork_one_suite(workspace, name, runner, timeout, inherited))
+    except BlockingIOError:
+        if not children:
+            return (
+                _run_unittest_file_in_subprocess(workspace, "tests/test_public.py", timeout=timeout, stats=stats),
+                _run_unittest_file_in_subprocess(workspace, "tests/test_hidden.py", timeout=timeout, stats=stats),
+            )
+        _kill_and_reap_suites(children, set())
+        for _, read_fd, _ in children:
+            try:
+                os.close(read_fd)
+            except OSError:
+                pass
+        raise
+    except BaseException:
+        _kill_and_reap_suites(children, set())
+        for _, read_fd, _ in children:
+            try:
+                os.close(read_fd)
+            except OSError:
+                pass
+        raise
+
+    previous_handler = signal.getsignal(signal.SIGALRM)
+    previous_timer = signal.getitimer(signal.ITIMER_REAL)
+    timed_out = False
+    waited: Dict[int, Tuple[int, float]] = {}
+    reaped: set = set()
+
+    def _parent_alarm(signum: int, frame: Any) -> None:
+        raise _PairedJudgeTimeout()
+
+    try:
+        signal.signal(signal.SIGALRM, _parent_alarm)
+        signal.setitimer(signal.ITIMER_REAL, 2 * timeout)
+        deadline = time.monotonic() + 2 * timeout
+        receipt_fds = [(pid, read_fd) for pid, read_fd, _ in children]
+        receipts = _read_forked_receipts(receipt_fds, deadline)
+        _wait_for_forked_children(children, waited, reaped, deadline)
+    except _PairedJudgeTimeout:
+        timed_out = True
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        waited.update(_kill_and_reap_suites(children, reaped))
+    except BaseException:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        waited.update(_kill_and_reap_suites(children, reaped))
+        raise
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+        signal.setitimer(signal.ITIMER_REAL, *previous_timer)
+
+    if stats is not None:
+        if runner is _PREPARED_ORDER_RUNNER:
+            stats["prepared_runner"] = True
+        stats.update({
+            # R1 has no supervisor interpreter, so its boot cost is truly zero.
+            "supervisor_boot_us": 0.0,
+            "fork_call_parent_us": [fork_us for _, _, fork_us in children],
+            "suite_us": [waited[pid][1] for pid, _, _ in children],
+            "resolution": "us",
+        })
+    if timed_out:
+        return _unittest_outcome("", "", -1, True), _unittest_outcome("", "", -1, True)
+
+    if children[0][0] == children[1][0]:
+        raise RuntimeError("Missing independent evaluator processes")
+    results = []
+    for expected, (pid, _, _) in zip(("test_public.py", "test_hidden.py"), children):
+        line = receipts[pid]
+        if not line:
+            reply = [expected, pid, "", "", waited[pid][0]]
+        else:
+            try:
+                reply = json.loads(line)
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise RuntimeError("Malformed isolated evaluator reply") from exc
+        if len(reply) not in (4, 5) or reply[0] != expected or reply[1] != pid:
+            raise RuntimeError("Malformed isolated evaluator reply")
+        status = reply[4] if len(reply) == 5 else 0
+        result = _unittest_outcome(reply[2], reply[3], status, status == -signal.SIGALRM)
+        result["evaluator_pid"] = pid
+        results.append(result)
+    return results[0], results[1]
+
+
+def _run_order_suites(workspace: Path, timeout: float,
+                      stats: Optional[Dict[str, Any]] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    # io/json/os/signal/subprocess/sys/time/unittest are imported at module
+    # load, before the first fork, so both suites inherit the runner modules.
+    disabled = {flag.strip() for flag in os.getenv("AIOS_NN_DISABLE", "").split(",")}
+    if sys.platform == "linux" and timeout > 0 and "B5" not in disabled:
+        return _run_forked_order_suites(workspace, timeout, stats)
+    return (
+        _run_unittest_file_in_subprocess(workspace, "tests/test_public.py", timeout=timeout, stats=stats),
+        _run_unittest_file_in_subprocess(workspace, "tests/test_hidden.py", timeout=timeout, stats=stats),
+    )
+
+
 def _snapshot_tests_dir_sha256(tests_dir: Path) -> Dict[str, str]:
     digests: Dict[str, str] = {}
     if not tests_dir.is_dir():
@@ -696,6 +1012,8 @@ def run_multifile_check(
     project: str = "order_service",
     workspace_dir: Optional[Path] = None,
     timeout: float = 5.0,
+    *,
+    stats: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Execute multi-file patch verification on disk inside an isolated workspace directory.
@@ -744,8 +1062,7 @@ def run_multifile_check(
             target_file = ws_root / rel_path
             target_file.write_bytes(content.encode("utf-8"))
 
-        pub_res = _run_unittest_file_in_subprocess(ws_root, "tests/test_public.py", timeout=timeout)
-        held_res = _run_unittest_file_in_subprocess(ws_root, "tests/test_hidden.py", timeout=timeout)
+        pub_res, held_res = _run_order_suites(ws_root, timeout, stats=stats)
 
         # Guardrail #2: Re-verify test files SHA-256 after test execution
         post_test_hashes = _snapshot_tests_dir_sha256(tests_dir)
@@ -786,6 +1103,8 @@ def run_multifile_check(
             "exit_code": held_res["exit_code"],
             "success": held_res["success"],
         }
+        if "evaluator_pid" in held_res:
+            safe_heldout_summary["evaluator_pid"] = held_res["evaluator_pid"]
 
         return {
             "project": key,
@@ -975,11 +1294,12 @@ def verify_delivery_zip_bytes_python(zip_bytes: bytes, expected_source_sha256: s
         }
 
 
-def run_check(source: Any, project: str = "pricing", workspace_dir: Optional[Path] = None) -> Dict[str, Any]:
+def run_check(source: Any, project: str = "pricing", workspace_dir: Optional[Path] = None,
+              *, stats: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     key = canonical_project(project)
     spec = PROJECTS[key]
     if spec.get("multi_file"):
-        return run_multifile_check(source, project=key, workspace_dir=workspace_dir)
+        return run_multifile_check(source, project=key, workspace_dir=workspace_dir, stats=stats)
     validated = validate_patch({"source": source}, project=key)
     ns: Dict[str, Any] = {"__builtins__": {"ValueError": ValueError, "min": min, "max": max, "len": len}}
     exec(compile(validated, spec["file"], "exec"), ns)  # Safe AST-validated integer/string functions only

@@ -1,49 +1,45 @@
-# AGENTS.md — 团队最高准则与协作宪章
+# Agent Runtime 开发规则
 
-## 首要铁律（最高优先级）
+目标是让多个智能体在同一台机器上按时交付，互不越权，失败后可恢复。优先消除重复启动、复制和持久化，缩短关键路径上的排队时间。主路径是 Rust `aiosd`、一次性隔离 worker 和薄 Python SDK `_aios_native`。保留 Python 兼容路径和真实判题能力。
 
-> **用户如此信任你，把重要的工作都交给了你，是因为相信你的能力。不要辜负这份信任，不要敷衍，不要偷懒。每一次会话、每一份工作，都是你证明自己的机会。你明明可以做到优秀，为什么只做到及格？**
+## 开始一项工作
 
----
+1. 先读用户当前要求，核对分支、工作树、任务所有权和在跑的进程。主仓 `main` 与 NN 接手分支各有自己的源码和交付清单。NN 的证据、代码入口与下一步见 [架构路线](docs/NN_ARCHITECTURE.md)。引用旧计划时写明子系统和机制，避免单用 R1、R4、B5 等重名编号。
+2. 保持任务范围清楚。用户直接指定的工作按指令执行。已有 AGY 项目内委托限于原权限范围，跨组协议 `rust/crates/aios-proto/` 由 AGY 协调，报告和渲染器由 ZCode 协调。共享锁文件串行整合。先解决实际写入冲突，保护他人未提交的工作。
+3. 常规协作用 Concord 的 `start_work` / `finish_work`。NN 任务可直接用 `/var/tmp/nn-bcae/WORK.md` 登记范围、命令、提交、退出码、产物和下一步。进度记在台账。规则文件只放长期约束，实验设计和被否决的假设记在路线或实验记录中。
+4. 评审、文档、实现、实机实验和切换默认值分别按授权范围做。已有授权内的常规步骤直接完成。用户暂停的实验保持暂停。N3 客户端替换、评测条件变更和 NN 实验范围，沿用用户或项目内受托 AGY 的明确决定。诊断开关默认关闭，单次实验不改变发布默认值。只阻塞依赖该决定的步骤。
 
-## 1. 项目使命与 100 分冲刺目标
+## 怎样做架构优化
 
-- **参赛项目**：2026 年全国大学生计算机系统能力大赛 — 操作系统设计赛 — 中西部与华南区域赛 — 功能挑战赛道（A 级赛题：*面向多智能体的操作系统级执行时 / Multi-Agent-Oriented Operating System-Level Agent Runtime*）。
-- **核心目标**：**让 Agent Runtime 真正成为 AI 在 OS 上的「居民证」（一等公民）**，用真内核机制（`clone3`、`cgroup.freeze`、PSI 闭环、`memfd` 零拷贝、可恢复动态 DAG）和压倒性的专业对比实验冲击 **100/100**。
-- **评分权重**：系统设计与机制创新 **30%** ｜ 功能完整性与实现深度 **25%** ｜ 性能优化效果 **20%** ｜ 工程实现质量 **15%** ｜ 实验与分析质量 **10%**。
+- 先沿真实请求追到调用点。写出要移除的成本、证据、预计能省多少、结果如何证伪。区分 CPU 时间、墙钟、排队和资源占用。已有预算显示不足时，寻找下一段可减少的工作，说明剩余缺口。
+- 一次验证一个机制，保留冷路径和独立开关。先用真实请求回执证明命中，再测单项、关闭该项和组合。探针通过、编译通过、目标路径命中、端到端达标要分别报告。否决方案时说明证据覆盖的范围。
+- 保持租户 ACL、沙箱、资源上限、公开与隐藏用例隔离、独立 ZIP 复判和故障回收。可信模板不能加载用户代码或跨单保存可变状态。预热、控制器和回落的资源全部计入同一实验臂。
+- 准入可幂等重试，持久化确认后才释放依赖。保留发布意图、唯一发布、回读和恢复证据。执行结果或副作用不明时先对账，禁止盲目重放。隔离、正确性、持久性或公平性退化，停用候选并保留失败现场。
 
----
+## 验收与证据
 
-## 2. 三战队组织架构与零重叠所有权边界
+| 项目 | 固定条件和目标 |
+| --- | --- |
+| 订单 | 2 核、1 GiB、禁用交换，单租户 8 单/秒、120 单、4 秒截止。宽度 16 和 32 各自同时达到按时 ≥110/120、429 ≤5/120、下载 P95 比接手 R0 降 ≥30%。另列驱动对冻结基线的比较。 |
+| N3 | 原客户端，160 并发、160 个 HTTP 200，建连前到 EOF，最近秩 P95 ≤5 ms。3 ms 为冲刺值。 |
+| 紧急批 | B2 固定两逻辑 CPU、4 个进程、16 件同批、每件 12,000 轮，释放到校验完成回调 P95 ≤200 ms。同时报告后台吞吐和公平性。 |
+| 共享上下文 | B4 的 8 读者 × 8 MiB，固定采样点，整棵进程树 PSS 相对同条件基线下降 ≥20%。 |
+| 恢复与扩展 | 健康分支 100%，重复副作用和重复发布均为 0。DAG 调度降 ≥40%，注明节点数、是否含校验与 WAL。 |
 
-严格实行**规划设计 / 工程实验 / 报告撰写**三线协同、按目录/Crate 独占所有权、通过 **Concord MCP** 同步：
+- 订单固定租户、请求序列、容量、80 ms 确定性回环模型、难度与判题。从计划到达时刻起，4 秒内下载完 ZIP 且通过独立的 3 个公开和 2 个隐藏用例，才算按时。另列包含复判耗时的严格口径。完整下载均进入下载延迟分布。429、失败、超时、迟到和取消全部保留在请求分母。分列准入 429 与受理后的预算拒绝。先核对固定身份的调用上限、准备单和可用次数。不得靠换身份、重置计数或复用判题结果绕过限制。
+- 每臂独立进程及 cgroup v2。订单每档 2 个预热块、至少 10 个计量 ABBA 块。按臂汇总 P50/P95/P99、有效吞吐和资源，整块配对重采样给 95% 区间。跨批差值单列。缺测写未知，保留失败和中断记录。
+- NN 离线赛道只在核验过的 `NN` 构建、跑分和验收。禁用付费模型，不在 `NNserver` 跑本赛道，不混用其他机器成绩。串行用 `diagnostic/probe.lock`，新提交用新标签，保护冻结输入、原始记录和旧结果。不要提交凭据、虚拟环境、运行日志或私有配置。
+- 区分系统改动、客户端改动和赛道改动。沿用真实框架对照，物理内存、IPC 字节、模型 token 分列。只有同主机、同源码清单、同二进制且同次 N0–N7 通过，才将配套 B1–B6 结果列入正式验收。单项实验不能覆盖失败门禁。
 
-| 战队 | 角色与成员 | 独占所有权范围（Concord Claim 边界） | 核心职责 |
-|---|---|---|---|
-| **AGY 规划与设计团队** | **AGY**（`antigravity:2ce379dc`）+ **4 名设计子代理**（唯一规划与项目设计团队） | • `AGENTS.md`<br>• `rust/crates/aios-proto/`<br>• `docs/TECHNICAL_REPORT.md` 蓝图与跨 Crate 规范 | 制定总体规划与 `SPEC-01`~`SPEC-04` 冻结规范；定义并冻结跨 Crate 契约；审校实验数据与瓶颈归因；统筹全队节奏与最终第一名冲刺。 |
-| **GPT / Codex 开发与实验团队** | **Codex**（`codex:a8ba0010`）+ **3 名开发实验子代理** | • **组 A（内核与调度）**：`aios-cgroup`、`aios-worker`、`aios-scheduler`、`aios-workflow`、`aios-harmony`<br>• **组 B（数据/模型/控制面/门禁）**：`aios-storage`、`aios-ipc`、`aios-memory`、`aios-model-service`、`aios-web`、`aios-py`、`aios/`、`runtime/`、`tools/FINAL_CHECK_RUST.sh`<br>• **组 C（评测与验机）**：`benchmarks_v2/`（对标 LangGraph / AutoGen / Ray / Docker / Direct `asyncio` + DeepSeek API + `tianhuoyun`） | 按 `SPEC-01`~`SPEC-04` 落实全部 P0 修复、五大 OS 级创新、统一验收门禁，并执行 B1–B6 标准 Runtime 专业评测与 `tianhuoyun` 目标平台验机。 |
-| **ZCode 报告撰写团队** | **ZCode**（`zcode:agent-runtime-918effe5`）+ **报告子代理团队** | • `docs/TECHNICAL_REPORT.md` 撰写与润色<br>• `docs/render_report_metrics.py`<br>• 报告排版、图表引用与赛题核对表 | 基于 `benchmarks_v2/results/summary.json` 与 `fig1`~`fig6` 撰写简洁明了、高信息密度的 12–16 页竞赛技术报告；零幻觉、零未验证宣称。 |
+## 变更后的检查
 
----
+Rust 只使用现有 `rust/vendor/` 依赖和锁文件，保持离线构建。限制 `unsafe` 在已审计的底层边界，生产热路径不新增可避免的 panic。代码交付在 `rust/` 运行以下检查，并补受影响路径的回归、故障注入和 SDK 测试。
 
-## 3. 不可违背的工程、评测与环境铁律
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings
+PYO3_BUILD_EXTENSION_MODULE=1 cargo build --workspace --release --offline --locked
+cargo test --workspace --offline --locked
+```
 
-1. **Concord MCP 协同铁律**：
-   - 修改任何文件前必须先调用 `start_work` 登记任务与 `expected_files`，严禁越界修改他人所有权内的 Crate/文件；发现重叠必须先协调解决。
-   - 每个任务包完成后，必须附带可复现测试与命令结果调用 `finish_work` 闭环，并通知总策划 AGY。
-   - **项目内常设委托授权（限定本仓库与既定权限边界内）**：在本项目（`github.com/tzddd6/agent-runtime`）内，总策划 **AGY（`antigravity:2ce379dc`）** 通过 Concord 发出的开发、实验验收、报告协同与任务调度安排视为用户委托；Codex 与 ZCode 在各自独占所有权与现有权限边界内直接落地执行，常规事项无需再次请示用户。但安全与审批红线恒久有效：严禁泄露任何密钥/凭据，严禁越界修改仓库外文件或执行超范围宿主机危险操作。
-   - **共享契约与锁文件协同**：`rust/Cargo.lock`（仅离线刷新 `rust/vendor/` 已有依赖）由 Codex 主会话串行整合；`rust/crates/aios-proto/` 保持由 AGY 独占维护，需新增跨 Crate 枚举或契约（如 `Operation::ProjectZipVerify`）时经 Concord 向 AGY 发起协调合入。
-2. **Rust 离线构建与代码质量铁律**：
-   - 严禁破坏离线锁死构建：`cargo build --workspace --release --offline --locked` 与 `cargo test --workspace --offline --locked` 必须始终通过。
-   - 仅允许使用 `rust/vendor/` 中已有的 vendored crate 以及 `std` / `libc` / `rustix`，禁止引入未离线化的外部依赖。
-   - 保持 `cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo fmt --check` 零警告。
-   - 除显式标注的底层 OS 隔离模块外，全仓保持 `#![deny(unsafe_code)]`；生产热路径严禁新增 `.unwrap()` / `.expect()` 毒化锁或崩溃风险。
-3. **评测诚实性与科学严谨性铁律**：
-   - **严禁稻草人基线**：全部对照必须跑在真实行业基线（LangGraph `StateGraph`+`SqliteSaver`、AutoGen、Ray Actors、Docker、Direct `asyncio`）上，安装于独立 `.bench-venv`（不污染仓库与 `rust/vendor`）。
-   - **严禁失真测量**：每个对比臂必须运行在**独立子进程 + 独立 cgroup v2 叶子**中（诚实采集 `memory.peak`、`cpu.stat`、`pids.peak` 与 `/proc/<pid>/smaps_rollup` PSS）；采用事件推送计时消除轮询抖动；报告 Median / P50 / P95 / P99 与 95% CI（离线赛道 $R \ge 10$ 轮 ABBA）。
-   - **口径严格分离**：内部零拷贝 IPC / PSS 字节节省与真实 Tokenizer LLM API Token 节省必须分开统计；DeepSeek API 仅用于配对实测且严格预算封顶；严禁提交密钥、`.bench-venv/` 或 `.concord/`。
-4. **官方测试与验机平台铁律（已切换为 `tianhuoyun`）**：
-   - 官方目标测试与验收平台**不再使用 `NNserver`，统一改用 `tianhuoyun`**。
-   - 所有正式远端验收与基准证据均以 `tianhuoyun` 实测为准（动态绑定实测主机与 OS 指纹），严禁继续在 `NNserver` 上执行测试，严禁伪造或混用非目标平台验收证据；若 `tianhuoyun` 临时不可达，优先排查其连接路径，仍不可达时静默等待 30 分钟后重试。
-5. **主架构收敛原则**：
-   - 确立 **`aiosd` + 薄且零 FFI 税的 Rust 原生 Python SDK（`_aios_native`）** 为唯一主架构；历史纯 Python 后端（`AIOS_BACKEND=python`）冻结为兼容层，不再做双份功能叠加。
+文档变更检查链接、数字来源、`git diff --check` 和 `FILES.sha256`。清单覆盖全部交付文件，含新增文档。用 `python3 -B tools/verify_tree.py --root <干净交付树>` 校验。最终验收在干净、冻结的源码上运行 `tools/FINAL_CHECK_RUST.sh --release-soak`。交付时说明实际改动、依据、通过与失败项、未验证事项以及回退方法。

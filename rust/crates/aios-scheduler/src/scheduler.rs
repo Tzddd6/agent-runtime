@@ -395,6 +395,8 @@ struct EngineInner {
     executor: ExecutorKind,
     admission_timeout: Duration,
     epoch: Instant,
+    budgeted: bool,
+    llm_cost_us: [AtomicU64; 2],
 
     active: AtomicBool,
     lifecycle_lock: Mutex<()>,
@@ -430,6 +432,51 @@ struct EngineInner {
 }
 
 impl EngineInner {
+    // Observed per-lane service time. Bound the influence of an outlier to a
+    // quarter of this request's budget. Keep the DRF and aging keys intact.
+    fn estimated_cost(&self, sc: &SyscallEnvelope, limit: Duration) -> Duration {
+        let cost = self.llm_cost_us[usize::from(sc.is_cloud)].load(Ordering::Relaxed);
+        Duration::from_micros(cost).min(limit / 4)
+    }
+
+    fn latest_batch_start(&self, sc: &SyscallEnvelope, interval: Duration) -> tokio::time::Instant {
+        let delay = match sc.time_limit {
+            Some(limit) if self.budgeted => interval.min(limit / 2),
+            _ => interval,
+        };
+        tokio::time::Instant::from_std(sc.created_at + delay)
+    }
+
+    fn deadline_key(&self, sc: &SyscallEnvelope) -> u128 {
+        sc.time_limit
+            .and_then(|limit| {
+                let lead = if self.budgeted {
+                    self.estimated_cost(sc, limit)
+                } else {
+                    Duration::ZERO
+                };
+                sc.created_at.checked_add(limit - lead)
+            })
+            .map_or(u128::MAX, |deadline| {
+                deadline.saturating_duration_since(self.epoch).as_nanos()
+            })
+    }
+
+    fn record_llm_cost(&self, cloud: bool, elapsed: Duration) {
+        let us = elapsed.as_micros().clamp(1, 300_000_000) as u64;
+        let _ = self.llm_cost_us[usize::from(cloud)].fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |previous| {
+                Some(if previous == 0 {
+                    us
+                } else {
+                    (previous * 7 + us) / 8
+                })
+            },
+        );
+    }
+
     fn sender(&self, target: SyscallTarget) -> &flume::Sender<SyscallEnvelope> {
         match target {
             SyscallTarget::Llm => &self.llm_tx,
@@ -623,6 +670,9 @@ impl NativeSchedulerEngine {
                 executor,
                 admission_timeout,
                 epoch: Instant::now(),
+                budgeted: !std::env::var("AIOS_NN_DISABLE")
+                    .is_ok_and(|v| v.split(',').any(|s| s.trim() == "A1")),
+                llm_cost_us: Default::default(),
                 active: AtomicBool::new(false),
                 lifecycle_lock: Mutex::new(()),
                 shutdown_notify: Notify::new(),
@@ -1004,8 +1054,7 @@ async fn run_llm_dispatcher(inner: Arc<EngineInner>) {
                         batch.push(nxt);
                     }
                 } else {
-                    let deadline =
-                        tokio::time::Instant::from_std(batch[0].created_at + batch_interval);
+                    let mut deadline = inner.latest_batch_start(&batch[0], batch_interval);
                     loop {
                         if !inner.active.load(Ordering::Acquire)
                             || tokio::time::Instant::now() >= deadline
@@ -1025,7 +1074,10 @@ async fn run_llm_dispatcher(inner: Arc<EngineInner>) {
                             arrival = recv_or_shutdown(&inner, &inner.llm_rx) => {
                                 match arrival {
                                     Some(sc) if sc.is_cloud => dispatch_fifo_llm_item(&inner, sc).await,
-                                    Some(sc) => batch.push(sc),
+                                    Some(sc) => {
+                                        deadline = deadline.min(inner.latest_batch_start(&sc, batch_interval));
+                                        batch.push(sc);
+                                    },
                                     None => break,
                                 }
                             }
@@ -1075,7 +1127,7 @@ async fn execute_llm_batch(
             .created_at
             .saturating_duration_since(inner.epoch)
             .as_nanos();
-        let deadline_ns = submission_deadline_ns(&sc, inner.epoch);
+        let deadline_ns = inner.deadline_key(&sc);
         heap.push_with_deadline(sc, share, created_ns, aged, deadline_ns);
     }
 
@@ -1097,7 +1149,7 @@ async fn execute_llm_batch(
             let cur_share = inner.drf.scheduling_score(&sc.agent_name);
             let cur_aged = Instant::now().saturating_duration_since(sc.created_at) >= aging_dur;
             if (cur_share - pushed_share).abs() > 1e-12 || cur_aged != pushed_aged {
-                let deadline_ns = submission_deadline_ns(&sc, inner.epoch);
+                let deadline_ns = inner.deadline_key(&sc);
                 heap.push_with_deadline(sc, cur_share, created_ns, cur_aged, deadline_ns);
                 rekeys += 1;
                 continue;
@@ -1106,14 +1158,6 @@ async fn execute_llm_batch(
 
         dispatch_fifo_llm_item(inner, sc).await;
     }
-}
-
-fn submission_deadline_ns(sc: &SyscallEnvelope, epoch: Instant) -> u128 {
-    sc.time_limit
-        .and_then(|limit| sc.created_at.checked_add(limit))
-        .map_or(u128::MAX, |deadline| {
-            deadline.saturating_duration_since(epoch).as_nanos()
-        })
 }
 
 async fn dispatch_fifo_llm_item(inner: &Arc<EngineInner>, sc: SyscallEnvelope) {
@@ -1238,6 +1282,11 @@ impl SharedDeferredPool {
             cancel_envelope(sc);
             return None;
         }
+        let budget = sc.time_limit.filter(|_| inner.budgeted);
+        if budget.is_some_and(|limit| sc.created_at.elapsed() >= limit) {
+            finish_unexecuted(sc, 504, SchedulerError::AdmissionTimeout.to_string());
+            return None;
+        }
         match inner
             .drf
             .try_admit_and_acquire(&sc.agent_name, sc.resources)
@@ -1261,7 +1310,10 @@ impl SharedDeferredPool {
             }
             AdmitOutcome::WaitPaused | AdmitOutcome::WaitCapacity => {}
         }
-        let deadline = sc.created_at + inner.admission_timeout;
+        let deadline = sc.created_at
+            + budget.map_or(inner.admission_timeout, |limit| {
+                limit.min(inner.admission_timeout)
+            });
         if Instant::now() >= deadline {
             finish_unexecuted(sc, 504, SchedulerError::AdmissionTimeout.to_string());
             return None;
@@ -1307,15 +1359,12 @@ impl SharedDeferredPool {
 }
 
 async fn run_serial_dispatcher(inner: Arc<EngineInner>, rx: flume::Receiver<SyscallEnvelope>) {
-    while let Some(mut sc) = recv_or_shutdown(&inner, &rx).await {
-        if sc.target == SyscallTarget::Llm {
-            match inner.policy {
-                SchedulerPolicy::Fifo { .. } if sc.is_cloud => inner.cloud_slot_notify.notify_one(),
-                SchedulerPolicy::Rr { time_slice } => {
-                    sc.time_limit.get_or_insert(time_slice);
-                }
-                _ => {}
-            }
+    while let Some(sc) = recv_or_shutdown(&inner, &rx).await {
+        if sc.target == SyscallTarget::Llm
+            && sc.is_cloud
+            && matches!(inner.policy, SchedulerPolicy::Fifo { .. })
+        {
+            inner.cloud_slot_notify.notify_one();
         }
         if let Some((sc, held)) = inner.deferred.admit(&inner, sc) {
             execute_admitted(&inner, sc, held).await;
@@ -1333,54 +1382,95 @@ async fn execute_admitted(inner: &EngineInner, sc: SyscallEnvelope, req_vec: Res
         .saturating_duration_since(sc.created_at)
         .as_secs_f64();
 
-    let mut outcome = match &inner.executor {
-        ExecutorKind::Noop => SyscallOutcome {
-            status_code: 200,
-            payload: serde_json::Value::Null,
-            error: None,
-            finished: true,
-            waiting_time_s,
-            turnaround_time_s: waiting_time_s,
-        },
-        ExecutorKind::Sync(f) => {
-            let info = SyscallExecInfo {
-                id: sc.id,
-                agent_name: sc.agent_name.clone(),
-                target: sc.target,
-                is_cloud: sc.is_cloud,
-                resources: req_vec,
-                time_limit: sc.time_limit,
-            };
-            if sc.is_cloud || sc.target != SyscallTarget::Llm {
-                // Blocking subsystem calls must not stall the async dispatchers.
-                let f = Arc::clone(f);
-                match tokio::task::spawn_blocking(move || f(info)).await {
-                    Ok(out) => out,
-                    Err(_) => SyscallOutcome {
-                        status_code: 500,
-                        payload: serde_json::Value::Null,
-                        error: Some("Scheduler blocking executor panicked".to_string()),
-                        finished: true,
-                        waiting_time_s,
-                        turnaround_time_s: waiting_time_s,
-                    },
+    // A default RR quantum is a per-slice allowance, not a caller deadline.
+    let time_limit = match (sc.time_limit, inner.policy, sc.target) {
+        (None, SchedulerPolicy::Rr { time_slice }, SyscallTarget::Llm) => Some(time_slice),
+        (Some(limit), _, _) if inner.budgeted => {
+            Some(limit.saturating_sub(exec_start.saturating_duration_since(sc.created_at)))
+        }
+        _ => sc.time_limit,
+    };
+    let mut outcome = if inner.budgeted
+        && sc.time_limit.is_some()
+        && time_limit.is_some_and(|limit| limit.is_zero())
+    {
+        SyscallOutcome::error(504, SchedulerError::AdmissionTimeout.to_string())
+    } else {
+        match &inner.executor {
+            ExecutorKind::Noop => SyscallOutcome {
+                status_code: 200,
+                payload: serde_json::Value::Null,
+                error: None,
+                finished: true,
+                waiting_time_s,
+                turnaround_time_s: waiting_time_s,
+            },
+            ExecutorKind::Sync(f) => {
+                let info = SyscallExecInfo {
+                    id: sc.id,
+                    agent_name: sc.agent_name.clone(),
+                    target: sc.target,
+                    is_cloud: sc.is_cloud,
+                    resources: req_vec,
+                    time_limit,
+                };
+                if sc.is_cloud || sc.target != SyscallTarget::Llm {
+                    // Blocking subsystem calls must not stall the async dispatchers.
+                    let f = Arc::clone(f);
+                    // The blocking lane has its own queue. Charge that delay
+                    // as well before beginning an externally visible operation.
+                    let charge_queue = inner.budgeted && sc.time_limit.is_some();
+                    match tokio::task::spawn_blocking(move || {
+                        let mut info = info;
+                        if charge_queue {
+                            if let Some(limit) = info.time_limit.as_mut() {
+                                *limit = limit.saturating_sub(exec_start.elapsed());
+                                if limit.is_zero() {
+                                    return SyscallOutcome::error(
+                                        504,
+                                        SchedulerError::AdmissionTimeout.to_string(),
+                                    );
+                                }
+                            }
+                        }
+                        f(info)
+                    })
+                    .await
+                    {
+                        Ok(out) => out,
+                        Err(_) => SyscallOutcome {
+                            status_code: 500,
+                            payload: serde_json::Value::Null,
+                            error: Some("Scheduler blocking executor panicked".to_string()),
+                            finished: true,
+                            waiting_time_s,
+                            turnaround_time_s: waiting_time_s,
+                        },
+                    }
+                } else {
+                    f(info)
                 }
-            } else {
-                f(info)
+            }
+            ExecutorKind::Async(f) => {
+                f(SyscallExecInfo {
+                    id: sc.id,
+                    agent_name: sc.agent_name.clone(),
+                    target: sc.target,
+                    is_cloud: sc.is_cloud,
+                    resources: req_vec,
+                    time_limit,
+                })
+                .await
             }
         }
-        ExecutorKind::Async(f) => {
-            f(SyscallExecInfo {
-                id: sc.id,
-                agent_name: sc.agent_name.clone(),
-                target: sc.target,
-                is_cloud: sc.is_cloud,
-                resources: req_vec,
-                time_limit: sc.time_limit,
-            })
-            .await
-        }
     };
+    if inner.budgeted
+        && sc.target == SyscallTarget::Llm
+        && outcome.status_code == 200
+        && outcome.finished
+    {
+        inner.record_llm_cost(sc.is_cloud, exec_start.elapsed());
+    }
 
     let turnaround_time_s = sc.created_at.elapsed().as_secs_f64();
     outcome.waiting_time_s = waiting_time_s;

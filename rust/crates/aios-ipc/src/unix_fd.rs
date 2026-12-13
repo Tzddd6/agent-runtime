@@ -200,7 +200,8 @@ fn invalid(message: &'static str) -> io::Error {
 mod tests {
     use super::*;
     use std::fs::File;
-    use std::os::fd::AsFd;
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::fd::{AsFd, AsRawFd};
 
     #[test]
     fn passes_one_close_on_exec_fd_only_to_the_expected_peer() {
@@ -225,5 +226,117 @@ mod tests {
         // SAFETY: received owns a live descriptor extracted from SCM_RIGHTS.
         let flags = unsafe { libc::fcntl(received.as_raw_fd(), libc::F_GETFD) };
         assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+    }
+
+    #[test]
+    fn receiver_rejects_wrong_peer_without_consuming_the_descriptor() {
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let peer = peer_credentials(&sender).unwrap();
+        let file = File::open("/dev/null").unwrap();
+        send_fd(&sender, file.as_fd(), peer).unwrap();
+        let wrong = PeerCredentials {
+            pid: peer.pid + 1,
+            ..peer
+        };
+        assert_eq!(
+            receive_fd(&receiver, wrong).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let received = receive_fd(&receiver, peer).unwrap();
+        assert!(received.as_fd().as_raw_fd() >= 0);
+    }
+
+    #[test]
+    fn malformed_live_socket_frame_is_rejected() {
+        let (mut sender, receiver) = UnixStream::pair().unwrap();
+        let peer = peer_credentials(&sender).unwrap();
+        sender.write_all(&[FRAME_BYTE]).unwrap();
+        assert_eq!(
+            receive_fd(&receiver, peer).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn truncated_live_socket_descriptor_frame_is_rejected_and_closed() {
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let peer = peer_credentials(&sender).unwrap();
+        let files: Vec<File> = (0..64).map(|_| File::open("/dev/null").unwrap()).collect();
+        let descriptors: Vec<RawFd> = files.iter().map(AsRawFd::as_raw_fd).collect();
+        let before = open_fd_count();
+        // SAFETY: the test owns every descriptor and the aligned control buffer.
+        unsafe {
+            send_raw_fds(&sender, FRAME_BYTE, &descriptors).unwrap();
+        }
+        assert_eq!(
+            receive_fd(&receiver, peer).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            open_fd_count(),
+            before,
+            "adopted truncated fds must be closed"
+        );
+    }
+
+    #[test]
+    fn two_step_frame_then_fd_has_no_bufreader_prefetch_competition() {
+        let (mut sender, receiver) = UnixStream::pair().unwrap();
+        let peer = peer_credentials(&sender).unwrap();
+        let file = File::open("/dev/null").unwrap();
+        let mut reader = BufReader::new(receiver);
+        sender
+            .write_all(b"{\"ok\":true,\"awaiting_fd\":true}\n")
+            .unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(reader.buffer().is_empty());
+        send_fd(&sender, file.as_fd(), peer).unwrap();
+        let received = receive_fd(reader.get_mut(), peer).unwrap();
+        assert!(received.as_fd().as_raw_fd() >= 0);
+    }
+
+    fn open_fd_count() -> usize {
+        std::fs::read_dir("/proc/self/fd").unwrap().count()
+    }
+
+    unsafe fn send_raw_fds(
+        sender: &UnixStream,
+        frame: u8,
+        descriptors: &[RawFd],
+    ) -> io::Result<()> {
+        let mut control = vec![0usize; 128];
+        let mut frame = frame;
+        let mut iov = libc::iovec {
+            iov_base: (&mut frame as *mut u8).cast(),
+            iov_len: 1,
+        };
+        // SAFETY: zero is a valid empty msghdr before fields are populated.
+        let mut message: libc::msghdr = unsafe { zeroed() };
+        message.msg_iov = &mut iov;
+        message.msg_iovlen = 1;
+        message.msg_control = control.as_mut_ptr().cast();
+        message.msg_controllen = control.len() * std::mem::size_of::<usize>();
+        let length = libc::CMSG_SPACE(std::mem::size_of_val(descriptors) as u32) as usize;
+        assert!(length <= message.msg_controllen);
+        message.msg_controllen = length;
+        let header = libc::CMSG_FIRSTHDR(&message);
+        (*header).cmsg_level = libc::SOL_SOCKET;
+        (*header).cmsg_type = libc::SCM_RIGHTS;
+        (*header).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(descriptors) as u32) as usize;
+        let data = libc::CMSG_DATA(header).cast::<RawFd>();
+        for (index, descriptor) in descriptors.iter().copied().enumerate() {
+            std::ptr::write_unaligned(data.add(index), descriptor);
+        }
+        let sent =
+            interrupted_retry(|| libc::sendmsg(sender.as_raw_fd(), &message, libc::MSG_NOSIGNAL))?;
+        if sent == 1 {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "short raw fd frame",
+            ))
+        }
     }
 }

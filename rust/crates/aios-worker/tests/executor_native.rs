@@ -94,6 +94,7 @@ fn config(python: PathBuf, backend: &str) -> ExecutorConfig {
         worker_binary: worker_binary(),
         backend: backend.to_owned(),
         env_path: std::env::var("PATH").unwrap_or_default(),
+        oneshot_zygote: None,
     }
 }
 
@@ -456,7 +457,9 @@ fn project_test_runs_the_real_python_runner() {
 
 #[test]
 fn trusted_delivery_archive_is_verified_before_reclamation() {
-    use aios_worker::process_service::{ProcessService, ProcessServiceConfig, ProcessServiceError};
+    use aios_worker::process_service::{
+        ProcessService, ProcessServiceConfig, ProcessServiceError, WorkerTiming,
+    };
 
     let Some(python) = python_executable() else {
         eprintln!("skipping delivery verification: Python not available");
@@ -499,10 +502,15 @@ with zipfile.ZipFile(sys.argv[1], "w") as archive:
     let observe = |receipt: &aios_proto::Receipt| {
         reclaimed.store(receipt.reclaimed, std::sync::atomic::Ordering::Release);
     };
+    let mut timing = WorkerTiming::default();
     let result = service
-        .verify_project_zip("verify", &archive, None, 10.0, Some(&observe))
+        .verify_project_zip_measured("verify", &archive, None, 10.0, Some(&observe), &mut timing)
         .expect("the staged archive's real tests pass");
     assert_eq!(result, json!({"zip_unpacked_test_passed": true}));
+    assert!(
+        timing.spawn_method.is_some(),
+        "spawn method must be receipt-visible"
+    );
     assert!(reclaimed.load(std::sync::atomic::Ordering::Acquire));
     assert!(
         archive.is_file(),
@@ -643,4 +651,40 @@ must_fail(host_bind, {{errno.EACCES, errno.EPERM, errno.EADDRNOTAVAIL}})
             "worker_reclaimed": true,
         })
     );
+}
+
+#[test]
+fn default_executor_config_keeps_oneshot_zygote_disabled() {
+    assert!(config(python_or_placeholder(), "rust")
+        .oneshot_zygote
+        .is_none());
+}
+
+#[test]
+fn default_launch_uses_cold_path_without_starting_a_zygote() {
+    let executor = executor();
+    #[cfg(target_os = "linux")]
+    assert!(executor.oneshot_zygote_pid().is_none());
+    let temp = tempfile::tempdir().expect("tempdir");
+    let directory = attempt_directory(&temp, "default-cold");
+    let handle = executor
+        .launch(
+            request(
+                "default-cold",
+                "agent_default",
+                Operation::MathCalculate,
+                json!({"expression": "2+2"}),
+                10.0,
+                directory,
+            ),
+            ResourceLimits::default(),
+        )
+        .expect("default cold launch");
+    assert_ne!(
+        handle.spawn_method(),
+        aios_cgroup::SpawnMethod::ZygoteOneShot
+    );
+    assert_eq!(executor.wait(&handle, Duration::from_secs(30)).unwrap(), 0);
+    assert_eq!(executor.read_result(&handle).unwrap(), json!({"result": 4}));
+    executor.cleanup(&handle).expect("default cold cleanup");
 }
