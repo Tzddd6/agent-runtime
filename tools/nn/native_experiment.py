@@ -14,7 +14,7 @@ from deadline_experiment import ab, check, read, run, ENV, prepare_delegation, C
 from deadline_policy import choose
 
 CAPS = {'calls': (2000, 768, 12), 'cpu': (1000, 768, 32), 'memory': (2000, 384, 32)}
-POLICIES = ('fifo', 'drf', 'edf', 'fewest', 'joint', 'adaptive', 'balanced')
+POLICIES = ('fifo', 'drf', 'edf', 'fewest', 'joint', 'adaptive', 'balanced', 'joint2')
 
 
 def held_out(seed):
@@ -89,7 +89,7 @@ def replay(args):
     data = read(args.out/'input.json')
     tasks = {j['id']: j for j in data['tasks']}
     for event in read(args.out/'events.json'):
-        if args.policy not in ('adaptive','balanced'):
+        if args.policy not in ('adaptive','balanced','joint2'):
             baseline = choose(args.policy, event['now'], [tasks[k] for k in event['ready']],
                               event['free'], data['capacity'], event['usage'])
             check(baseline == event['take'], 'reference policy drift')

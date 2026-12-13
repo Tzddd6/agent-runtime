@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
-pub const POLICIES: [&str; 7] = [
-    "fifo", "drf", "edf", "fewest", "joint", "adaptive", "balanced",
+pub const POLICIES: [&str; 8] = [
+    "fifo", "drf", "edf", "fewest", "joint", "adaptive", "balanced", "joint2",
 ];
 const WINDOW: usize = 32;
 
@@ -267,6 +267,11 @@ pub fn choose(
         return Vec::new();
     }
     match policy {
+        "joint2" => {
+            return crate::balanced::Feedback::from_usage(usage)
+                .joint2(now, ready, free, capacity)
+                .take
+        }
         "balanced" => {
             return crate::balanced::Feedback::from_usage(usage)
                 .plan(now, ready, free, capacity)

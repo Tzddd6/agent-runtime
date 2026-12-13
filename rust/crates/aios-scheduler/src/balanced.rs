@@ -17,12 +17,23 @@ pub struct Feedback {
 #[derive(Clone)]
 struct Flight {
     start: u64,
+    cpu: u64,
+    memory: u64,
     tenant: String,
     predicted: u64,
     prior: f64,
     crowded: usize,
     deadline: u64,
     calls: u64,
+}
+
+impl Flight {
+    fn remaining(&self, now: u64) -> u64 {
+        self.predicted
+            .saturating_sub(now.saturating_sub(self.start))
+            .max(self.predicted / 8)
+            .max(1)
+    }
 }
 
 #[derive(Serialize, Default)]
@@ -62,6 +73,8 @@ impl Feedback {
             j.id.clone(),
             Flight {
                 start: now,
+                cpu: j.cpu,
+                memory: j.memory,
                 tenant: j.tenant.clone(),
                 predicted,
                 prior: prior(j),
@@ -95,7 +108,26 @@ impl Feedback {
         true
     }
 
-    pub fn plan(&self, now: u64, ready: &[Job], mut free: Resources, cap: Resources) -> Plan {
+    /// Joint 2.0 shares the exact estimator and service ledger with balanced.
+    /// Predicted releases affect only projections, never current reservations.
+    pub fn joint2(&self, now: u64, ready: &[Job], free: Resources, cap: Resources) -> Plan {
+        let (mut plan, _, _) = self.forecast(now, ready, free, cap);
+        let running: Vec<_> = self
+            .active
+            .values()
+            .map(|f| (f.remaining(now), f.cpu, f.memory))
+            .collect();
+        plan.take = crate::joint2::select(now, ready, free, cap, &plan, &running);
+        plan
+    }
+
+    fn forecast<'a>(
+        &self,
+        now: u64,
+        ready: &'a [Job],
+        free: Resources,
+        cap: Resources,
+    ) -> (Plan, Vec<&'a Job>, [f64; 3]) {
         let mut plan = Plan {
             samples: self.samples,
             ..Plan::default()
@@ -107,18 +139,14 @@ impl Feedback {
             .collect();
         let mut long = self.long as f64;
         for f in self.active.values() {
-            let remaining = f
-                .predicted
-                .saturating_sub(now.saturating_sub(f.start))
-                .max(f.predicted / 8)
-                .max(1);
+            let remaining = f.remaining(now);
             let weight = (f.deadline.saturating_sub(now) as f64 / remaining as f64).min(1.0);
             *credit.entry(f.tenant.clone()).or_default() += weight;
             if f.calls >= 3 {
                 long += weight * f.calls as f64;
             }
         }
-        plan.credit = credit.clone();
+        plan.credit = credit;
         plan.long_credit = long;
         let mut queue: Vec<_> = ready
             .iter()
@@ -130,7 +158,7 @@ impl Feedback {
             })
             .collect();
         if queue.is_empty() {
-            return plan;
+            return (plan, queue, [0.0; 3]);
         }
         queue.sort_by_key(|j| (j.deadline, j.arrival, &j.id));
         let mut total = [0.0; 3];
@@ -159,6 +187,14 @@ impl Feedback {
         let peak = cpu.max(mem).max(0.01);
         let scarcity = calls / (peak + calls);
         plan.target = (long_demand / total[2].max(1.0) * (0.8 - 0.6 * scarcity)).clamp(0.0, 0.40);
+        (plan, queue, total)
+    }
+
+    pub fn plan(&self, now: u64, ready: &[Job], mut free: Resources, cap: Resources) -> Plan {
+        let (mut plan, mut queue, total) = self.forecast(now, ready, free, cap);
+        let mut credit = plan.credit.clone();
+        let mut long = plan.long_credit;
+        let peak = plan.pressure[0].max(plan.pressure[1]).max(0.01);
         let mut price = plan.pressure;
         for (i, p) in price.iter_mut().enumerate() {
             *p = p.powi(2) / total[i].max(1.0);

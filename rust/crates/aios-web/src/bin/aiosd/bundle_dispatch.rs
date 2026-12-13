@@ -78,7 +78,7 @@ impl Ledger {
         let start = Instant::now();
         let mut feedback = self.feedback.clone();
         let mut trace = None;
-        let take = if policy == "balanced" {
+        let take = if matches!(policy, "balanced" | "joint2") {
             let reports = input["reports"]
                 .as_object()
                 .ok_or(io::ErrorKind::InvalidInput)?;
@@ -95,7 +95,11 @@ impl Ledger {
                     return Err(io::ErrorKind::InvalidInput.into());
                 }
             }
-            let plan = feedback.plan(now, &ready, free, cap);
+            let plan = if policy == "joint2" {
+                feedback.joint2(now, &ready, free, cap)
+            } else {
+                feedback.plan(now, &ready, free, cap)
+            };
             for id in &plan.take {
                 feedback.started(
                     &self.known[id],

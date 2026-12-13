@@ -13,7 +13,7 @@ from tools.nn import accept_readback as readback
 
 COMMIT = "a" * 40
 LABEL = "tk-test"
-LOCAL_EVIDENCE = Path("/home/lululu/ML/runtime/NN-takeover-20261212/evidence")
+LOCAL_EVIDENCE = Path(__file__).resolve().parents[3] / "evidence"
 NN_EVIDENCE = Path("/var/tmp/nn-bcae/formal")
 
 

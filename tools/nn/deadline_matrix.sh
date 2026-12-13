@@ -7,7 +7,8 @@ base=${1:?frozen runtime root}
 out=${2:?new evidence directory}
 phase=${3:?smoke, matrix or ablation}
 [[ "$phase" == smoke || "$phase" == matrix || "$phase" == ablation ]] || exit 64
-test "$(hostname)" = C202612042310037 && test "$(id -un)" = aiosqa || exit 1
+host_hash=$(hostname | sha256sum)
+test "${host_hash%% *}" = a1cb001bd2e442ee76d807f9bc45a34423c5e2e0e4283702ee5cc6964a48478e && test "$(id -un)" = aiosqa || exit 1
 test "$(cat "$base/commit")" = c9897c5fe4ac305e4c45c99704cb94ec33b75112
 mkdir "$out"
 (cd "$base"; sha256sum -c --quiet binaries.sha256)
