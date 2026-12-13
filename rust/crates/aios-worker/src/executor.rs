@@ -1314,7 +1314,7 @@ impl NativeExecutor {
                 inner.gate_opened.store(true, Ordering::SeqCst);
                 Ok(())
             }
-            Err(error) if inner.expired.load(Ordering::SeqCst) => Ok(()),
+            Err(_) if inner.expired.load(Ordering::SeqCst) => Ok(()),
             Err(error) => Err(ExecutorError::Io(error)),
         }
     }

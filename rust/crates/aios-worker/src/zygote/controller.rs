@@ -3,7 +3,6 @@
 use aios_proto::SandboxPolicy;
 use parking_lot::Mutex;
 use serde::Deserialize;
-use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -153,7 +152,7 @@ impl Controller {
         ticket: &Path,
         result: &Path,
         probe: Option<OneShotProbe>,
-        gate: &File,
+        gate: &UnixStream,
     ) -> io::Result<(u32, u64)> {
         let result = (|| {
             let mut guard = self.process.lock();
