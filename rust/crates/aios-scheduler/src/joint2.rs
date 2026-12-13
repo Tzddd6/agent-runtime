@@ -271,6 +271,9 @@ mod tests {
         let mut jobs = [job("a", 1, 1, 1), job("b", 1, 1, 1), job("c", 2, 1, 1)];
         jobs[0].duration = 110;
         jobs[1].duration = 50;
+        // After a 40 ms release, b would finish at 90 ms. Tighten its
+        // deadline so only starting b immediately can also fit c.
+        jobs[1].deadline = 80;
         jobs[2].deadline = 160;
         let cap = [2, 2, 3];
         let plan = Plan {
