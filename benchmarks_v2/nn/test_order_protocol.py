@@ -167,6 +167,20 @@ class Protocol(unittest.TestCase):
             self.assertEqual(order_ab.diagnostic_snapshot(42), dict(model_budget=budget, console_summary=stats))
         request.assert_called_once_with(42, "/core/status")
 
+    def test_cpu_metrics_read_real_model_process_without_mixing_counter_names(self):
+        def measure(start, end):
+            run = {"meta": {"before": {"proc_cpu_ms": start}, "after": {"proc_cpu_ms": end}},
+                   "rows": [{"verified": True}]}
+            return cpu_metrics([run])["cpu_split.model_service_ms_per_accepted"]
+
+        exe = "aios-model-service"
+        self.assertEqual(measure({exe: 10}, {exe: 30}), 20)
+        self.assertEqual(measure({"model_service": 10}, {"model_service": 35}), 25)
+        self.assertEqual(measure({exe: 10, "model_service": 0}, {exe: 30, "model_service": 99}), 20)
+        self.assertIsNone(measure({exe: 10}, {"model_service": 35}))
+        self.assertIsNone(measure(None, {exe: 30}))
+        self.assertIsNone(measure({exe: 5}, {exe: None}))
+
     def test_cpu_metrics_keep_missing_observations_as_none(self):
         empty = cpu_metrics([])
         self.assertIsNone(empty["cpu_ms_per_accepted"])

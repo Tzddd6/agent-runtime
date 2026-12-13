@@ -212,7 +212,15 @@ def cpu_metrics(runs):
         total += (usage or 0) / 1000.0
         complete["total"] &= usage is not None
         for key, source in SPLIT_SOURCES:
-            value = _delta(before.get(source), after.get(source), key)
+            start, end = before.get(source), after.get(source)
+            # proc_cpu_ms records executable names. Older fixtures used the
+            # output label instead. Never combine different keys within one run.
+            counter = key
+            if key == "model_service" and any(
+                    isinstance(sample, dict) and "aios-model-service" in sample
+                    for sample in (start, end)):
+                counter = "aios-model-service"
+            value = _delta(start, end, counter)
             split[key] += value or 0.0
             complete[key] &= value is not None
     for row in rows:
