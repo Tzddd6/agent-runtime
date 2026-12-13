@@ -1316,12 +1316,15 @@ mod pycache_tests {
         use std::os::unix::process::CommandExt;
 
         let mut command = Command::new("/bin/sh");
-        command.args(["-c", "sleep 30 & wait"]);
+        command.args(["-c", "/bin/sleep 30 & wait"]);
         command.process_group(0);
         let began = Instant::now();
         let error = run_command_with_timeout(command, Duration::from_millis(50))
             .expect_err("timeout expected");
-        assert!(error.to_string().contains("timed out"));
+        assert!(
+            error.to_string().contains("timed out"),
+            "unexpected timeout error: {error}"
+        );
         assert!(began.elapsed() < Duration::from_secs(2));
     }
 }
