@@ -5,7 +5,7 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
 base=${1:?frozen runtime root}
 out=${2:?new evidence directory}
-phase=${3:?smoke or matrix}
+phase=${3:?smoke, matrix or ablation}
 [[ "$phase" == smoke || "$phase" == matrix ]] || exit 64
 test "$(hostname)" = C202612042310037 && test "$(id -un)" = aiosqa || exit 1
 test "$(cat "$base/commit")" = c9897c5fe4ac305e4c45c99704cb94ec33b75112
@@ -21,7 +21,7 @@ py=$(command -v python3)
 policies=(fifo drf edf joint)
 arm() {
     local idx=$1
-    local policy=${policies[$(((idx+block)%4))]}
+    local policy=${policies[$(((idx+block)%${#policies[@]}))]}
     local name="$part-$block-$pos-$policy"
     echo "$(date -Iseconds) $name"
     systemd-run --user --pipe --wait --collect --working-directory="$root" -p PrivateNetwork=yes \
@@ -31,7 +31,15 @@ arm() {
         --policy "$policy" --seed "$((73400+block))" --scenario "$scenario"
     pos=$((pos+1))
 }
-if [[ $phase == smoke ]]; then
+if [[ $phase == ablation ]]; then
+    policies=(fewest joint)
+    scenario=mixed
+    for block in {0..11}; do
+        if ((block<2)); then part=warmup; else part=measure; fi
+        pos=0
+        for i in 0 1 1 0; do arm "$i"; done
+    done
+elif [[ $phase == smoke ]]; then
     part=smoke; block=90; pos=0; scenario=mixed
     for i in 0 1 2 3; do arm "$i"; done
 else

@@ -175,7 +175,7 @@ def choose(policy, now_ms, ready, free, capacity, usage) -> list[str]:
     FIFO and EDF skip blocked jobs. All four reject starts predicted too late,
     including jobs individually beyond the remaining call budget.
     """
-    if policy not in POLICIES:
+    if policy not in POLICIES and policy != "fewest":
         raise ValueError("unknown scheduling policy")
     if (len(free) != 3 or len(capacity) != 3 or min(capacity[:2]) <= 0
             or any(not 0 <= f <= c for f, c in zip(free, capacity))):
@@ -202,7 +202,13 @@ def choose(policy, now_ms, ready, free, capacity, usage) -> list[str]:
         for jid in batch:
             free = _reserve(by_id.pop(jid), free)
         eligible = by_id.values()
-    for job in sorted(eligible, key=_fifo if policy == "fifo" else _edf):
+    key = _fifo if policy == "fifo" else _edf
+    if policy == "fewest":
+        # Ablation only. Ignore every cost but nonrenewable calls; tie by EDF.
+        def key(job):
+            return job["calls"], *_edf(job)
+
+    for job in sorted(eligible, key=key):
         if _fits(job, free):
             batch.append(job["id"])
             free = _reserve(job, free)

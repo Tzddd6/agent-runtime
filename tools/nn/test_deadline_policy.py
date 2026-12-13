@@ -22,7 +22,7 @@ class DeadlinePolicyTest(unittest.TestCase):
         ready = [task("a", arrival=101), task("b", deadline=599),
                  task("c", calls=2), task("d", cpu=501),
                  task("e", memory=129), task("f", deadline=600)]
-        for policy in POLICIES:
+        for policy in (*POLICIES, "fewest"):
             self.assertEqual(choose(policy, 100, ready, (500, 128, 1), CAP, {}), ["f"])
             self.assertEqual(choose(policy, 100, ready, (0, 128, 1), CAP, {}), [])
             self.assertEqual(choose(policy, 100, [], CAP, CAP, {}), [])
@@ -36,7 +36,7 @@ class DeadlinePolicyTest(unittest.TestCase):
 
     def test_zero_call_work(self):
         jobs = [task("paid"), task("local", calls=0)]
-        for policy in POLICIES:
+        for policy in (*POLICIES, "fewest"):
             self.assertEqual(choose(policy, 0, jobs, (500, 128, 0), (500, 128, 0), {}),
                              ["local"])
 
@@ -73,6 +73,11 @@ class DeadlinePolicyTest(unittest.TestCase):
         jobs = [task("flexible", duration=150), task("urgent", deadline=520)]
         self.assertEqual(choose("joint", 0, jobs, (500, 128, 24), CAP, {}), ["urgent"])
 
+    def test_fewest_breaks_ties_by_deadline(self):
+        tasks = [task("a", calls=2, deadline=520), task("b", calls=1),
+                 task("c", calls=1, deadline=650)]
+        self.assertEqual(choose("fewest", 0, tasks, CAP, CAP, {}), ["c", "b", "a"])
+
     def test_drf_never_reuses_the_same_job(self):
         jobs = [task("only")]
         self.assertEqual(choose("drf", 0, jobs, CAP, CAP, {}), ["only"])
@@ -86,7 +91,7 @@ class DeadlinePolicyTest(unittest.TestCase):
                          deadline=rng.randrange(300, 3000)) for i in range(48)]
             usage = {"0": (0, 0, CAP[2] - free[2])}
             before = copy.deepcopy((jobs, usage))
-            for policy in POLICIES:
+            for policy in (*POLICIES, "fewest"):
                 batch = choose(policy, 0, jobs, free, CAP, usage)
                 extra = [{"arrival": 1}] + list(reversed(jobs))
                 self.assertEqual(choose(policy, 0, extra, free, CAP, usage), batch)

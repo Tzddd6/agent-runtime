@@ -232,5 +232,5 @@ if __name__=='__main__':
             parser.add_argument('--'+k,type=Path,required=True)
         parser.add_argument('--seed',type=int,required=True)
         parser.add_argument('--scenario',choices=['loose','mixed'],required=True)
-        parser.add_argument('--policy',choices=POLICIES,required=True)
+        parser.add_argument('--policy',choices=(*POLICIES, "fewest"),required=True)
         run(parser.parse_args())
