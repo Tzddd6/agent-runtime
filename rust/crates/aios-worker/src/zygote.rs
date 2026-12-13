@@ -256,6 +256,13 @@ impl Pool {
     }
 
     fn spawn(&mut self, target: &Path, socket: &Path) -> io::Result<Pid> {
+        if self
+            .python
+            .as_ref()
+            .is_some_and(|python| python.role.is_some())
+        {
+            return Err(invalid("One-shot template cannot serve resident workers"));
+        }
         if self.children.len() >= MAX_CHILDREN {
             return Err(io::Error::other("Zygote worker limit exhausted"));
         }
@@ -390,9 +397,7 @@ impl Pool {
             cgroup: group.as_raw_fd() as u64,
             ..CloneArgs::default()
         };
-        if let Some(python) = &self.python {
-            python.before_fork();
-        }
+        python.before_fork();
         // SAFETY: the dedicated zygote is single-threaded and uses fork
         // semantics with the caller's stack; no VM-sharing flags are set.
         let raw = unsafe {
@@ -404,9 +409,7 @@ impl Pool {
         };
         let clone_error = (raw < 0).then(io::Error::last_os_error);
         if raw != 0 {
-            if let Some(python) = &self.python {
-                python.after_fork_parent();
-            }
+            python.after_fork_parent();
         }
         if let Some(error) = clone_error {
             return Err(error);
@@ -414,9 +417,7 @@ impl Pool {
         drop(group);
         if raw == 0 {
             drop(ready_rx);
-            if let Some(python) = &self.python {
-                python.after_fork_child();
-            }
+            python.after_fork_child();
             let result = self.serve_oneshot_child(
                 parent, profile, cwd, ticket, result, probe, zip_policy, gate, log, ready_tx,
             );

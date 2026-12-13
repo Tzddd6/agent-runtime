@@ -243,12 +243,24 @@ case "$mode" in
                 --diagnostic-root "$D/diagnostic" \
                 --out "$dest"
         ;;
+    urgent-floor)
+        verify
+        shift 2
+        [[ $# -eq 0 ]] || exit 64
+        dest=$(mktemp -d "$D/diagnostic/urgent-floor-$label.XXXXXX")
+        echo "$dest"
+        systemd-run --user --wait --pipe --collect -p CPUQuota=200% -p CPUQuotaPeriodSec=100ms \
+            -p MemoryMax=1536M -p MemorySwapMax=0 -p TasksMax=768 -p RuntimeMaxSec=240s \
+            --working-directory="$src" --setenv="LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" \
+            --setenv=PYTHONDONTWRITEBYTECODE=1 "$bench" -I -B "$src/tools/nn/urgent_floor.py" \
+            --source-root "$src" --artifacts "$D/frozen/$label/artifacts" --label "$label" --out "$dest"
+        ;;
     zygote-test)
         verify
         shift 2
         [[ $# -eq 0 ]] || exit 64
         zygote_python=/var/tmp/aiosqa-home/toolchain/python312
-        systemd-run --user --wait --pipe --collect -p Delegate=yes \
+        systemd-run --user --expand-environment=no --wait --pipe --collect -p Delegate=yes \
             --working-directory="$src/rust" \
             --setenv="PATH=$PATH" \
             --setenv="LANG=${LANG:-C.UTF-8}" \
@@ -418,6 +430,6 @@ case "$mode" in
         "$bench" -B "$h/report.py" --root "$D" --label "$label"
         ;;
     *)
-        echo "source /var/tmp/nn-bcae/env, then $0 {baseline|candidate LABEL|paired LABEL|orders LABEL|resume LABEL|probe LABEL [--disable B7 --track B4]|single LABEL|ablate LABEL B1|diag LABEL [--daemon-env K=V] [--tag NAME]|scale LABEL|matrix LABEL jobs|matrix LABEL dag|accept LABEL|system LABEL|diagnostic-system LABEL|micro LABEL COMMAND [ARGS...]|selftest [LABEL]|observer LABEL {b4|order} [ARGS...]|coldstart LABEL [--rounds N] [--m2-json FILE] [--fork-increment-us N] [--order-zip FILE] [--order-zip-sha256 SHA256]|zygote-probe LABEL|zygote-test LABEL|n3 LABEL [BLOCKS] [WORKERS]|readback LABEL formal/accept-<标签>.<后缀>/evidence|report LABEL|demo LABEL|recovery LABEL}"
+        echo "source /var/tmp/nn-bcae/env, then $0 {baseline|candidate LABEL|paired LABEL|orders LABEL|resume LABEL|probe LABEL [--disable B7 --track B4]|single LABEL|ablate LABEL B1|diag LABEL [--daemon-env K=V] [--tag NAME]|scale LABEL|matrix LABEL jobs|matrix LABEL dag|accept LABEL|system LABEL|diagnostic-system LABEL|micro LABEL COMMAND [ARGS...]|selftest [LABEL]|observer LABEL {b4|order} [ARGS...]|coldstart LABEL [--rounds N] [--m2-json FILE] [--fork-increment-us N] [--order-zip FILE] [--order-zip-sha256 SHA256]|zygote-probe LABEL|zygote-test LABEL|urgent-floor LABEL|n3 LABEL [BLOCKS] [WORKERS]|readback LABEL formal/accept-<标签>.<后缀>/evidence|report LABEL|demo LABEL|recovery LABEL}"
         ;;
 esac

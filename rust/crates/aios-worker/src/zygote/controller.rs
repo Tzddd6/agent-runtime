@@ -111,7 +111,12 @@ impl Controller {
             .env("PATH", env_path)
             .env("LANG", "C.UTF-8")
             .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("AIOS_BACKEND", backend);
+            // The Python probe imports aios.tool.worker in an isolated
+            // interpreter with no site packages, just like the judge.
+            .env(
+                "AIOS_BACKEND",
+                if role.is_none() { "python" } else { backend },
+            );
         if let Some(role) = role {
             launch.env("AIOS_ONESHOT_ROLE", role.as_str());
             match role {
@@ -137,6 +142,7 @@ impl Controller {
             .stdin(Stdio::from(OwnedFd::from(remote.try_clone()?)))
             .stdout(Stdio::from(OwnedFd::from(remote)))
             .spawn()?;
+        drop(launch);
         let mut process = Process {
             child,
             wire: BufReader::new(local),
