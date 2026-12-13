@@ -2861,6 +2861,9 @@ impl Inner {
             }
             metadata["zip_executor"] = checked_zip["executor"].clone();
             metadata["zip_memory_scope"] = checked_zip["memory_scope"].clone();
+            if let Some(mode) = checked_zip.get("template_cow") {
+                metadata["zip_template_cow"] = mode.clone();
+            }
         }
         metadata["zip_worker_spawn"] = json!(zip_timing.spawn_method);
         metadata["zip_worker_timing"] = json!(zip_timing);

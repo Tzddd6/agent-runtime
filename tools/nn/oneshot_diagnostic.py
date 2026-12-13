@@ -9,7 +9,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "benchmarks_v2/nn"))
 from order_stats import load_run, read, summarize
-from order_ab import CAPACITY_CALLS, CAPACITY_ENV, REQUEST, SIZE, SUMMARY_ENV, write
+from order_ab import CAPACITY_CALLS, CAPACITY_ENV, COW_ENV, COW_MODES, REQUEST, SIZE, SUMMARY_ENV, write
 from order_judge import check
 
 
@@ -56,7 +56,9 @@ def audit(path, mode, capacity=False):
     run = load_run(path)
     config = run["config"]
     after = run["meta"]["after"]
-    use_summary = mode == "summary"
+    cow = mode.removeprefix("cow-") if mode.startswith("cow-") else None
+    check(cow is None or cow in COW_MODES, "unknown template optimization")
+    use_summary = mode == "summary" or cow is not None
     if use_summary:
         check(capacity, "summary requires the capacity protocol")
         stats = after.get("console_summary")
@@ -70,6 +72,8 @@ def audit(path, mode, capacity=False):
     expected = {} if mode == "cold" else {"AIOS_NN_ONESHOT": mode}
     if use_summary:
         expected[SUMMARY_ENV] = "1"
+    if cow:
+        expected[COW_ENV] = cow
     if capacity:
         check(mode in ("cold", "both"), "unexpected capacity arm")
         expected[CAPACITY_ENV] = str(CAPACITY_CALLS)
@@ -88,6 +92,10 @@ def audit(path, mode, capacity=False):
         if not row["verified"]:
             continue
         perf, archive = row["performance"], row["artifact"]
+        check(perf["verify_evaluator"].get("template_cow") == cow
+              and archive.get("zip_template_cow") == cow, "template optimization receipt mismatch")
+        prepared = perf["verify_evaluator"].get("suites", {}).get("prepared_runner", False)
+        check(prepared is (cow in ("prepare", "both")), "missing or unexpected precompiled runner")
         wal = row["wal_recovery"]
         check(wal["zip_publish_count"] == 1 and wal["zip_publication"] == "created",
               "missing fresh publication")
@@ -143,7 +151,10 @@ def arm_summary(runs, capacity=False):
     return result
 
 
-def run_block(binary, out, smoke, capacity=False, status_summary=False):
+def run_block(binary, out, smoke, capacity=False, status_summary=False, template_cow=None):
+    if template_cow is not None:
+        check(template_cow in COW_MODES, "invalid template optimization")
+        status_summary = True
     if status_summary:
         capacity = True
     out.mkdir(parents=True, exist_ok=False)
@@ -155,11 +166,16 @@ def run_block(binary, out, smoke, capacity=False, status_summary=False):
         modes = ("cold", "both") if capacity else ("cold", "zip", "judge", "both")
     if status_summary:
         modes = ("both", "summary") if smoke else ("both", "summary", "summary", "both")
+    if template_cow:
+        candidate = "cow-" + template_cow
+        modes = ("summary", candidate) if smoke else ("summary", candidate, candidate, "summary")
     summary = {"kind": "diagnostic", "scored": False, "smoke": smoke, "capacity": capacity,
                "max_model_calls": CAPACITY_CALLS if capacity else 100, "arms": {}}
     progress = {"scored": False, "capacity": capacity, "smoke": smoke, "completed": []}
     if status_summary:
         summary["status_summary"] = progress["status_summary"] = True
+    if template_cow:
+        summary["template_cow"] = progress["template_cow"] = template_cow
     for width in widths:
         by_mode = {}
         for i, mode in enumerate(modes):
@@ -167,8 +183,10 @@ def run_block(binary, out, smoke, capacity=False, status_summary=False):
             cmd = [sys.executable, "-B", str(ROOT / "benchmarks_v2/nn/order_ab.py"),
                    "smoke" if smoke else "single", "--binary", str(binary), "--source", str(ROOT),
                    "--width", str(width), "--out", str(path), "--audit-budget"]
-            if mode == "summary":
+            if mode == "summary" or mode.startswith("cow-"):
                 cmd.extend(["--daemon-env", "AIOS_NN_ONESHOT=both", "--status-summary"])
+                if mode.startswith("cow-"):
+                    cmd.extend(["--template-cow", template_cow])
             elif mode != "cold":
                 cmd.extend(["--daemon-env", "AIOS_NN_ONESHOT=" + mode])
             if capacity:
@@ -206,10 +224,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    variants = {f"cow-{mode}{suffix}": mode for mode in COW_MODES for suffix in ("", "-smoke")}
     parser.add_argument("mode", choices=("smoke", "abba", "capacity-smoke", "capacity",
-                                         "summary-smoke", "summary"))
+                                         "summary-smoke", "summary", *variants))
     options = parser.parse_args()
     run_block(options.binary.resolve(strict=True), options.out,
               smoke=options.mode.endswith("smoke"),
               capacity=options.mode in ("capacity", "capacity-smoke"),
-              status_summary=options.mode in ("summary", "summary-smoke"))
+              status_summary=options.mode in ("summary", "summary-smoke"),
+              template_cow=variants.get(options.mode))

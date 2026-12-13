@@ -149,6 +149,27 @@ class Protocol(unittest.TestCase):
             self.assertEqual(arm.call_args.args[0].daemon_env, {
                 "AIOS_NN_STATUS_SUMMARY": "1", "AIOS_NN_ORDER_MAX_CALLS": "121", "AIOS_NN_ONESHOT": "both"})
 
+    def test_template_settings_are_diagnostic_only(self):
+        with self.assertRaises(order_ab.argparse.ArgumentTypeError):
+            parse_daemon_env(["AIOS_NN_TEMPLATE_COW=freeze"])
+        base = ["order_ab.py", "_arm", "--binary", "aiosd", "--out", "sample",
+                "--width", "32", "--size", "120", "--audit-budget", "--capacity",
+                "--daemon-env", "AIOS_NN_ONESHOT=both"]
+        with mock.patch.object(order_ab, "arm") as arm:
+            for flags in (["--template-cow", "prepare"],
+                          ["--status-summary", "--template-cow", "other"]):
+                with (mock.patch.object(sys, "argv", base + flags),
+                      contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit)):
+                    order_ab.main()
+            for setting in ("prepare", "freeze", "both"):
+                opts = ["--status-summary", "--template-cow", setting]
+                with mock.patch.object(sys, "argv", base + opts):
+                    order_ab.main()
+                self.assertEqual(arm.call_args.args[0].daemon_env, {
+                    "AIOS_NN_TEMPLATE_COW": setting, "AIOS_NN_STATUS_SUMMARY": "1",
+                    "AIOS_NN_ORDER_MAX_CALLS": "121", "AIOS_NN_ONESHOT": "both"})
+            self.assertEqual(arm.call_count, 3)
+
     def test_budget_snapshot_reads_the_order_principal(self):
         name = "order_service_patcher_agent"
         agent = dict(model_calls_used=3, max_model_calls=121, tokens_used=630, max_tokens=200_000,

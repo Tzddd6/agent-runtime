@@ -42,6 +42,8 @@ DEADLINE_NS = 4_000_000_000
 SIZE = 120
 CAPACITY_ENV = "AIOS_NN_ORDER_MAX_CALLS"
 SUMMARY_ENV = "AIOS_NN_STATUS_SUMMARY"
+COW_ENV = "AIOS_NN_TEMPLATE_COW"
+COW_MODES = ("freeze", "prepare", "both")
 CAPACITY_CALLS = 121  # One setup request, then the full batch. Diagnostic only.
 REQUEST = dict(preset="engineering", project="order_service", workers=2,
                queue=True, deterministic_stub=False, tenant_id="default", deadline_ms=4000,
@@ -437,6 +439,8 @@ def launch(args):
         cmd.append("--capacity")
     if getattr(args, "status_summary", False):
         cmd.append("--status-summary")
+    if getattr(args, "template_cow", None):
+        cmd.extend(["--template-cow", args.template_cow])
     for key, value in args.daemon_env.items():
         cmd.extend(["--daemon-env", f"{key}={value}"])
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -471,9 +475,13 @@ def main():
                         help="Isolated cold/both diagnostic with 121 order patcher calls")
     parser.add_argument("--status-summary", action="store_true",
                         help="Enable status summaries only on an audited both capacity arm")
+    parser.add_argument("--template-cow", choices=COW_MODES,
+                        help="Test one template change on the audited 121-call summary arm")
     parser.add_argument("--daemon-env", action="append", default=[], metavar="KEY=VALUE")
     args = parser.parse_args()
     args.daemon_env = parse_daemon_env(args.daemon_env)
+    if args.template_cow and not args.status_summary:
+        parser.error("--template-cow requires --status-summary")
     if args.status_summary and (not args.capacity or args.daemon_env != {"AIOS_NN_ONESHOT": "both"}):
         parser.error("--status-summary requires --capacity with both one-shot workers")
     if args.capacity:
@@ -486,6 +494,8 @@ def main():
             args.daemon_env[CAPACITY_ENV] = str(CAPACITY_CALLS)
             if args.status_summary:
                 args.daemon_env[SUMMARY_ENV] = "1"
+            if args.template_cow:
+                args.daemon_env[COW_ENV] = args.template_cow
     if args.command == "_arm":
         arm(args)
     else:

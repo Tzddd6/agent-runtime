@@ -3,6 +3,7 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
+checkout="$root"
 D=${D:-/var/tmp/nn-bcae}
 export D PYTHONDONTWRITEBYTECODE=1 CARGO_NET_OFFLINE=true
 base=db321b08f68e6c8061ca6d799e5be9fbdb3f6a41
@@ -245,7 +246,7 @@ case "$mode" in
         ;;
     oneshot)
         verify
-        [[ $# == 3 && ( $3 == smoke || $3 == abba || $3 == recovery || $3 == capacity || $3 == capacity-smoke || $3 == summary || $3 == summary-smoke ) ]] || exit 64
+        [[ $# == 3 && ( $3 == smoke || $3 == abba || $3 == recovery || $3 == capacity || $3 == capacity-smoke || $3 == summary || $3 == summary-smoke || $3 =~ ^cow-(freeze|prepare|both)(-smoke)?$ ) ]] || exit 64
         dest=$(mktemp -d "$D/diagnostic/oneshot-$label-$3.XXXXXX")
         echo "$dest"
         if [[ $3 == recovery ]]; then
@@ -278,6 +279,59 @@ case "$mode" in
             --working-directory="$src" --setenv="LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" \
             --setenv=PYTHONDONTWRITEBYTECODE=1 "$bench" -I -B "$src/tools/nn/urgent_floor.py" \
             --source-root "$src" --artifacts "$D/frozen/$label/artifacts" --label "$label" --out "$dest"
+        ;;
+    template-soak)
+        verify
+        [[ $# == 5 || $# == 6 ]] || exit 64
+        phase=$3
+        archive=$(realpath -e "$4")
+        digest=$5
+        [[ $digest =~ ^[0-9a-f]{64}$ && "$(sha256sum "$archive" | cut -d' ' -f1)" == "$digest" ]] || exit 64
+        extra=()
+        case "$phase" in
+            smoke|screen)
+                [[ $# == 5 ]] || exit 64
+                if [[ $phase == smoke ]]; then
+                    rounds=2; modes=(base freeze prepare both)
+                else
+                    rounds=32; modes=(base freeze prepare both both prepare freeze base)
+                fi
+                ;;
+            profile|load)
+                [[ $# == 6 && $6 =~ ^(freeze|prepare|both)$ ]] || exit 64
+                modes=(base "$6" "$6" base)
+                if [[ $phase == profile ]]; then
+                    rounds=48; extra+=(--smaps)
+                else
+                    rounds=256
+                fi
+                ;;
+            *) exit 64 ;;
+        esac
+        # Build in the checkout only after comparison to the frozen source.
+        (
+            cd "$checkout"
+            test "$(git rev-parse HEAD)" = "$(cat "$src/../commit")"
+            clean
+            sha256sum --check --quiet "$src/../source.sha256"
+            cd rust
+            CARGO_TARGET_DIR="$target" cargo build --offline --locked --release -p aios-worker --example template_soak
+        )
+        dest=$(mktemp -d "$D/diagnostic/template-$label-$phase.XXXXXX")
+        echo "$dest"
+        binary="$target/release/examples/template_soak"
+        worker="$D/frozen/$label/bin/aios-worker"
+        sha256sum "$binary" "$worker" "$archive" "$src/tools/nn/template_soak.py" > "$dest/inputs.sha256"
+        for i in "${!modes[@]}"; do
+            setting=${modes[$i]}
+            systemd-run --user --pipe --wait --collect --working-directory="$src" \
+                -p PrivateNetwork=yes -p Delegate=yes -p CPUQuota=200% -p MemoryMax=1G \
+                -p MemorySwapMax=0 -p RuntimeMaxSec=300 --setenv="LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" \
+                "$py" -B "$src/tools/nn/template_soak.py" --binary "$binary" --worker "$worker" \
+                --out "$dest/$i-$setting" --archive "$archive" --sha256 "$digest" \
+                --mode "$setting" --rounds "$rounds" "${extra[@]}"
+        done
+        sha256sum -c --quiet "$dest/inputs.sha256"
         ;;
     zygote-test)
         verify
@@ -454,6 +508,6 @@ case "$mode" in
         "$bench" -B "$h/report.py" --root "$D" --label "$label"
         ;;
     *)
-        echo "source /var/tmp/nn-bcae/env, then $0 {baseline|candidate LABEL|paired LABEL|orders LABEL|resume LABEL|probe LABEL [--disable B7 --track B4]|single LABEL|ablate LABEL B1|diag LABEL [--daemon-env K=V] [--tag NAME]|scale LABEL|matrix LABEL jobs|matrix LABEL dag|accept LABEL|system LABEL|diagnostic-system LABEL|micro LABEL COMMAND [ARGS...]|selftest [LABEL]|observer LABEL {b4|order} [ARGS...]|coldstart LABEL [--rounds N] [--m2-json FILE] [--fork-increment-us N] [--order-zip FILE] [--order-zip-sha256 SHA256]|zygote-probe LABEL|zygote-test LABEL|context-timeline LABEL|urgent-floor LABEL|oneshot LABEL {smoke|abba|recovery|capacity|capacity-smoke|summary|summary-smoke}|n3 LABEL [BLOCKS] [WORKERS]|readback LABEL formal/accept-<标签>.<后缀>/evidence|report LABEL|demo LABEL|recovery LABEL}"
+        echo "source /var/tmp/nn-bcae/env, then $0 {baseline|candidate LABEL|paired LABEL|orders LABEL|resume LABEL|probe LABEL [--disable B7 --track B4]|single LABEL|ablate LABEL B1|diag LABEL [--daemon-env K=V] [--tag NAME]|scale LABEL|matrix LABEL jobs|matrix LABEL dag|accept LABEL|system LABEL|diagnostic-system LABEL|micro LABEL COMMAND [ARGS...]|selftest [LABEL]|observer LABEL {b4|order} [ARGS...]|coldstart LABEL [--rounds N] [--m2-json FILE] [--fork-increment-us N] [--order-zip FILE] [--order-zip-sha256 SHA256]|zygote-probe LABEL|zygote-test LABEL|context-timeline LABEL|urgent-floor LABEL|oneshot LABEL {smoke|abba|recovery|capacity|capacity-smoke|summary|summary-smoke|cow-{freeze,prepare,both}[-smoke]}|template-soak LABEL {smoke|screen|profile|load} ZIP SHA256 [freeze|prepare|both]|n3 LABEL [BLOCKS] [WORKERS]|readback LABEL formal/accept-<标签>.<后缀>/evidence|report LABEL|demo LABEL|recovery LABEL}"
         ;;
 esac

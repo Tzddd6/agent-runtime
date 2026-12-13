@@ -879,9 +879,21 @@ def _kill_and_reap_suites(children: List[Tuple[int, int, float]],
     return waited
 
 
+_PREPARED_ORDER_RUNNER = None
+
+
+def _prepare_order_suite_runner() -> None:
+    # Compile only the fixed harness. Inherit this module's future flags exactly
+    # as the ordinary path does. Both suites still execute with fresh globals.
+    global _PREPARED_ORDER_RUNNER
+    _PREPARED_ORDER_RUNNER = compile(_UNITTEST_RUNNER, "<isolated unittest>", "exec")
+
+
 def _run_forked_order_suites(workspace: Path, timeout: float,
                              stats: Optional[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    runner = compile(_UNITTEST_RUNNER, "<isolated unittest>", "exec")
+    runner = _PREPARED_ORDER_RUNNER
+    if runner is None:
+        runner = compile(_UNITTEST_RUNNER, "<isolated unittest>", "exec")
     children: List[Tuple[int, int, float]] = []
     try:
         for index, name in enumerate(("test_public.py", "test_hidden.py")):
@@ -939,6 +951,8 @@ def _run_forked_order_suites(workspace: Path, timeout: float,
         signal.setitimer(signal.ITIMER_REAL, *previous_timer)
 
     if stats is not None:
+        if runner is _PREPARED_ORDER_RUNNER:
+            stats["prepared_runner"] = True
         stats.update({
             # R1 has no supervisor interpreter, so its boot cost is truly zero.
             "supervisor_boot_us": 0.0,

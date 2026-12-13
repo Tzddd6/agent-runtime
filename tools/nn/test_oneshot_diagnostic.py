@@ -80,7 +80,9 @@ class DiagnosticTests(unittest.TestCase):
         run = dict(config={"daemon_env": env, "disable": ""},
                    meta={"after": {"model_budget": receipt(2, 121 if capacity else 100)}},
                    provider=[{}, {}], rows=[row, {"index": 1, "verified": False, "http": 429}])
-        if mode == "summary":
+        if mode.startswith("cow-"):
+            env["AIOS_NN_TEMPLATE_COW"] = mode[4:]
+        if mode == "summary" or mode.startswith("cow-"):
             env["AIOS_NN_STATUS_SUMMARY"] = "1"
         if stats is not None:
             run["meta"]["after"]["console_summary"] = stats
@@ -91,6 +93,25 @@ class DiagnosticTests(unittest.TestCase):
               patch.object(diag, "load_run", return_value=run),
               patch.object(diag, "summarize", return_value=result)):
             return diag.audit(Path("test"), mode, capacity)[1]
+
+    def test_template_receipts_include_warmup_and_both_roles(self):
+        stats = dict(hits=2, misses=1, hit_bytes=300, entries=30)
+        for mode in diag.COW_MODES:
+            row, warm = example(0), example(-1)
+            for x in (row, warm):
+                x["performance"]["verify_evaluator"]["template_cow"] = mode
+                x["artifact"]["zip_template_cow"] = mode
+                if mode in ("prepare", "both"):
+                    x["performance"]["verify_evaluator"]["suites"] = {"prepared_runner": True}
+            options = dict(capacity=True, env_cap="121", mode="cow-"+mode, stats=stats, warmup=warm)
+            self.assertEqual(self.audit(row, **options)["zip.ZygoteOneShot"], 1)
+            with self.assertRaises(ValueError):
+                self.audit(row, **dict(options, mode="summary"))
+            with self.assertRaises(ValueError):
+                self.audit(row, **dict(options, warmup=example(-1)))
+            del row["artifact"]["zip_template_cow"]
+            with self.assertRaises(ValueError):
+                self.audit(row, **options)
 
     def test_summary_requires_hits_and_a_bounded_cache_only_on_candidate(self):
         stats = dict(hits=2, misses=1, hit_bytes=300, entries=30)
@@ -141,9 +162,13 @@ class DiagnosticTests(unittest.TestCase):
             self.assertTrue(check)
             self.assertIn("--audit-budget", cmd)
             self.assertEqual("--daemon-env" in cmd, mode != "cold")
-            self.assertEqual("--status-summary" in cmd, mode == "summary")
+            self.assertEqual("--status-summary" in cmd, mode == "summary" or mode.startswith("cow-"))
+            if mode.startswith("cow-"):
+                self.assertEqual(cmd[cmd.index("--template-cow") + 1], mode[4:])
+            else:
+                self.assertNotIn("--template-cow", cmd)
             if mode != "cold":
-                self.assertIn("AIOS_NN_ONESHOT=" + ("both" if mode == "summary" else mode), cmd)
+                self.assertIn("AIOS_NN_ONESHOT=" + ("both" if mode == "summary" or mode.startswith("cow-") else mode), cmd)
             calls.append((int(path.parent.name), mode, "--capacity" in cmd))
 
         def fake_audit(path, mode, capacity):
@@ -176,6 +201,13 @@ class DiagnosticTests(unittest.TestCase):
                 widths = (16,) if smoke else (16, 32)
                 self.assertEqual(calls, [(w, m, True) for w in widths for m in modes])
                 self.assertTrue(diag.read(out / "diagnostic.json")["capacity"])
+            for smoke in (True, False):
+                calls = []
+                out = Path(tmp) / f"cow-{smoke}"
+                diag.run_block("binary", out, smoke, template_cow="both")
+                modes = ("summary", "cow-both") if smoke else ("summary", "cow-both", "cow-both", "summary")
+                widths = (16,) if smoke else (16, 32)
+                self.assertEqual(calls, [(w, m, True) for w in widths for m in modes])
             out = Path(tmp) / "interrupt"
             audit.side_effect = KeyboardInterrupt
             with self.assertRaises(KeyboardInterrupt):

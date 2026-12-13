@@ -98,6 +98,7 @@ fn check_suites(result: &mut Value, files: &Value, pass: bool) {
 
 fn exercise(config: ExecutorConfig, fix: &Value, broken: &Value) -> Vec<Value> {
     let warm = config.oneshot_zygote.is_some();
+    let cow = std::env::var("AIOS_NN_TEMPLATE_COW").ok().filter(|_| warm);
     let executor = NativeExecutor::new(config).expect("judge executor");
     let attempts = tempfile::tempdir().unwrap();
     let limits = ResourceLimits {
@@ -175,6 +176,16 @@ fn exercise(config: ExecutorConfig, fix: &Value, broken: &Value) -> Vec<Value> {
             timing["launch_mode"],
             if warm { "zygote_oneshot" } else { "cold_exec" }
         );
+        assert_eq!(
+            timing.get("template_cow"),
+            cow.as_ref().map(|v| json!(v)).as_ref()
+        );
+        assert_eq!(
+            timing["suites"]
+                .get("prepared_runner")
+                .is_some_and(|value| value == true),
+            matches!(cow.as_deref(), Some("prepare" | "both"))
+        );
         for key in [
             "launch_cpu_us",
             "judge_cpu_us",
@@ -240,4 +251,16 @@ fn judge_preserves_cold_receipts_isolation_and_gate() {
     cold.oneshot_zygote = None;
     let baseline = exercise(cold, &fix, &broken);
     assert_eq!(exercise(warm, &fix, &broken), baseline);
+    // Isolate each controller configuration without mutating the test process.
+    if std::env::var_os("AIOS_NN_TEMPLATE_COW").is_none() {
+        for mode in ["freeze", "prepare", "both"] {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--test-threads=1", "--nocapture"])
+                .env("AIOS_NN_TEMPLATE_COW", mode)
+                .env("AIOS_ZYGOTE_TEST_REQUIRE_DELEGATED", "1")
+                .status()
+                .expect("delegated judge comparison");
+            assert!(status.success(), "judge comparison failed for {mode}");
+        }
+    }
 }

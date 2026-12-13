@@ -154,6 +154,8 @@ def main():
             'self_total_cpu_us': time.process_time_ns() // 1000,
             'suites': stats,
         }
+        if '_AIOS_TEMPLATE_COW' in globals():
+            evaluator_timing['template_cow'] = _AIOS_TEMPLATE_COW
         response = {'task_id': payload['id'], 'result': result, 'evaluator_timing': evaluator_timing}
         result_path.write_text(json.dumps(response, ensure_ascii=False), encoding='utf-8')
         return 0

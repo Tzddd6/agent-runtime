@@ -12,12 +12,58 @@ use std::path::{Path, PathBuf};
 use super::{invalid, OneShotProfile};
 
 const WARM: &str = include_str!("python_resident.py");
+pub(super) const TEMPLATE_COW_ENV: &str = "AIOS_NN_TEMPLATE_COW";
+
+pub(super) fn template_cow_mode() -> io::Result<Option<&'static str>> {
+    match std::env::var(TEMPLATE_COW_ENV).as_deref() {
+        Ok("freeze") => Ok(Some("freeze")),
+        Ok("prepare") => Ok(Some("prepare")),
+        Ok("both") => Ok(Some("both")),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        _ => Err(invalid(
+            "Expected AIOS_NN_TEMPLATE_COW=freeze, prepare or both",
+        )),
+    }
+}
+
+// Run before any role imports. The template never handles a ticket in Python.
+const TEMPLATE_START: &str = r#"
+import gc as _aios_gc
+import os
+_AIOS_TEMPLATE_COW = os.environ.pop("AIOS_NN_TEMPLATE_COW")
+_AIOS_TEMPLATE_ROLE = os.environ["AIOS_ONESHOT_ROLE"]
+_AIOS_FREEZE = _AIOS_TEMPLATE_COW in ("freeze", "both")
+if _AIOS_FREEZE:
+    _aios_gc.disable()
+
+def _aios_activate_child():
+    if _AIOS_FREEZE:
+        _aios_gc.enable()
+    if not _aios_gc.isenabled():
+        raise RuntimeError("worker GC is disabled")
+"#;
+
+// Freeze once, after the role bootstrap frame has returned. Counting the
+// permanent generation walks its entire list, so never repeat it per attempt.
+const TEMPLATE_READY: &str = r#"
+_aios_frozen = 0
+if _AIOS_FREEZE:
+    if _aios_gc.isenabled():
+        raise RuntimeError("template enabled GC during preload")
+    _aios_gc.freeze()
+    _aios_frozen = _aios_gc.get_freeze_count()
+    if _aios_frozen <= 0:
+        raise RuntimeError("template failed to freeze tracked objects")
+print(f"AIOS_TEMPLATE_COW role={_AIOS_TEMPLATE_ROLE} mode={_AIOS_TEMPLATE_COW} frozen={_aios_frozen}",
+      file=sys.stderr, flush=True)
+"#;
 
 type ForkHook = unsafe extern "C" fn();
 type Run = unsafe extern "C" fn(*const libc::c_char, *mut libc::c_void) -> libc::c_int;
 
 pub(super) struct Interpreter {
     pub(super) role: Option<OneShotProfile>,
+    pub(super) template_cow: Option<&'static str>,
     pub(super) executable: PathBuf,
     // CPython borrows the program name on versions that keep the pointer.
     _program: Vec<libc::wchar_t>,
@@ -41,6 +87,11 @@ impl Interpreter {
             Ok("judge") => Some(OneShotProfile::Judge),
             Err(std::env::VarError::NotPresent) => None,
             _ => return Err(invalid("Invalid one-shot zygote role")),
+        };
+        let template_cow = if role.is_some() {
+            template_cow_mode()?
+        } else {
+            None
         };
         let library = paths.library.canonicalize()?;
         let project = paths.project.canonicalize()?;
@@ -99,6 +150,7 @@ impl Interpreter {
                 std::mem::transmute(symbol(handle, c"Py_IsInitialized")?);
             let result = Self {
                 role,
+                template_cow,
                 executable: PathBuf::from(executable),
                 _program: program,
                 before_fork: std::mem::transmute::<*mut libc::c_void, ForkHook>(symbol(
@@ -157,7 +209,13 @@ impl Interpreter {
                 python_literal(project)?
             ),
         };
+        if template_cow.is_some() {
+            interpreter.eval(TEMPLATE_START)?;
+        }
         interpreter.eval(&bootstrap)?;
+        if template_cow.is_some() {
+            interpreter.eval(TEMPLATE_READY)?;
+        }
         Ok(interpreter)
     }
 

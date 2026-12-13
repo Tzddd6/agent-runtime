@@ -46,12 +46,18 @@ pub(super) fn run(
         }
         let identity = verify(python, parent)
             .map_err(|error| tools::invalid(format!("delivery verification failed: {error}")))?;
-        Ok(json!({
+        let mut verified = json!({
             "zip_unpacked_test_passed": true,
             "sandbox": sandbox,
             "executor": identity,
             "memory_scope": "post_fork",
-        }))
+        });
+        // verify() requires PID 1 to have restored GC and completed the real
+        // verifier successfully. No extra control FD enters the sandbox.
+        if let Some(mode) = python.template_cow {
+            verified["template_cow"] = json!(mode);
+        }
+        Ok(verified)
     })
 }
 

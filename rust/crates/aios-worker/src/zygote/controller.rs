@@ -119,6 +119,9 @@ impl Controller {
             );
         if let Some(role) = role {
             launch.env("AIOS_ONESHOT_ROLE", role.as_str());
+            if let Some(mode) = super::python::template_cow_mode()? {
+                launch.env(super::python::TEMPLATE_COW_ENV, mode);
+            }
             match role {
                 OneShotProfile::Judge => {
                     launch.env("AIOS_BACKEND", "python");

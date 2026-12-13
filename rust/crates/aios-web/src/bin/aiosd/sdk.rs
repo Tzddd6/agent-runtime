@@ -149,6 +149,16 @@ impl Sdk {
                         .into(),
                 ),
             };
+        if let Some(mode) = env::var_os("AIOS_NN_TEMPLATE_COW") {
+            if !matches!(mode.to_str(), Some("freeze" | "prepare" | "both"))
+                || !oneshot_zygote
+                    .as_ref()
+                    .is_some_and(|cfg| cfg.zip && cfg.judge)
+                || order_budget != super::order_budget::OrderBudget::Capacity121
+            {
+                return Err("AIOS_NN_TEMPLATE_COW needs an explicit 121-call dual-template diagnostic and freeze, prepare or both".into());
+            }
+        }
         let worker = binary
             .map(|worker_binary| {
                 ProcessService::with_python_fixture(

@@ -36,12 +36,21 @@ import stat, sys, zipfile
 
 root = Path(sys.argv[1])
 public = f'''
-import errno, os, socket, sys
+import errno, gc, os, socket, sys
 from pathlib import Path
 from fixture import total
 assert total() == 42
 assert sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode
 assert sys.flags.utf8_mode
+assert gc.isenabled()
+assert "AIOS_NN_TEMPLATE_COW" not in os.environ
+for fd in range(3, 64):
+    try:
+        os.fstat(fd)
+    except OSError as error:
+        assert error.errno == errno.EBADF
+    else:
+        raise AssertionError("unexpected verifier file descriptor")
 assert (os.getpid(), os.getppid()) == (1, 0)
 assert not hasattr(sys, "_zip_probe")
 sys._zip_probe = True
@@ -151,6 +160,11 @@ fn attempt(
 
 fn assert_isolated(value: &Value, hot: bool) {
     assert_eq!(value["zip_unpacked_test_passed"], true);
+    let cow = std::env::var("AIOS_NN_TEMPLATE_COW").ok().filter(|_| hot);
+    assert_eq!(
+        value.get("template_cow"),
+        cow.as_ref().map(|v| json!(v)).as_ref()
+    );
     let report = &value["sandbox"];
     assert_eq!(report["no_new_privs_applied"], true);
     assert_eq!(report["rlimits_applied"], true);
@@ -271,5 +285,17 @@ fn zip_preload_rechecks_files_network_pid_and_failure_matrix() {
             "AIOS_ZIP_MATRIX hot={hot} rejected={} valid={valid}",
             REJECT.len()
         );
+    }
+    // Reuse the full cold/hot failure matrix with fresh, process-local settings.
+    if std::env::var_os("AIOS_NN_TEMPLATE_COW").is_none() {
+        for mode in ["freeze", "prepare", "both"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--test-threads=1", "--nocapture"])
+                .env("AIOS_NN_TEMPLATE_COW", mode)
+                .env("AIOS_ZYGOTE_TEST_REQUIRE_DELEGATED", "1")
+                .status()
+                .expect("delegated ZIP comparison");
+            assert!(status.success(), "ZIP comparison failed for {mode}");
+        }
     }
 }
