@@ -460,9 +460,8 @@ impl Backend for ConsoleRuntime {
             _ => {}
         }
         match (method, path) {
-            ("GET", "/core/status") => Reply::json(
-                200,
-                json!({
+            ("GET", "/core/status") => {
+                let mut status = json!({
                     "runtime_available": true,
                     "rpc_available": true,
                     "harmony_available": true,
@@ -471,12 +470,16 @@ impl Backend for ConsoleRuntime {
                     "supported_projects": native_engineering::SUPPORTED_PROJECTS,
                     "drf": self.sdk.drf_snapshot(),
                     "psi_preemption": self.runtime_psi.snapshot(),
-                }),
-            ),
+                });
+                if let Some(stats) = self.records.summary_stats() {
+                    status["console_summary"] = stats;
+                }
+                Reply::json(200, status)
+            }
             ("GET", "/api/status") => {
                 let jobs = self
                     .records
-                    .list_console_jobs()
+                    .status_jobs()
                     .unwrap_or_default()
                     .into_iter()
                     .map(|job| {

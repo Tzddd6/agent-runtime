@@ -133,6 +133,22 @@ class Protocol(unittest.TestCase):
                     order_ab.main()
             self.assertEqual(arm.call_count, 2)
 
+    def test_summary_only_on_audited_both_capacity_arm(self):
+        with self.assertRaises(order_ab.argparse.ArgumentTypeError):
+            parse_daemon_env(["AIOS_NN_STATUS_SUMMARY=1"])
+        base = ["order_ab.py", "_arm", "--binary", "aiosd", "--out", "sample",
+                "--width", "16", "--size", "120", "--audit-budget", "--status-summary"]
+        both = ["--daemon-env", "AIOS_NN_ONESHOT=both"]
+        with mock.patch.object(order_ab, "arm") as arm:
+            for flags in (["--capacity"], both):
+                with (mock.patch.object(sys, "argv", base + flags),
+                      contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit)):
+                    order_ab.main()
+            with mock.patch.object(sys, "argv", base + ["--capacity"] + both):
+                order_ab.main()
+            self.assertEqual(arm.call_args.args[0].daemon_env, {
+                "AIOS_NN_STATUS_SUMMARY": "1", "AIOS_NN_ORDER_MAX_CALLS": "121", "AIOS_NN_ONESHOT": "both"})
+
     def test_budget_snapshot_reads_the_order_principal(self):
         name = "order_service_patcher_agent"
         agent = dict(model_calls_used=3, max_model_calls=121, tokens_used=630, max_tokens=200_000,
@@ -140,10 +156,16 @@ class Protocol(unittest.TestCase):
         drf = dict(agents={name: agent, "other": {}}, global_model_calls={"limit": 1000, "used": 3},
                    global_output_tokens={"limit": 1_000_000, "used": 630})
         with mock.patch.object(order_ab, "request", return_value=(200, json.dumps({"drf": drf}))) as request:
-            snapshot = order_ab.model_budget_snapshot(42)
+            snapshot = order_ab.diagnostic_snapshot(42)
         request.assert_called_once_with(42, "/core/status")
-        self.assertEqual(snapshot, dict(agent=name, global_model_calls=drf["global_model_calls"],
-                                        global_output_tokens=drf["global_output_tokens"], **agent))
+        budget = dict(agent=name, global_model_calls=drf["global_model_calls"],
+                      global_output_tokens=drf["global_output_tokens"], **agent)
+        self.assertEqual(snapshot, {"model_budget": budget})
+        stats = dict(hits=2, misses=1, entries=1, hit_bytes=300)
+        raw = json.dumps({"drf": drf, "console_summary": stats})
+        with mock.patch.object(order_ab, "request", return_value=(200, raw)) as request:
+            self.assertEqual(order_ab.diagnostic_snapshot(42), dict(model_budget=budget, console_summary=stats))
+        request.assert_called_once_with(42, "/core/status")
 
     def test_cpu_metrics_keep_missing_observations_as_none(self):
         empty = cpu_metrics([])
@@ -308,7 +330,7 @@ class Protocol(unittest.TestCase):
             args.out = Path(tmp) / "formal"
             order_ab.launch(args)
             cmd = run.call_args.args[0]
-            for flag in ("--capacity", "--audit-budget", "--daemon-env"):
+            for flag in ("--capacity", "--audit-budget", "--daemon-env", "--status-summary"):
                 self.assertNotIn(flag, cmd)
             args.out = Path(tmp) / "capacity"
             args.audit_budget = args.capacity = True

@@ -1,4 +1,4 @@
-use crate::records::{identity, invalid, read_json, reject_link, write_json};
+use crate::records::{identity, invalid, read_json, read_record_bytes, reject_link, write_json};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -76,11 +76,23 @@ impl ConsoleIndex {
     }
 }
 
+const SUMMARY_WINDOW: usize = 30;
+const MAX_CACHED_RECORD: usize = 64 * 1024;
+
+#[derive(Default)]
+struct ConsoleSummaries {
+    entries: HashMap<PathBuf, (Box<[u8]>, Value)>,
+    hits: u64,
+    misses: u64,
+    hit_bytes: u64,
+}
+
 #[derive(Clone)]
 pub struct JobStore {
     root: PathBuf,
     layout: JobLayout,
     console_index: Arc<Mutex<ConsoleIndex>>,
+    summaries: Arc<Mutex<ConsoleSummaries>>,
 }
 
 impl JobStore {
@@ -91,6 +103,7 @@ impl JobStore {
             root: root.to_owned(),
             layout,
             console_index: Arc::default(),
+            summaries: Arc::default(),
         })
     }
 
@@ -196,7 +209,10 @@ impl JobStore {
         if self.layout != JobLayout::Console {
             return Err(invalid("Expected a console job store"));
         }
-        let mut data = read_json(&self.path(id)?, self.limit())?;
+        Self::console_data(id, read_json(&self.path(id)?, self.limit())?)
+    }
+
+    fn console_data(id: &str, mut data: Value) -> io::Result<Value> {
         if data["id"] != id || data.get("status").is_none() {
             return Err(invalid("Invalid console job record"));
         }
@@ -206,43 +222,213 @@ impl JobStore {
         Ok(data)
     }
 
-    fn load_console(&self, limit: usize) -> io::Result<Vec<Value>> {
+    fn console_window(&self, limit: usize) -> io::Result<Vec<PathBuf>> {
         // The Python console chooses the newest filenames first. An unreadable
         // record occupies its place in that window and must not revive an older job.
-        let paths = {
-            let mut index = self.console_index.lock().unwrap_or_else(|e| e.into_inner());
-            index.refresh(&self.root)?;
-            index
-                .by_time
-                .iter()
-                .rev()
-                .take(limit)
-                .map(|(_, path)| path.clone())
-                .collect::<Vec<_>>()
-        };
+        let mut index = self.console_index.lock().unwrap_or_else(|e| e.into_inner());
+        index.refresh(&self.root)?;
+        Ok(index
+            .by_time
+            .iter()
+            .rev()
+            .take(limit)
+            .map(|(_, path)| path.clone())
+            .collect())
+    }
+
+    fn load_console(&self, limit: usize) -> io::Result<Vec<Value>> {
         let mut jobs = Vec::new();
-        for path in paths.into_iter().rev() {
-            let Ok(mut data) = read_json(&path, self.limit()) else {
-                continue;
-            };
+        for path in self.console_window(limit)?.into_iter().rev() {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if data["id"] != stem || data.get("status").is_none() {
-                continue;
+            if let Ok(data) =
+                read_json(&path, self.limit()).and_then(|value| Self::console_data(stem, value))
+            {
+                jobs.push(data);
             }
-            if matches!(data["status"].as_str(), Some("running" | "cancelling")) {
-                data["status"] = json!("interrupted");
-            }
-            jobs.push(data);
         }
         Ok(jobs)
+    }
+
+    /// Reuse only the status projection of a byte-identical, freshly read record.
+    /// This lock serializes snapshot readers only. Saves never acquire it.
+    pub fn load_console_summaries(&self) -> io::Result<Vec<Value>> {
+        if self.layout != JobLayout::Console {
+            return Err(invalid("Expected a console job store"));
+        }
+        let mut cache = self.summaries.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.root.try_exists()? {
+            cache.entries.clear();
+            return Ok(Vec::new());
+        }
+        let paths = self.console_window(SUMMARY_WINDOW)?;
+        let mut previous = std::mem::take(&mut cache.entries);
+        let mut jobs = Vec::with_capacity(paths.len());
+        for path in paths.into_iter().rev() {
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Ok(bytes) = read_record_bytes(&path, self.limit()) else {
+                continue;
+            };
+            if let Some((raw, summary)) = previous.remove(&path) {
+                if raw.as_ref() == bytes.as_slice() {
+                    cache.hits = cache.hits.saturating_add(1);
+                    cache.hit_bytes = cache.hit_bytes.saturating_add(raw.len() as u64);
+                    jobs.push(summary.clone());
+                    cache.entries.insert(path, (raw, summary));
+                    continue;
+                }
+            }
+            cache.misses = cache.misses.saturating_add(1);
+            let Ok(value) = serde_json::from_slice(&bytes) else {
+                continue;
+            };
+            let Ok(data) = Self::console_data(stem, value) else {
+                continue;
+            };
+            let summary = json!({
+                "id": data["id"], "preset": data["preset"], "project": data["project"],
+                "policy": data["policy"], "status": data["status"], "finished": data["finished"],
+            });
+            if bytes.len() <= MAX_CACHED_RECORD {
+                cache
+                    .entries
+                    .insert(path, (bytes.into_boxed_slice(), summary.clone()));
+            }
+            jobs.push(summary);
+        }
+        Ok(jobs)
+    }
+
+    /// Hits and misses count bounded record reads, including JSON parse failures.
+    pub fn console_summary_stats(&self) -> Value {
+        let cache = self.summaries.lock().unwrap_or_else(|e| e.into_inner());
+        json!({
+            "hits": cache.hits,
+            "misses": cache.misses,
+            "hit_bytes": cache.hit_bytes,
+            "entries": cache.entries.len() as u64,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn summaries_share_hits_but_revalidate_equal_length_edits_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JobStore::open(dir.path(), JobLayout::Console).unwrap();
+        let reader = store.clone();
+        let path = dir.path().join("native01.json");
+        let mut job = json!({"id":"native01","status":"running","project":"order_service",
+            "events":[1,2,3],"preset":"engineering","policy":"fair","finished":null});
+        store.save(&job).unwrap();
+        let size = fs::metadata(&path).unwrap().len();
+        let first = reader.load_console_summaries().unwrap();
+        assert_eq!(
+            first,
+            [json!({"id":"native01","status":"interrupted",
+            "project":"order_service","preset":"engineering","policy":"fair","finished":null})]
+        );
+        assert_eq!(store.load_console_summaries().unwrap(), first);
+        assert_eq!(
+            store.console_summary_stats(),
+            json!({"hits":1,"misses":1,"hit_bytes":size,"entries":1})
+        );
+        job["policy"] = json!("fifo");
+        fs::write(&path, job.to_string()).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), size);
+        assert_eq!(
+            reader.load_console_summaries().unwrap()[0]["policy"],
+            "fifo"
+        );
+        assert_eq!(store.load(30).unwrap()[0]["events"], job["events"]);
+        assert_eq!(store.console_summary_stats()["misses"], 2);
+        job["status"] = json!("cancelling");
+        store.save(&job).unwrap();
+        assert_eq!(
+            reader.load_console_summaries().unwrap()[0]["status"],
+            "interrupted"
+        );
+        fs::write(&path, b"{").unwrap();
+        assert!(reader.load_console_summaries().unwrap().is_empty());
+        assert_eq!(store.console_summary_stats()["entries"], 0);
+        store.save(&job).unwrap();
+        assert_eq!(reader.load_console_summaries().unwrap().len(), 1);
+        fs::remove_file(&path).unwrap();
+        assert!(reader.load_console_summaries().unwrap().is_empty());
+        assert_eq!(store.console_summary_stats()["entries"], 0);
+    }
+
+    #[test]
+    fn summaries_respect_record_and_cache_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JobStore::open(dir.path(), JobLayout::Console).unwrap();
+        let path = dir.path().join("native01.json");
+        let mut bytes = json!({"id":"native01","status":"succeeded","finished":42})
+            .to_string()
+            .into_bytes();
+        bytes.resize(MAX_CACHED_RECORD, b' ');
+        fs::write(&path, &bytes).unwrap();
+        let expected = store.load_console_summaries().unwrap();
+        assert_eq!(expected[0]["finished"], 42);
+        assert_eq!(store.console_summary_stats()["entries"], 1);
+        for size in [MAX_CACHED_RECORD + 1, store.limit()] {
+            bytes.resize(size, b' ');
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(store.load_console_summaries().unwrap(), expected);
+            assert_eq!(store.console_summary_stats()["entries"], 0);
+        }
+        bytes.push(b' ');
+        fs::write(&path, &bytes).unwrap();
+        assert!(store.load_console_summaries().unwrap().is_empty());
+        assert!(store.load(30).unwrap().is_empty());
+    }
+
+    #[test]
+    fn summaries_never_fill_a_bad_window_slot_from_older_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JobStore::open(dir.path(), JobLayout::Console).unwrap();
+        for i in 0..=SUMMARY_WINDOW {
+            let id = format!("native{i:02}");
+            store.save(&json!({"id":id,"status":"queued"})).unwrap();
+        }
+        let full = store.load(SUMMARY_WINDOW).unwrap();
+        let first = store.load_console_summaries().unwrap();
+        assert_eq!(first.len(), SUMMARY_WINDOW);
+        assert_eq!(store.console_summary_stats()["entries"], SUMMARY_WINDOW);
+        for (summary, job) in first.iter().zip(&full) {
+            assert_eq!(summary["id"], job["id"]);
+        }
+        let newest = full.last().unwrap()["id"].as_str().unwrap();
+        fs::write(store.path(newest).unwrap(), b"{}").unwrap();
+        assert_eq!(
+            store.load_console_summaries().unwrap(),
+            &first[..SUMMARY_WINDOW - 1]
+        );
+        assert_eq!(store.console_summary_stats()["entries"], SUMMARY_WINDOW - 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_summary_cannot_be_served_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JobStore::open(dir.path(), JobLayout::Console).unwrap();
+        store
+            .save(&json!({"id":"native01","status":"queued"}))
+            .unwrap();
+        assert_eq!(store.load_console_summaries().unwrap().len(), 1);
+        let path = store.path("native01").unwrap();
+        let target = dir.path().join("target");
+        fs::rename(&path, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(store.load_console_summaries().unwrap().is_empty());
+        assert_eq!(store.console_summary_stats()["entries"], 0);
+    }
+
     #[test]
     fn saves_update_the_window_without_resetting_reconciliation() {
         let dir = tempfile::tempdir().unwrap();

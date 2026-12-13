@@ -73,20 +73,34 @@ class DiagnosticTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             diag.budget_failures(run, True)
 
-    def audit(self, row, capacity=False, env_cap=None, warmup=None, **overrides):
+    def audit(self, row, capacity=False, env_cap=None, warmup=None, mode="both", stats=None, **overrides):
         env = {"AIOS_NN_ONESHOT": "both"}
         if env_cap is not None:
             env["AIOS_NN_ORDER_MAX_CALLS"] = env_cap
         run = dict(config={"daemon_env": env, "disable": ""},
                    meta={"after": {"model_budget": receipt(2, 121 if capacity else 100)}},
                    provider=[{}, {}], rows=[row, {"index": 1, "verified": False, "http": 429}])
+        if mode == "summary":
+            env["AIOS_NN_STATUS_SUMMARY"] = "1"
+        if stats is not None:
+            run["meta"]["after"]["console_summary"] = stats
         result = dict(publication_audit={"passed": True}, oom_kills=0, leftover_groups=0,
                       verified=1, http_429=1, attempts=2)
         result.update(overrides)
         with (patch.object(diag, "read", return_value=warmup or example(-1)),
               patch.object(diag, "load_run", return_value=run),
               patch.object(diag, "summarize", return_value=result)):
-            return diag.audit(Path("test"), "both", capacity)[1]
+            return diag.audit(Path("test"), mode, capacity)[1]
+
+    def test_summary_requires_hits_and_a_bounded_cache_only_on_candidate(self):
+        stats = dict(hits=2, misses=1, hit_bytes=300, entries=30)
+        hits = self.audit(example(0), True, "121", mode="summary", stats=stats)
+        self.assertEqual(hits, self.audit(example(0), True, "121"))
+        for bad in (None, dict(stats, hits=0), dict(stats, entries=31), dict(stats, hit_bytes=0)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.audit(example(0), True, "121", mode="summary", stats=bad)
+        with self.assertRaises(ValueError):
+            self.audit(example(0), True, "121", stats=stats)
 
     def test_capacity_is_explicit_even_below_the_normal_cap(self):
         self.assertEqual(self.audit(example(0), True, "121"), self.audit(example(0)))
@@ -127,8 +141,9 @@ class DiagnosticTests(unittest.TestCase):
             self.assertTrue(check)
             self.assertIn("--audit-budget", cmd)
             self.assertEqual("--daemon-env" in cmd, mode != "cold")
+            self.assertEqual("--status-summary" in cmd, mode == "summary")
             if mode != "cold":
-                self.assertIn("AIOS_NN_ONESHOT=" + mode, cmd)
+                self.assertIn("AIOS_NN_ONESHOT=" + ("both" if mode == "summary" else mode), cmd)
             calls.append((int(path.parent.name), mode, "--capacity" in cmd))
 
         def fake_audit(path, mode, capacity):
@@ -153,6 +168,14 @@ class DiagnosticTests(unittest.TestCase):
                 summary = diag.read(out / "diagnostic.json")
                 self.assertFalse(summary["scored"])
                 self.assertEqual(summary["max_model_calls"], 121 if capacity else 100)
+            for smoke in (True, False):
+                calls = []
+                out = Path(tmp) / f"summary-{smoke}"
+                diag.run_block("binary", out, smoke, status_summary=True)
+                modes = ("both", "summary") if smoke else ("both", "summary", "summary", "both")
+                widths = (16,) if smoke else (16, 32)
+                self.assertEqual(calls, [(w, m, True) for w in widths for m in modes])
+                self.assertTrue(diag.read(out / "diagnostic.json")["capacity"])
             out = Path(tmp) / "interrupt"
             audit.side_effect = KeyboardInterrupt
             with self.assertRaises(KeyboardInterrupt):

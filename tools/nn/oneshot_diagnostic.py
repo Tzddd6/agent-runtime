@@ -9,7 +9,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "benchmarks_v2/nn"))
 from order_stats import load_run, read, summarize
-from order_ab import CAPACITY_CALLS, CAPACITY_ENV, REQUEST, SIZE, write
+from order_ab import CAPACITY_CALLS, CAPACITY_ENV, REQUEST, SIZE, SUMMARY_ENV, write
 from order_judge import check
 
 
@@ -55,7 +55,21 @@ def budget_failures(run, capacity=False):
 def audit(path, mode, capacity=False):
     run = load_run(path)
     config = run["config"]
+    after = run["meta"]["after"]
+    use_summary = mode == "summary"
+    if use_summary:
+        check(capacity, "summary requires the capacity protocol")
+        stats = after.get("console_summary")
+        check(isinstance(stats, dict) and all(type(stats.get(k)) is int and stats[k] >= 0
+              for k in ("hits", "misses", "hit_bytes", "entries"))
+              and stats["hits"] > 0 and stats["hit_bytes"] > 0 and stats["entries"] <= 30,
+              "missing, unused or oversized console summary")
+        mode = "both"  # Same worker, judge and ZIP checks as the control.
+    else:
+        check("console_summary" not in after, "unexpected console summary on control")
     expected = {} if mode == "cold" else {"AIOS_NN_ONESHOT": mode}
+    if use_summary:
+        expected[SUMMARY_ENV] = "1"
     if capacity:
         check(mode in ("cold", "both"), "unexpected capacity arm")
         expected[CAPACITY_ENV] = str(CAPACITY_CALLS)
@@ -111,6 +125,8 @@ def arm_summary(runs, capacity=False):
     result["budget_rejected_per_120"] = 120 * result["budget_rejected"] / result["attempts"]
     result["total_not_verified"] = result["attempts"] - result["verified"]
     result["drf_receipts"] = [run["meta"]["after"]["model_budget"] for run in runs]
+    if "console_summary" in runs[0]["meta"]["after"]:
+        result["console_summary_receipts"] = [run["meta"]["after"]["console_summary"] for run in runs]
     if capacity and all(run["config"]["size"] == SIZE for run in runs):
         result["on_time_by_run"] = [run["meta"]["on_time"] for run in runs]
         result["mean_at_least_110"] = result["on_time_per_120"] >= 110
@@ -127,7 +143,9 @@ def arm_summary(runs, capacity=False):
     return result
 
 
-def run_block(binary, out, smoke, capacity=False):
+def run_block(binary, out, smoke, capacity=False, status_summary=False):
+    if status_summary:
+        capacity = True
     out.mkdir(parents=True, exist_ok=False)
     identity = None
     groups = set()
@@ -135,9 +153,13 @@ def run_block(binary, out, smoke, capacity=False):
     modes = ("cold", "both", "both", "cold")
     if smoke:
         modes = ("cold", "both") if capacity else ("cold", "zip", "judge", "both")
+    if status_summary:
+        modes = ("both", "summary") if smoke else ("both", "summary", "summary", "both")
     summary = {"kind": "diagnostic", "scored": False, "smoke": smoke, "capacity": capacity,
                "max_model_calls": CAPACITY_CALLS if capacity else 100, "arms": {}}
     progress = {"scored": False, "capacity": capacity, "smoke": smoke, "completed": []}
+    if status_summary:
+        summary["status_summary"] = progress["status_summary"] = True
     for width in widths:
         by_mode = {}
         for i, mode in enumerate(modes):
@@ -145,7 +167,9 @@ def run_block(binary, out, smoke, capacity=False):
             cmd = [sys.executable, "-B", str(ROOT / "benchmarks_v2/nn/order_ab.py"),
                    "smoke" if smoke else "single", "--binary", str(binary), "--source", str(ROOT),
                    "--width", str(width), "--out", str(path), "--audit-budget"]
-            if mode != "cold":
+            if mode == "summary":
+                cmd.extend(["--daemon-env", "AIOS_NN_ONESHOT=both", "--status-summary"])
+            elif mode != "cold":
                 cmd.extend(["--daemon-env", "AIOS_NN_ONESHOT=" + mode])
             if capacity:
                 cmd.append("--capacity")
@@ -182,8 +206,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("mode", choices=("smoke", "abba", "capacity-smoke", "capacity"))
+    parser.add_argument("mode", choices=("smoke", "abba", "capacity-smoke", "capacity",
+                                         "summary-smoke", "summary"))
     options = parser.parse_args()
     run_block(options.binary.resolve(strict=True), options.out,
-              smoke=options.mode in ("smoke", "capacity-smoke"),
-              capacity=options.mode in ("capacity", "capacity-smoke"))
+              smoke=options.mode.endswith("smoke"),
+              capacity=options.mode in ("capacity", "capacity-smoke"),
+              status_summary=options.mode in ("summary", "summary-smoke"))

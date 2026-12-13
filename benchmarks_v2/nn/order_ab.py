@@ -41,6 +41,7 @@ INTERVAL_NS = 125_000_000
 DEADLINE_NS = 4_000_000_000
 SIZE = 120
 CAPACITY_ENV = "AIOS_NN_ORDER_MAX_CALLS"
+SUMMARY_ENV = "AIOS_NN_STATUS_SUMMARY"
 CAPACITY_CALLS = 121  # One setup request, then the full batch. Diagnostic only.
 REQUEST = dict(preset="engineering", project="order_service", workers=2,
                queue=True, deterministic_stub=False, tenant_id="default", deadline_ms=4000,
@@ -158,16 +159,21 @@ def pressure_totals(group):
     return result
 
 
-def model_budget_snapshot(port):
+def diagnostic_snapshot(port):
     code, raw = request(port, "/core/status")
     check(code == 200, "missing DRF snapshot")
-    drf = json.loads(raw)["drf"]
+    status = json.loads(raw)
+    drf = status["drf"]
     name = REQUEST["project"] + "_patcher_agent"
     agent = drf["agents"][name]
-    return {"agent": name, "global_model_calls": drf["global_model_calls"],
-            "global_output_tokens": drf["global_output_tokens"],
-            **{key: agent[key] for key in ("model_calls_used", "max_model_calls", "tokens_used",
-                                           "input_tokens_used", "output_tokens_used", "max_tokens")}}
+    keys = ("model_calls_used", "max_model_calls", "tokens_used",
+            "input_tokens_used", "output_tokens_used", "max_tokens")
+    budget = {"agent": name, "global_model_calls": drf["global_model_calls"],
+              "global_output_tokens": drf["global_output_tokens"], **{k: agent[k] for k in keys}}
+    result = {"model_budget": budget}
+    if "console_summary" in status:
+        result["console_summary"] = status["console_summary"]
+    return result
 
 
 def status_psi(port):
@@ -402,7 +408,7 @@ def arm(args):
         # Unscored diagnostics only. Keep this extra read outside the timed
         # interval, the CPU counters and the fixed PSS sampling point.
         if args.audit_budget:
-            after["model_budget"] = model_budget_snapshot(port)
+            after.update(diagnostic_snapshot(port))
     summary = dict(total=len(rows), on_time=sum(r["on_time"] for r in rows),
                    strict=sum(r["strict"] for r in rows), duration_s=duration,
                    http_429=sum(r.get("http") == 429 for r in rows),
@@ -429,6 +435,8 @@ def launch(args):
         cmd.append("--audit-budget")
     if getattr(args, "capacity", False):
         cmd.append("--capacity")
+    if getattr(args, "status_summary", False):
+        cmd.append("--status-summary")
     for key, value in args.daemon_env.items():
         cmd.extend(["--daemon-env", f"{key}={value}"])
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -461,9 +469,13 @@ def main():
     parser.add_argument("--audit-budget", action="store_true", help="Read DRF counters after draining")
     parser.add_argument("--capacity", action="store_true",
                         help="Isolated cold/both diagnostic with 121 order patcher calls")
+    parser.add_argument("--status-summary", action="store_true",
+                        help="Enable status summaries only on an audited both capacity arm")
     parser.add_argument("--daemon-env", action="append", default=[], metavar="KEY=VALUE")
     args = parser.parse_args()
     args.daemon_env = parse_daemon_env(args.daemon_env)
+    if args.status_summary and (not args.capacity or args.daemon_env != {"AIOS_NN_ONESHOT": "both"}):
+        parser.error("--status-summary requires --capacity with both one-shot workers")
     if args.capacity:
         if (not args.audit_budget or args.disable
                 or args.daemon_env not in ({}, {"AIOS_NN_ONESHOT": "both"})):
@@ -472,6 +484,8 @@ def main():
         # reader rejects this nonempty environment even on the cold arm.
         if args.command == "_arm":
             args.daemon_env[CAPACITY_ENV] = str(CAPACITY_CALLS)
+            if args.status_summary:
+                args.daemon_env[SUMMARY_ENV] = "1"
     if args.command == "_arm":
         arm(args)
     else:
