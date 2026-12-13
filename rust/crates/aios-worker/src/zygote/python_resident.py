@@ -49,11 +49,18 @@ def aios_resident_serve(descriptor, sandbox):
 
 
 def _oneshot_fds():
-    descriptor = os.open("/proc/self/fd", os.O_RDONLY)
-    try:
-        return sorted(int(name) for name in os.listdir(descriptor) if int(name) != descriptor)
-    finally:
-        os.close(descriptor)
+    # listdir opens its own transient FD. Probe every candidate again after
+    # enumeration so an inherited non-stdio descriptor cannot be hidden.
+    live = []
+    for fd in map(int, os.listdir("/proc/self/fd")):
+        try:
+            os.fstat(fd)
+        except OSError as exc:
+            if exc.errno != 9:  # EBADF
+                raise
+        else:
+            live.append(fd)
+    return sorted(live)
 
 
 def _oneshot_write_result(path, document):

@@ -448,6 +448,8 @@ fn zygote_death_gives_one_fallback_one_fail_closed_then_cold() {
         )
         .expect("post-gate hanging attempt");
 
+    // The launch thread owns the control lock until it receives a reply.
+    let zygote_pid = env.executor.oneshot_zygote_pid().expect("zygote pid");
     let stalled_request = math_request(&env, "pre-ready-fallback", 5.0);
     let marker = stalled_request
         .directory
@@ -462,7 +464,6 @@ fn zygote_death_gives_one_fallback_one_fail_closed_then_cold() {
         )
     });
     wait_for_marker(&marker, Duration::from_secs(5));
-    let zygote_pid = env.executor.oneshot_zygote_pid().expect("zygote pid");
     kill_pid(zygote_pid).expect("kill zygote");
 
     let fallback = stalled
@@ -626,7 +627,14 @@ fn close_leaves_no_delegated_cgroup_leftovers() {
     let leftovers: Vec<PathBuf> = std::fs::read_dir(&env.cgroup_root)
         .expect("read delegated root")
         .map(|entry| entry.expect("directory entry").path())
+        .filter(|path| path.metadata().expect("cgroup entry").is_dir())
         .collect();
+    assert!(
+        std::fs::read_to_string(env.cgroup_root.join("cgroup.events"))
+            .expect("delegated events")
+            .lines()
+            .any(|s| s == "populated 0")
+    );
     assert!(
         leftovers.is_empty(),
         "delegated root leftovers: {leftovers:?}"
