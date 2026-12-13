@@ -9,6 +9,9 @@ use serde_json::{json, Value};
 use std::{env, error::Error, fs, io, path::PathBuf, sync::Arc};
 use uuid::Uuid;
 
+#[cfg(target_os = "linux")]
+#[path = "aiosd/bundle_dispatch.rs"]
+mod bundle_dispatch;
 #[path = "aiosd/chat.rs"]
 mod chat;
 #[path = "aiosd/litecua.rs"]
@@ -661,6 +664,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     let engineering = engineering.map(Arc::new);
     if let Some(ref eng) = engineering {
         eng.start_dispatcher()?;
+        #[cfg(target_os = "linux")]
+        bundle_dispatch::start()?;
     }
     let csrf = Uuid::new_v4().simple().to_string();
     let backend = Arc::new(ConsoleRuntime {

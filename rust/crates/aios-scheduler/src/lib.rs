@@ -2,7 +2,9 @@
 
 #![deny(unsafe_code)]
 
+pub mod adaptive;
 pub mod context;
+pub mod dispatch;
 pub mod drf;
 pub mod error;
 pub mod resource;

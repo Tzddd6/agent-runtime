@@ -44,6 +44,9 @@ use std::{
 };
 use tokio::sync::{broadcast, Notify};
 
+#[path = "native_engineering/dispatch.rs"]
+mod dispatch;
+
 const ORDER_PROJECT: &str = "order_service";
 const DEFAULT_WORKER_SECONDS: f64 = 15.0;
 const ZIP_LIMIT: usize = 16 * 1024 * 1024;
@@ -288,6 +291,7 @@ pub struct NativeEngineering {
     canary_salt: uuid::Uuid,
     active: RwLock<Vec<Option<ActiveJob>>>,
     slot_capacity: usize,
+    dispatch: Option<dispatch::Policy>,
     proposer: Option<ProposePatch>,
     pending: Mutex<VecDeque<PendingJob>>,
     checks: AdmissionChecks,
@@ -296,6 +300,7 @@ pub struct NativeEngineering {
 }
 
 struct ActiveJob {
+    forecast: Option<dispatch::Running>,
     id: String,
     handle: tokio::task::JoinHandle<()>,
     finished: Arc<AtomicBool>,
@@ -751,6 +756,7 @@ impl NativeEngineering {
             order_budget: Default::default(),
             active: RwLock::new((0..slot_capacity).map(|_| None).collect()),
             slot_capacity,
+            dispatch: dispatch::Policy::from_env(slot_capacity)?,
             proposer: None,
             pending: Mutex::new(VecDeque::new()),
             checks: AdmissionChecks::default(),
@@ -859,10 +865,17 @@ impl NativeEngineering {
     }
 
     fn dispatch_one(&self, prior: &mut String) -> bool {
-        let has_slot = self.active.read().iter().any(|slot| {
+        let active = self.active.read();
+        let has_slot = active.iter().any(|slot| {
             slot.as_ref()
                 .is_none_or(|job| job.finished.load(Ordering::Acquire))
         });
+        let snapshot = self
+            .dispatch
+            .as_ref()
+            .filter(|_| has_slot)
+            .map(|policy| policy.snapshot(&active, self.order_budget));
+        drop(active);
         let has_online = has_slot && {
             let pending = self.pending.lock();
             if pending.is_empty() {
@@ -874,6 +887,7 @@ impl NativeEngineering {
         };
         let model_ready = has_online && self.model_ready.as_ref().is_some_and(|ready| ready());
         let mut selected: Option<(usize, String, Value, String, bool)> = None;
+        let mut receipt = None;
         {
             let pending = self.pending.lock();
             if pending.is_empty() {
@@ -881,15 +895,13 @@ impl NativeEngineering {
             }
             let now_ts = now();
             let min_budget = MIN_DISPATCH_BUDGET.as_secs_f64();
-            if let Some(idx) = pending
-                .iter()
-                .enumerate()
-                .filter(|(_, j)| {
-                    j.confirmed
-                        && (j.deadline - now_ts <= min_budget
-                            || (has_slot
-                                && (j.request["deterministic_stub"] != false || model_ready)))
-                })
+            let eligible = pending.iter().enumerate().filter(|(_, j)| {
+                j.confirmed
+                    && (j.deadline - now_ts <= min_budget
+                        || (has_slot && (j.request["deterministic_stub"] != false || model_ready)))
+            });
+            if let Some(idx) = eligible
+                .clone()
                 .min_by(|(_, a), (_, b)| {
                     (a.deadline - now_ts > min_budget, a.tenant == *prior)
                         .cmp(&(b.deadline - now_ts > min_budget, b.tenant == *prior))
@@ -897,6 +909,16 @@ impl NativeEngineering {
                 })
                 .map(|(idx, _)| idx)
             {
+                // Expiration always wins, including when no slot/model is ready.
+                let idx = if let Some(view) =
+                    snapshot.filter(|_| pending[idx].deadline - now_ts > min_budget)
+                {
+                    let (chosen, trace) = view.pick(now_ts, eligible, idx);
+                    receipt = Some(trace);
+                    chosen
+                } else {
+                    idx
+                };
                 let job = &pending[idx];
                 selected = Some((
                     idx,
@@ -914,6 +936,9 @@ impl NativeEngineering {
             match self.submit_inner(&request, Some(&job_id)).status_code() {
                 409 | 503 => return false,
                 200 => {
+                    if let Some(trace) = receipt {
+                        let _ = writeln!(io::stderr().lock(), "NN_DISPATCH {trace}");
+                    }
                     prior.clone_from(&tenant);
                     let mut pending = self.pending.lock();
                     if pending.get(index).is_some_and(|p| p.id == job_id) {
@@ -1008,6 +1033,14 @@ impl NativeEngineering {
                     "output_tokens": body["model_budget"]["output_tokens"].as_u64()
                 }),
             );
+        }
+        if self.dispatch.is_some() {
+            if let Some(hints) = body.get("nn_dispatch") {
+                let Some(clean) = dispatch::validated(hints) else {
+                    return fail(400, "无效的 nn_dispatch 预测字段");
+                };
+                request.insert("nn_dispatch".into(), clean);
+            }
         }
         request.insert("tenant_id".into(), json!(tenant));
         request.insert("deadline_ms".into(), json!(deadline_ms));
@@ -1432,6 +1465,12 @@ impl NativeEngineering {
         }
         let initial_wal_ms = wal_save_started.elapsed().as_secs_f64() * 1000.0;
 
+        // The active write lock spans launch and forecast accounting. Retries,
+        // persistence failures and unconfirmed jobs never charge a forecast.
+        let forecast = self
+            .dispatch
+            .as_ref()
+            .map(|policy| policy.started(body, &tenant_id));
         let exec_cfg = JobExecutionConfig {
             spec,
             max_output_tokens,
@@ -1530,6 +1569,7 @@ impl NativeEngineering {
             }
         });
         active[slot_index] = Some(ActiveJob {
+            forecast,
             id: id.clone(),
             handle,
             finished,
