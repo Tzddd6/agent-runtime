@@ -274,9 +274,10 @@ fn roundtrip_reports_only_standard_descriptors() {
     assert_eq!(result["fds"], json!([0, 1, 2]));
     assert_eq!(result["profile"], "zip");
     let cgroup = result["cgroup"].as_str().expect("cgroup document");
-    assert!(
-        cgroup.contains(handle.group_path().to_str().expect("UTF-8 cgroup path")),
-        "child was not born in the attempt cgroup: {cgroup}"
+    let relative = cgroup.strip_prefix("0::/").expect("unified hierarchy");
+    assert_eq!(
+        Path::new("/sys/fs/cgroup").join(relative),
+        handle.group_path()
     );
     let log = std::fs::read_to_string(handle.log_path()).expect("worker log");
     assert!(log.contains("oneshot-stdout"), "stdout was not redirected");
