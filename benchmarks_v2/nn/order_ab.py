@@ -236,7 +236,7 @@ def server(args, attempts):
         env.update(args.daemon_env)
         if "AIOS_NN_ONESHOT" in args.daemon_env:
             import sysconfig
-            library = Path(sysconfig.get_config_var("LIBDIR")) / sysconfig.get_config_var("LDLIBRARY")
+            library = Path(sys.base_prefix) / "lib" / sysconfig.get_config_var("LDLIBRARY")
             env["AIOS_NN_LIBPYTHON"] = str(library.resolve(strict=True))
         proc = subprocess.Popen([args.binary, "--port", "0", "--data-dir",
                                  Path(scratch) / "data", "--cgroup-root", attempts],

@@ -156,7 +156,7 @@ def start_aiosd(
         import sysconfig
         if py_bin.resolve() != Path(sys.executable).resolve():
             raise ValueError("NN recovery requires the running interpreter")
-        library = Path(sysconfig.get_config_var("LIBDIR")) / sysconfig.get_config_var("LDLIBRARY")
+        library = Path(sys.base_prefix) / "lib" / sysconfig.get_config_var("LDLIBRARY")
         env.update(AIOS_NN_ONESHOT="both", AIOS_NN_LIBPYTHON=str(library.resolve(strict=True)))
     if fault_point:
         env["AIOS_TEST_FAULT_POINT"] = fault_point
