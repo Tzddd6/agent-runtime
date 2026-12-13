@@ -384,7 +384,7 @@ a33435c51b948784865cfe36e18ea1011040d81ed290ae25a39cb5324869a6ee  rust/crates/ai
 b692496d37eeaffda6a7566ac6ff7ec6de4aa5256cd73417ea9d053dcdaf3a75  rust/crates/aios-worker/src/client.rs
 6634c639d922b0c9879ff020715ad19d11edf38db53f2c7d4114e37ae2da854a  rust/crates/aios-worker/src/context_consumer.rs
 f3e13bfab7cfc74de1b0760c9630e53e52a0934ca756823d4d79996866cb3884  rust/crates/aios-worker/src/daemon.rs
-c2fc699c72205c8cf2cdd69f0dd1f3fccb9b987b4c29697663b7292b3b45780c  rust/crates/aios-worker/src/executor.rs
+043b5e5989555958f204c5de2893b2a543b4cdfabe0ff4cfebb30836d0846533  rust/crates/aios-worker/src/executor.rs
 f5cb3d88861213d2744d92c694289e7f028a30affbe010d04e924cfe38bf5600  rust/crates/aios-worker/src/lib.rs
 c17572d96cd803c0a6fbdea2b81052d69bcd75aaa80f4cc62b12d81bdfb45942  rust/crates/aios-worker/src/oneshot.rs
 84a812ec62669b6bb8a30c193d38ec709149831b5e4ac272dfecff0d5b37719d  rust/crates/aios-worker/src/process_service.rs
@@ -395,7 +395,7 @@ f7472bd83bf0db92d8e537a9f0d67704142b7944d4afd3978ea713df595c3b0c  rust/crates/ai
 71d882ae7ec3e781e617a8080495dfdd10523ca27816665b865cb81cbe909656  rust/crates/aios-worker/src/tools/mod.rs
 2e086f8995c97b5095323e31fc6ead21be15e144cdc060b7addcddd667f2e625  rust/crates/aios-worker/src/tools/text.rs
 e37fb3c928a04dfa42dd4cf933fe70bbb3a2f030d2952e32092baa17da4efe89  rust/crates/aios-worker/src/tools/web.rs
-46cbcaf1790914e3941ec9587a4daa8e50e0f286830362788dc6454282128101  rust/crates/aios-worker/src/zygote.rs
+6720d8081e8264921f153e6e067ed947e75c4ac1d01983559ba264c81ecc5e9a  rust/crates/aios-worker/src/zygote.rs
 74ce51ef1c3ae1fd6ffdd95722239db21431f2d4f1850829a4d6df6212faa2d1  rust/crates/aios-worker/src/zygote/controller.rs
 c17326797c857106e117a5f423ebda663df600b40a44d506fc90a498b0cb1647  rust/crates/aios-worker/src/zygote/python.rs
 e57e525b792d59c9b36b2c5b32cb848ecc7f25121ed22375a3265599e1d3359a  rust/crates/aios-worker/src/zygote/python_resident.py

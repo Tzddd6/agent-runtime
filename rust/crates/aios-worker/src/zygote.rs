@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -355,7 +355,7 @@ impl Pool {
         }
         let target = delegated_target(&self.root, target)?;
         let group = open_cgroup(&target)?;
-        let mut log = OpenOptions::new()
+        let log = OpenOptions::new()
             .create(true)
             .append(true)
             .open(log_path)?;
@@ -526,7 +526,7 @@ impl Pool {
         {
             return PollResult::Running;
         }
-        if let Some((_, code, observed)) = self.exited.iter().find(|(child, _, observed)| {
+        if let Some((_, code, _)) = self.exited.iter().find(|(child, _, observed)| {
             *child == pid && starttime.is_none_or(|expected| *observed == expected)
         }) {
             return PollResult::Exited(*code);

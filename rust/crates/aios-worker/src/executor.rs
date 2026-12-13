@@ -26,6 +26,7 @@
 //! rejected by [`NativeExecutor::new`] (fail-closed, Python raises
 //! `RuntimeError`).
 
+use crate::oneshot;
 use std::cmp::{Ordering as CmpOrdering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap};
 use std::ffi::OsString;
