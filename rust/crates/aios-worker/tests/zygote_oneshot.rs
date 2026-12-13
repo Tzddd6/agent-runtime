@@ -45,12 +45,8 @@ impl TestEnv {
     }
 
     fn with_worker_binary(worker_binary: PathBuf) -> Option<Self> {
-        let Some(cgroup_root) = test_environment("AIOS_TEST_CGROUP_ROOT") else {
-            return None;
-        };
-        let Some(configured) = test_environment("AIOS_TEST_PYTHON_ZYGOTE") else {
-            return None;
-        };
+        let cgroup_root = test_environment("AIOS_TEST_CGROUP_ROOT")?;
+        let configured = test_environment("AIOS_TEST_PYTHON_ZYGOTE")?;
         let configured = configured.to_string_lossy();
         let mut fields = configured.splitn(3, ',');
         let library = PathBuf::from(fields.next().unwrap_or_default());
