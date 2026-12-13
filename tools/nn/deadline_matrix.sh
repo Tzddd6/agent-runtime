@@ -6,7 +6,7 @@ cd "$root"
 base=${1:?frozen runtime root}
 out=${2:?new evidence directory}
 phase=${3:?smoke, matrix or ablation}
-[[ "$phase" == smoke || "$phase" == matrix ]] || exit 64
+[[ "$phase" == smoke || "$phase" == matrix || "$phase" == ablation ]] || exit 64
 test "$(hostname)" = C202612042310037 && test "$(id -un)" = aiosqa || exit 1
 test "$(cat "$base/commit")" = c9897c5fe4ac305e4c45c99704cb94ec33b75112
 mkdir "$out"
