@@ -43,7 +43,8 @@ def run_child():
         try:
             if enabled:
                 assert os.fstat(fd).st_ino in staged
-            assert fcntl.fcntl(fd, fcntl.F_GET_SEALS) & 15 == 15
+            # Linux UAPI F_GET_SEALS is 1034, also on Python builds that omit the name.
+            assert fcntl.fcntl(fd, getattr(fcntl, "F_GET_SEALS", 1034)) & 15 == 15
             assert os.pread(fd, len(data), 0) == data
         finally:
             os.close(fd)

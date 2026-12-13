@@ -133,6 +133,7 @@ def start_aiosd(
     py_bin: Path,
     data_dir: Path,
     cgroup_root: Path,
+    nn_oneshot: bool = False,
     fault_point: str | None = None,
     fault_dir: Path | None = None,
 ):
@@ -151,6 +152,12 @@ def start_aiosd(
         env["AIOS_NN_DISABLE"] = os.environ["AIOS_NN_DISABLE"]
     if os.environ.get("AIOS_PROJECT_ZIP_ALLOW_LANDLOCK_ENOSYS") == "1":
         env["AIOS_PROJECT_ZIP_ALLOW_LANDLOCK_ENOSYS"] = "1"
+    if nn_oneshot:
+        import sysconfig
+        if py_bin.resolve() != Path(sys.executable).resolve():
+            raise ValueError("NN recovery requires the running interpreter")
+        library = Path(sysconfig.get_config_var("LIBDIR")) / sysconfig.get_config_var("LDLIBRARY")
+        env.update(AIOS_NN_ONESHOT="both", AIOS_NN_LIBPYTHON=str(library.resolve(strict=True)))
     if fault_point:
         env["AIOS_TEST_FAULT_POINT"] = fault_point
     if fault_dir:
@@ -216,6 +223,7 @@ def verify_point(point: str, args, evidence: dict | None = None) -> dict:
                 py_bin=args.python,
                 data_dir=data_dir,
                 cgroup_root=args.cgroup_root,
+                nn_oneshot=args.nn_oneshot,
                 fault_point=point,
                 fault_dir=fault_dir,
             )
@@ -279,6 +287,7 @@ def verify_point(point: str, args, evidence: dict | None = None) -> dict:
                 py_bin=args.python,
                 data_dir=data_dir,
                 cgroup_root=args.cgroup_root,
+                nn_oneshot=args.nn_oneshot,
             )
             try:
                 st, save_res2 = http_json(port2, "POST", "/api/model-profiles/save", {
@@ -324,6 +333,13 @@ def verify_point(point: str, args, evidence: dict | None = None) -> dict:
                 assert st == 200 and isinstance(zbytes, (bytes, bytearray))
                 zip_sha = hashlib.sha256(zbytes).hexdigest()
                 assert zip_sha == final["engineering"]["artifact"]["zip_sha256"]
+                if args.nn_oneshot:
+                    archive = final["engineering"]["artifact"]
+                    assert archive["zip_worker_spawn"] == "ZygoteOneShot"
+                    assert archive["zip_executor"] == {"pid": 1, "ppid": 0}
+                    assert archive["zip_worker_reclaimed"] is True
+                    evidence["zip_worker_spawn"] = archive["zip_worker_spawn"]
+                    evidence["zip_executor"] = archive["zip_executor"]
                 assert zip_sha == hashlib.sha256(delivery.read_bytes()).hexdigest()
                 assert len(list((data_dir / "jobs").glob(f"{jid}*_delivery.zip"))) == 1
                 with tempfile.TemporaryDirectory() as udir:
@@ -383,6 +399,7 @@ def main() -> int:
     parser.add_argument("--python", type=Path, default=Path(sys.executable))
     parser.add_argument("--cgroup-root", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--nn-oneshot", action="store_true", help="Exercise both NN one-shot templates")
     args = parser.parse_args()
 
     if not __debug__:
