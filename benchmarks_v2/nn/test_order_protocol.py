@@ -15,6 +15,7 @@ import zipfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from order_judge import FILES, RESPONSE, SUMS, TREE, TRUSTED, judge, sha, unpack
 from order_ab import DEADLINE_NS, Telemetry, parse_daemon_env, pressure_totals, process_identity, tree_pids, write
+import order_ab
 import order_matrix
 from order_matrix import completed, hashes, paths, schedule
 from order_stats import cpu_metrics, percentile, pressure_events, status, summarize
@@ -110,6 +111,39 @@ class Protocol(unittest.TestCase):
         for invalid in ("AIOS_NN_LIBPYTHON=/tmp/bad", "AIOS_NN_ONESHOT=other", "PATH=/tmp", "AIOS_NN_DISABLE=", "AIOS_NN_DISABLE=B7 B1", "AIOS_NN_DISABLE"):
             with self.subTest(invalid=invalid), self.assertRaises(Exception):
                 parse_daemon_env([invalid])
+
+    def test_order_capacity_requires_an_explicit_audited_cold_or_both_diagnostic(self):
+        key = "AIOS_NN_ORDER_MAX_CALLS"
+        for limit in ("121", "122", "100", "0"):
+            with self.subTest(limit=limit), self.assertRaises(order_ab.argparse.ArgumentTypeError):
+                parse_daemon_env([f"{key}={limit}"])
+        base = ["order_ab.py", "_arm", "--binary", "aiosd", "--out", "sample",
+                "--width", "16", "--size", "120"]
+        with mock.patch.object(order_ab, "arm") as arm:
+            for option in ([], ["--daemon-env", "AIOS_NN_ONESHOT=both"]):
+                with mock.patch.object(sys, "argv", base + ["--capacity", "--audit-budget"] + option):
+                    order_ab.main()
+                env = arm.call_args.args[0].daemon_env
+                self.assertEqual(env, {key: "121", **parse_daemon_env(option[1:])})
+            for option in ([], ["--audit-budget", "--disable", "B7"],
+                           ["--audit-budget", "--daemon-env", "AIOS_NN_ONESHOT=zip"],
+                           ["--audit-budget", "--daemon-env", "AIOS_MAX_CONCURRENT_JOBS=5"]):
+                with (self.subTest(option=option), mock.patch.object(sys, "argv", base + ["--capacity"] + option),
+                      contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit)):
+                    order_ab.main()
+            self.assertEqual(arm.call_count, 2)
+
+    def test_budget_snapshot_reads_the_order_principal(self):
+        name = "order_service_patcher_agent"
+        agent = dict(model_calls_used=3, max_model_calls=121, tokens_used=630, max_tokens=200_000,
+                     input_tokens_used=360, output_tokens_used=270)
+        drf = dict(agents={name: agent, "other": {}}, global_model_calls={"limit": 1000, "used": 3},
+                   global_output_tokens={"limit": 1_000_000, "used": 630})
+        with mock.patch.object(order_ab, "request", return_value=(200, json.dumps({"drf": drf}))) as request:
+            snapshot = order_ab.model_budget_snapshot(42)
+        request.assert_called_once_with(42, "/core/status")
+        self.assertEqual(snapshot, dict(agent=name, global_model_calls=drf["global_model_calls"],
+                                        global_output_tokens=drf["global_output_tokens"], **agent))
 
     def test_cpu_metrics_keep_missing_observations_as_none(self):
         empty = cpu_metrics([])
@@ -267,6 +301,21 @@ class Protocol(unittest.TestCase):
             self.assertEqual(set(vars(args)), {"binary", "source", "width", "size", "disable",
                                                "out", "daemon_env"})
         self.assertEqual([str(args.binary) for args in launched], ["/a/aiosd"] + ["/b/aiosd"] * 2 + ["/a/aiosd"])
+        with (tempfile.TemporaryDirectory() as tmp, mock.patch.object(order_ab.subprocess, "run") as run,
+              contextlib.redirect_stdout(io.StringIO())):
+            run.return_value.stdout = ""
+            args = launched[0]
+            args.out = Path(tmp) / "formal"
+            order_ab.launch(args)
+            cmd = run.call_args.args[0]
+            for flag in ("--capacity", "--audit-budget", "--daemon-env"):
+                self.assertNotIn(flag, cmd)
+            args.out = Path(tmp) / "capacity"
+            args.audit_budget = args.capacity = True
+            order_ab.launch(args)
+            cmd = run.call_args.args[0]
+            self.assertIn("--capacity", cmd)
+            self.assertIn("--audit-budget", cmd)
 
     def test_summarize_merges_cpu_and_pressure_metrics(self):
         meta = {

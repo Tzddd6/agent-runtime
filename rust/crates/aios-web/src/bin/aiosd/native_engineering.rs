@@ -93,6 +93,13 @@ fn canonical_project(raw: &str) -> Option<&'static str> {
     }
 }
 
+fn matches_resume_scope(job: &Value, tenant: &str, project: &str) -> bool {
+    // Pre-tenant records without a label can only resume in the default lane.
+    job.get("tenant_id")
+        .map_or(tenant == "default", |stored| stored == tenant)
+        && job["project"].as_str().and_then(canonical_project) == Some(project)
+}
+
 fn project_spec(raw: &str) -> Option<ProjectSpec> {
     match canonical_project(raw)? {
         "order_service" => Some(ProjectSpec {
@@ -275,6 +282,7 @@ struct PendingJob {
 }
 
 pub struct NativeEngineering {
+    order_budget: super::order_budget::OrderBudget,
     inner: Arc<Inner>,
     runtime: tokio::runtime::Handle,
     canary_salt: uuid::Uuid,
@@ -740,6 +748,7 @@ impl NativeEngineering {
             }),
             runtime,
             canary_salt: uuid::Uuid::new_v4(),
+            order_budget: Default::default(),
             active: RwLock::new((0..slot_capacity).map(|_| None).collect()),
             slot_capacity,
             proposer: None,
@@ -748,6 +757,11 @@ impl NativeEngineering {
             dispatcher: Mutex::new(None),
             model_ready: None,
         })
+    }
+
+    pub(super) fn with_order_budget(mut self, budget: super::order_budget::OrderBudget) -> Self {
+        self.order_budget = budget;
+        self
     }
 
     pub fn with_model(
@@ -1153,6 +1167,10 @@ impl NativeEngineering {
             return fail(400, "租户标签格式无效");
         }
 
+        if online && spec.id == ORDER_PROJECT && !self.order_budget.allows_order(body) {
+            return fail(400, "NN 订单容量实验仅支持默认租户");
+        }
+
         let http_admission_ms = body
             .get("_server_timings")
             .and_then(|v| v["http_admission_ms"].as_f64())
@@ -1323,6 +1341,11 @@ impl NativeEngineering {
             if job[expected] != true || job["status"] != "interrupted" {
                 return fail(409, "只能恢复本服务的已中断工程任务");
             }
+            if !matches_resume_scope(&job, &tenant_id, spec.id)
+                || (online && spec.id == ORDER_PROJECT && !self.order_budget.allows_order(&job))
+            {
+                return fail(409, "恢复任务的租户或项目不匹配");
+            }
             (id.to_owned(), job, true)
         } else {
             let id = fresh_job_id;
@@ -1330,6 +1353,7 @@ impl NativeEngineering {
                 "id": id,
                 "preset": "engineering",
                 "project": spec.id,
+                "tenant_id": tenant_id,
                 "created": now(),
                 "native_offline_engineering": !online,
                 "native_online_engineering": online,
@@ -3687,6 +3711,17 @@ if __name__ == '__main__':
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn capacity_resume_matches_canonical_project_and_original_tenant() {
+        let mut job = json!({"project":"order-service"});
+        assert!(matches_resume_scope(&job, "default", ORDER_PROJECT));
+        assert!(!matches_resume_scope(&job, "other", ORDER_PROJECT));
+        job["tenant_id"] = json!("tenant_a");
+        assert!(!matches_resume_scope(&job, "default", ORDER_PROJECT));
+        assert!(matches_resume_scope(&job, "tenant_a", ORDER_PROJECT));
+        assert!(!matches_resume_scope(&job, "tenant_a", "pricing"));
+    }
 
     #[test]
     fn deadline_waits_for_independent_publication_and_reclamation() {

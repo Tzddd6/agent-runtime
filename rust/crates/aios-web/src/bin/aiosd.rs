@@ -17,6 +17,8 @@ mod litecua;
 mod mcp;
 #[path = "aiosd/native_engineering.rs"]
 mod native_engineering;
+#[path = "aiosd/order_budget.rs"]
+mod order_budget;
 #[path = "aiosd/records.rs"]
 mod records;
 #[path = "aiosd/sdk.rs"]
@@ -624,6 +626,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             engine
                 .with_harmony(Arc::clone(&harmony))
                 .with_runtime_psi(Arc::clone(&runtime_psi))
+                .with_order_budget(sdk.order_budget)
         });
     if engineering_online {
         let Some(engine) = engineering.take() else {

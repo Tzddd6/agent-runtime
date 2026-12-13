@@ -40,6 +40,8 @@ CLOCK = time.monotonic_ns
 INTERVAL_NS = 125_000_000
 DEADLINE_NS = 4_000_000_000
 SIZE = 120
+CAPACITY_ENV = "AIOS_NN_ORDER_MAX_CALLS"
+CAPACITY_CALLS = 121  # One setup request, then the full batch. Diagnostic only.
 REQUEST = dict(preset="engineering", project="order_service", workers=2,
                queue=True, deterministic_stub=False, tenant_id="default", deadline_ms=4000,
                model_budget={"calls": 1, "output_tokens": 4096})
@@ -163,7 +165,9 @@ def model_budget_snapshot(port):
     name = REQUEST["project"] + "_patcher_agent"
     agent = drf["agents"][name]
     return {"agent": name, "global_model_calls": drf["global_model_calls"],
-            **{key: agent[key] for key in ("model_calls_used", "max_model_calls", "tokens_used", "max_tokens")}}
+            "global_output_tokens": drf["global_output_tokens"],
+            **{key: agent[key] for key in ("model_calls_used", "max_model_calls", "tokens_used",
+                                           "input_tokens_used", "output_tokens_used", "max_tokens")}}
 
 
 def status_psi(port):
@@ -420,8 +424,11 @@ def launch(args):
            "--binary", str(args.binary.resolve()), "--source", str(args.source.resolve()),
            "--width", str(args.width), "--out", str(args.out.resolve()),
            "--disable", args.disable, "--size", str(args.size)]
-    if args.audit_budget:
+    # Formal order_matrix launches supply neither diagnostic flag.
+    if getattr(args, "audit_budget", False):
         cmd.append("--audit-budget")
+    if getattr(args, "capacity", False):
+        cmd.append("--capacity")
     for key, value in args.daemon_env.items():
         cmd.extend(["--daemon-env", f"{key}={value}"])
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -452,9 +459,19 @@ def main():
     parser.add_argument("--disable", default="")
     parser.add_argument("--size", type=int, choices=[2, SIZE], help=argparse.SUPPRESS)
     parser.add_argument("--audit-budget", action="store_true", help="Read DRF counters after draining")
+    parser.add_argument("--capacity", action="store_true",
+                        help="Isolated cold/both diagnostic with 121 order patcher calls")
     parser.add_argument("--daemon-env", action="append", default=[], metavar="KEY=VALUE")
     args = parser.parse_args()
     args.daemon_env = parse_daemon_env(args.daemon_env)
+    if args.capacity:
+        if (not args.audit_budget or args.disable
+                or args.daemon_env not in ({}, {"AIOS_NN_ONESHOT": "both"})):
+            parser.error("--capacity requires --audit-budget and an unmodified cold or both arm")
+        # Keep the override out of the general daemon-env whitelist. A formal
+        # reader rejects this nonempty environment even on the cold arm.
+        if args.command == "_arm":
+            args.daemon_env[CAPACITY_ENV] = str(CAPACITY_CALLS)
     if args.command == "_arm":
         arm(args)
     else:
