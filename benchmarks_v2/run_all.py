@@ -181,6 +181,12 @@ def sample(root, run_id, track, parameter, arm, args):
     }
     if getattr(args, "disabled", ()):
         environment["AIOS_NN_DISABLE"] = ",".join(args.disabled)
+    # Only nn/probe.py can opt in. Never inherit this switch from the host.
+    if getattr(args, "shared_put", False):
+        if (track != "B4" or arm != "aios" or not args.v3 or args.context_transport != "sealed-arena"
+                or parameter != {"consumers": 8, "bytes": 8 * 2**20}):
+            raise ValueError("Shared put is restricted to the native B4 diagnostic")
+        environment["AIOS_NN_SHARED_PUT"] = "1"
     environment.update(
         OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", PYTHONHASHSEED="0", PYTHONNOUSERSITE="1",
         RAY_USAGE_STATS_ENABLED="0", AIOS_BENCH_SAMPLE=run_id, AIOS_BENCH_SOURCE=str(args.source), AIOS_BENCH_CONTEXT=args.context_transport,

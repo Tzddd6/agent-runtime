@@ -149,7 +149,7 @@ case "$mode" in
         while [[ $# -gt 0 ]]; do
             case $1 in
                 --daemon-env)
-                    [[ $# -ge 2 && $2 =~ ^AIOS_(MAX_CONCURRENT_JOBS|ENGINEERING_TESTER_CPU_MILLI|ENGINEERING_QUEUE_PER_TENANT|NN_DISABLE)=[^[:space:]]+$ ]] || exit 64
+                    [[ $# -ge 2 && $2 =~ ^AIOS_(MAX_CONCURRENT_JOBS|ENGINEERING_TESTER_CPU_MILLI|ENGINEERING_QUEUE_PER_TENANT|NN_DISABLE|NN_ONESHOT)=[^[:space:]]+$ ]] || exit 64
                     daemon+=(--daemon-env "$2")
                     shift 2
                     ;;
@@ -271,6 +271,8 @@ case "$mode" in
                 cargo test --offline --locked -p aios-worker --lib zygote::tests
                 cargo test --offline --locked -p aios-ipc unix_fd::tests
                 cargo test --offline --locked -p aios-worker --test zygote_oneshot -- --test-threads=1 --nocapture
+                cargo test --offline --locked -p aios-worker --test zygote_judge -- --test-threads=1 --nocapture
+                AIOS_PROJECT_ZIP_ALLOW_LANDLOCK_ENOSYS=1 cargo test --offline --locked -p aios-worker --test zygote_zip -- --test-threads=1 --nocapture
             '
         ;;
     probe)

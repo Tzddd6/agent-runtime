@@ -27,6 +27,7 @@ use std::time::Duration;
 mod controller;
 pub(crate) use controller::{Controller, ZygoteObservation};
 mod python;
+mod zip;
 pub use crate::oneshot::OneShotProbe;
 pub use python::PythonPaths;
 
@@ -85,6 +86,8 @@ enum Command {
         result: PathBuf,
         #[serde(default)]
         probe: Option<OneShotProbe>,
+        #[serde(default)]
+        zip_policy: Option<Box<SandboxPolicy>>,
     },
     Poll {
         pid: i32,
@@ -183,6 +186,7 @@ pub fn serve(root: &Path, policy: SandboxPolicy, paths: Option<PythonPaths<'_>>)
                 ticket,
                 result,
                 probe,
+                zip_policy,
             }) => {
                 if pool.python.is_none() {
                     serde_json::json!({
@@ -200,7 +204,7 @@ pub fn serve(root: &Path, policy: SandboxPolicy, paths: Option<PythonPaths<'_>>)
                     )?;
                     match receive_control_fd() {
                         Ok(gate) => match pool.spawn_oneshot(
-                            profile, &cgroup, &cwd, &log, &ticket, &result, probe, gate,
+                            profile, &cgroup, &cwd, &log, &ticket, &result, probe, zip_policy, gate,
                         ) {
                             Ok((pid, starttime)) => serde_json::json!({
                                 "ok": true, "pid": pid.as_raw(), "starttime": starttime,
@@ -345,10 +349,27 @@ impl Pool {
         ticket: &Path,
         result: &Path,
         probe: Option<OneShotProbe>,
+        zip_policy: Option<Box<SandboxPolicy>>,
         gate: OwnedFd,
     ) -> io::Result<(Pid, u64)> {
-        if self.python.is_none() {
-            return Err(invalid("spawn_oneshot requires a Python zygote template"));
+        let python = self
+            .python
+            .as_ref()
+            .ok_or_else(|| invalid("spawn_oneshot requires a Python zygote template"))?;
+        if python
+            .role
+            .is_some_and(|role| role != profile || probe.is_some())
+            || (python.role == Some(OneShotProfile::Zip)) != zip_policy.is_some()
+        {
+            return Err(invalid(
+                "One-shot profile or ZIP policy does not match template",
+            ));
+        }
+        if zip_policy.is_some()
+            && std::env::var_os(crate::ZIP_ALLOW_LANDLOCK_ENOSYS_ENV).as_deref()
+                != Some(std::ffi::OsStr::new("1"))
+        {
+            return Err(invalid("ZIP template requires namespace sandbox opt-in"));
         }
         if self.children.len() >= MAX_CHILDREN {
             return Err(io::Error::other("Zygote worker limit exhausted"));
@@ -397,13 +418,13 @@ impl Pool {
                 python.after_fork_child();
             }
             let result = self.serve_oneshot_child(
-                parent, profile, cwd, ticket, result, probe, gate, log, ready_tx,
+                parent, profile, cwd, ticket, result, probe, zip_policy, gate, log, ready_tx,
             );
             if let Err(error) = &result {
                 eprintln!("aios-worker zygote one-shot child: {error}");
             }
             // SAFETY: the child must never unwind or run the parent's pool drop.
-            unsafe { libc::_exit(if result.is_ok() { 0 } else { 2 }) };
+            unsafe { libc::_exit(result.unwrap_or(2)) };
         }
         drop(gate);
         drop(log);
@@ -451,10 +472,11 @@ impl Pool {
         ticket: &Path,
         result: &Path,
         probe: Option<OneShotProbe>,
+        zip_policy: Option<Box<SandboxPolicy>>,
         gate: OwnedFd,
         mut log: File,
         mut ready: UnixStream,
-    ) -> io::Result<()> {
+    ) -> io::Result<i32> {
         set_pdeathsig(Signal::SIGKILL)?;
         if getppid() != parent {
             return Err(io::Error::other(
@@ -478,6 +500,13 @@ impl Pool {
         drop(log);
         close_fds_above_stderr()?;
         std::env::set_current_dir(cwd)?;
+        let python = self
+            .python
+            .as_ref()
+            .ok_or_else(|| invalid("Python one-shot template is unavailable"))?;
+        if let Some(policy) = zip_policy {
+            return Ok(zip::run(python, parent, cwd, ticket, result, *policy));
+        }
         let sandbox = sandbox(&self.policy)?;
         set_pdeathsig(Signal::SIGKILL)?;
         if getppid() != parent {
@@ -485,11 +514,8 @@ impl Pool {
                 "Zygote controller exited during one-shot sandbox setup",
             ));
         }
-        let python = self
-            .python
-            .as_ref()
-            .ok_or_else(|| invalid("Python one-shot template is unavailable"))?;
-        python.serve_oneshot(ticket, result, profile.as_str(), probe, &sandbox)
+        python.serve_oneshot(ticket, result, profile.as_str(), probe, &sandbox)?;
+        Ok(0)
     }
 
     fn serve_child(&self, parent: Pid, socket: &Path, ready: &mut UnixStream) -> io::Result<()> {
@@ -791,6 +817,7 @@ mod tests {
                 ticket,
                 result,
                 probe,
+                zip_policy,
             } => {
                 assert_eq!(profile, OneShotProfile::Judge);
                 assert_eq!(cgroup, PathBuf::from("/cg"));
@@ -799,6 +826,7 @@ mod tests {
                 assert_eq!(ticket, PathBuf::from("/ticket"));
                 assert_eq!(result, PathBuf::from("/result"));
                 assert_eq!(probe, Some(OneShotProbe::Ping));
+                assert!(zip_policy.is_none());
             }
             _ => panic!("spawn_oneshot frame parsed as another command"),
         }

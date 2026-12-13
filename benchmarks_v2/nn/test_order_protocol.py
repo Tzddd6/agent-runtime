@@ -105,7 +105,9 @@ class Protocol(unittest.TestCase):
     def test_diagnostic_daemon_environment_is_whitelisted(self):
         self.assertEqual(parse_daemon_env(["AIOS_NN_DISABLE=B7", "AIOS_MAX_CONCURRENT_JOBS=4"]),
                          {"AIOS_NN_DISABLE": "B7", "AIOS_MAX_CONCURRENT_JOBS": "4"})
-        for invalid in ("PATH=/tmp", "AIOS_NN_DISABLE=", "AIOS_NN_DISABLE=B7 B1", "AIOS_NN_DISABLE"):
+        for mode in ("zip", "judge", "both"):
+            self.assertEqual(parse_daemon_env(["AIOS_NN_ONESHOT=" + mode]), {"AIOS_NN_ONESHOT": mode})
+        for invalid in ("AIOS_NN_LIBPYTHON=/tmp/bad", "AIOS_NN_ONESHOT=other", "PATH=/tmp", "AIOS_NN_DISABLE=", "AIOS_NN_DISABLE=B7 B1", "AIOS_NN_DISABLE"):
             with self.subTest(invalid=invalid), self.assertRaises(Exception):
                 parse_daemon_env([invalid])
 

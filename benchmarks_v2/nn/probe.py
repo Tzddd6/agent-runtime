@@ -29,12 +29,16 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--disable", choices=[f"A{i}" for i in range(1, 7)] + [f"B{i}" for i in range(1, 9)])
     parser.add_argument("--track", nargs="+", choices=("B1", "B2", "B3", "B4", "B5A", "B6"))
+    parser.add_argument("--shared-put", action="store_true",
+                        help="Stage large immutable bytes in a sealed memfd for --track B4 only")
     cli = parser.parse_args()
+    if cli.shared_put and (cli.track != ["B4"] or cli.disable):
+        parser.error("--shared-put requires --track B4 alone and cannot be combined with --disable")
     frozen = cli.root / "frozen" / cli.label
     args = SimpleNamespace(source=frozen / "src", artifacts=frozen / "artifacts", context_transport="sealed-arena",
                            v3=True, v0_compat=False, scratch=cli.root / "diagnostic", timeout=120, memory_mib=1536,
                            pids_max=768, docker_image="python@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016",
-                           disabled=[cli.disable] if cli.disable else [])
+                           disabled=[cli.disable] if cli.disable else [], shared_put=cli.shared_put)
     ident = hashlib.sha256((frozen / "source.sha256").read_bytes()).hexdigest()
     root = prepare_delegation()
     failures = 0
@@ -46,6 +50,8 @@ def main():
             payload = sample(root, name, track, params, arm, args)
             result = dict(track=track, parameters=params, arm=arm, run_id=name, source=ident,
                           disabled=args.disabled, kind="diagnostic", **payload)
+            if track == "B4":
+                result["shared_put"] = cli.shared_put
             print(json.dumps(result, allow_nan=False), file=stream, flush=True)
             print(name, track, arm, payload["status"], flush=True)
             failures += payload["status"] != "measured"

@@ -87,20 +87,21 @@ impl Controller {
         })
     }
 
-    /// Start the experimental Python one-shot template with exactly the cold
-    /// judge worker's allow-listed environment. In particular, do not inherit
-    /// `AIOS_NN_DISABLE` or `AIOS_SANDBOX_POLICY` from the coordinator.
+    /// Role-specific templates inherit only the corresponding cold worker's
+    /// allow-listed settings, never a request's policy or workspace.
     pub(crate) fn start_oneshot(
         binary: &Path,
         root: &Path,
         paths: PythonPaths<'_>,
         backend: &str,
         env_path: &str,
+        role: Option<OneShotProfile>,
     ) -> io::Result<Self> {
         let (local, remote) = UnixStream::pair()?;
         local.set_read_timeout(Some(CONTROL_TIMEOUT))?;
         local.set_write_timeout(Some(CONTROL_TIMEOUT))?;
-        let child = Command::new(binary)
+        let mut launch = Command::new(binary);
+        launch
             .arg("--zygote-python")
             .arg(root)
             .arg(paths.library)
@@ -110,7 +111,29 @@ impl Controller {
             .env("PATH", env_path)
             .env("LANG", "C.UTF-8")
             .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("AIOS_BACKEND", backend)
+            .env("AIOS_BACKEND", backend);
+        if let Some(role) = role {
+            launch.env("AIOS_ONESHOT_ROLE", role.as_str());
+            match role {
+                OneShotProfile::Judge => {
+                    launch.env("AIOS_BACKEND", "python");
+                    if std::env::var("AIOS_NN_DISABLE")
+                        .is_ok_and(|v| v.split(',').any(|s| s.trim() == "B5"))
+                    {
+                        launch.env("AIOS_NN_DISABLE", "B5");
+                    }
+                }
+                OneShotProfile::Zip => {
+                    if std::env::var_os(crate::ZIP_ALLOW_LANDLOCK_ENOSYS_ENV).as_deref()
+                        != Some(std::ffi::OsStr::new("1"))
+                    {
+                        return Err(invalid("ZIP template requires the NN namespace sandbox"));
+                    }
+                    launch.env(crate::ZIP_ALLOW_LANDLOCK_ENOSYS_ENV, "1");
+                }
+            }
+        }
+        let child = launch
             .stdin(Stdio::from(OwnedFd::from(remote.try_clone()?)))
             .stdout(Stdio::from(OwnedFd::from(remote)))
             .spawn()?;
@@ -152,16 +175,17 @@ impl Controller {
         ticket: &Path,
         result: &Path,
         probe: Option<OneShotProbe>,
+        zip_policy: Option<&aios_proto::SandboxPolicy>,
         gate: &UnixStream,
     ) -> io::Result<(u32, u64)> {
+        let mut guard = self.process.lock();
         let result = (|| {
-            let mut guard = self.process.lock();
             let process = guard.as_mut().ok_or_else(controller_stopped)?;
             let peer = aios_ipc::unix_fd::peer_credentials(process.wire.get_mut())?;
             let awaiting = process.request(serde_json::json!({
                 "op": "spawn_oneshot", "profile": profile.as_str(),
                 "cgroup": cgroup, "cwd": cwd, "log": log,
-                "ticket": ticket, "result": result, "probe": probe,
+                "ticket": ticket, "result": result, "probe": probe, "zip_policy":zip_policy,
             }))?;
             if awaiting.awaiting_fd != Some(true) {
                 return Err(invalid("Zygote did not request the Go-gate descriptor"));
@@ -183,7 +207,9 @@ impl Controller {
             // The request may already be on the wire even if reading or
             // parsing awaiting_fd failed. Drop the channel and wait for the
             // controller process so no later request can cross this exchange.
-            self.close();
+            let failed = guard.take();
+            drop(guard);
+            drop(failed);
         }
         result
     }

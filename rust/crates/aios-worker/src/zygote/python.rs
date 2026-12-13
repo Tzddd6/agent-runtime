@@ -7,9 +7,9 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use super::invalid;
+use super::{invalid, OneShotProfile};
 
 const WARM: &str = include_str!("python_resident.py");
 
@@ -17,6 +17,8 @@ type ForkHook = unsafe extern "C" fn();
 type Run = unsafe extern "C" fn(*const libc::c_char, *mut libc::c_void) -> libc::c_int;
 
 pub(super) struct Interpreter {
+    pub(super) role: Option<OneShotProfile>,
+    pub(super) executable: PathBuf,
     // CPython borrows the program name on versions that keep the pointer.
     _program: Vec<libc::wchar_t>,
     before_fork: ForkHook,
@@ -34,6 +36,12 @@ pub struct PythonPaths<'a> {
 
 impl Interpreter {
     pub(super) fn load(paths: PythonPaths<'_>) -> io::Result<Self> {
+        let role = match std::env::var("AIOS_ONESHOT_ROLE").as_deref() {
+            Ok("zip") => Some(OneShotProfile::Zip),
+            Ok("judge") => Some(OneShotProfile::Judge),
+            Err(std::env::VarError::NotPresent) => None,
+            _ => return Err(invalid("Invalid one-shot zygote role")),
+        };
         let library = paths.library.canonicalize()?;
         let project = paths.project.canonicalize()?;
         // Preserve a venv's program path instead of following the interpreter
@@ -90,6 +98,8 @@ impl Interpreter {
             let is_initialized: unsafe extern "C" fn() -> libc::c_int =
                 std::mem::transmute(symbol(handle, c"Py_IsInitialized")?);
             let result = Self {
+                role,
+                executable: PathBuf::from(executable),
                 _program: program,
                 before_fork: std::mem::transmute::<*mut libc::c_void, ForkHook>(symbol(
                     handle,
@@ -113,6 +123,13 @@ impl Interpreter {
                     "Python zygote library was already initialized",
                 ));
             }
+            if role.is_some() {
+                // Keep dedicated one-shot interpreters in the same UTF-8 mode
+                // as the cold "-X utf8" runners before importing any modules.
+                symbol(handle, c"Py_UTF8Mode")?
+                    .cast::<libc::c_int>()
+                    .write(1);
+            }
             isolate.write(1);
             no_site.write(1);
             no_pyc.write(1);
@@ -120,10 +137,27 @@ impl Interpreter {
             initialize(0);
             result
         };
-        interpreter.eval(&format!(
-            "import sys\nsys.path.insert(0, {})\n{WARM}",
-            python_literal(project)?
-        ))?;
+        let bootstrap = match role {
+            // The ZIP verifier never imports the project. Only the post-sandbox
+            // grandchild can access an archive or execute its tests.
+            Some(OneShotProfile::Zip) => format!(
+                "_AIOS_ZIP_SOURCE = {}\n_AIOS_ZIP_NAME = {}\n{}",
+                python_literal(crate::project_zip::PYTHON_VERIFY)?,
+                python_literal(crate::project_zip::ARCHIVE_NAME)?,
+                include_str!("python_zip.py")
+            ),
+            Some(OneShotProfile::Judge) => format!(
+                "import sys\nsys.path.insert(0, {})\n_AIOS_JUDGE_SOURCE = {}\n{}",
+                python_literal(project)?,
+                python_literal(crate::executor::PYTHON_RUNNER_SOURCE)?,
+                include_str!("python_judge.py")
+            ),
+            None => format!(
+                "import sys\nsys.path.insert(0, {})\n{WARM}",
+                python_literal(project)?
+            ),
+        };
+        interpreter.eval(&bootstrap)?;
         Ok(interpreter)
     }
 
@@ -163,6 +197,10 @@ impl Interpreter {
         })();
         let _ = std::fs::remove_file(path);
         result
+    }
+
+    pub(super) fn verify_zip(&self) -> io::Result<()> {
+        self.eval("_aios_verify_zip()")
     }
 
     pub(super) fn serve_oneshot(

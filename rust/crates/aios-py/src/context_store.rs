@@ -56,6 +56,8 @@ fn write_with<T>(
 #[pyclass(frozen)]
 pub struct NativeContextStore {
     store: Mutex<ContextStore>,
+    #[cfg(target_os = "linux")]
+    shared_put: bool,
 }
 
 impl NativeContextStore {
@@ -90,6 +92,8 @@ impl NativeContextStore {
             .map_err(|e| python_error(py, e))?;
         Ok(Self {
             store: Mutex::new(store),
+            #[cfg(target_os = "linux")]
+            shared_put: std::env::var_os("AIOS_NN_SHARED_PUT").is_some_and(|v| v == "1"),
         })
     }
 
@@ -98,11 +102,25 @@ impl NativeContextStore {
         &self,
         py: Python<'_>,
         owner: String,
-        raw: Vec<u8>,
+        raw: &Bound<'_, PyAny>,
         authorized: Vec<String>,
         tags: Vec<String>,
         writer: Option<Py<PyAny>>,
     ) -> PyResult<String> {
+        // Keep the exact immutable bytes object alive while the detached
+        // operation borrows its contents. Other sequences retain Vec extraction.
+        #[cfg(target_os = "linux")]
+        if self.shared_put {
+            if let Ok(bytes) = raw.cast_exact::<PyBytes>() {
+                let data = bytes.as_bytes();
+                return self.run(py, |store| {
+                    write_with(writer, |hook| {
+                        store.put_shared(&owner, data, &authorized, &tags, hook)
+                    })
+                });
+            }
+        }
+        let raw = raw.extract::<Vec<u8>>()?;
         self.run(py, |store| {
             write_with(writer, |hook| {
                 store.put(&owner, raw, &authorized, &tags, hook)

@@ -115,6 +115,33 @@ impl Sdk {
             return Err("engineering evaluator requires the aios-worker companion".into());
         }
         let (python, project_root) = evaluator.unwrap_or_else(|| (PathBuf::new(), data.to_owned()));
+        let oneshot_zygote =
+            match env::var("AIOS_NN_ONESHOT") {
+                Err(env::VarError::NotPresent) => None,
+                Ok(mode)
+                    if engineering_enabled
+                        && cgroup.is_some()
+                        && matches!(mode.as_str(), "zip" | "judge" | "both") =>
+                {
+                    let library = PathBuf::from(
+                        env::var_os("AIOS_NN_LIBPYTHON").ok_or("missing AIOS_NN_LIBPYTHON")?,
+                    );
+                    if !library.is_absolute() || !library.is_file() {
+                        return Err("AIOS_NN_LIBPYTHON must name an absolute shared library".into());
+                    }
+                    Some(aios_worker::oneshot::OneShotZygoteConfig {
+                        library: library.canonicalize()?,
+                        executable: python.clone(),
+                        project: project_root.clone(),
+                        zip: mode != "judge",
+                        judge: mode != "zip",
+                    })
+                }
+                _ => return Err(
+                    "AIOS_NN_ONESHOT requires zip, judge or both and delegated engineering workers"
+                        .into(),
+                ),
+            };
         let worker = binary
             .map(|worker_binary| {
                 ProcessService::with_python_fixture(
@@ -127,9 +154,7 @@ impl Sdk {
                             worker_binary,
                             backend: "rust".into(),
                             env_path: "/usr/bin:/bin".into(),
-                            // R2 has no approved caller token. Keep the cold
-                            // order/runtime default unchanged.
-                            oneshot_zygote: None,
+                            oneshot_zygote,
                         },
                     ),
                     engineering_enabled,

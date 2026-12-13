@@ -142,6 +142,7 @@ def main():
         stats = {}
         result = execute(engineering, payload['operation'], payload['parameters'], stats=stats)
         evaluator_timing = {
+            'launch_mode': globals().get('_AIOS_JUDGE_MODE', 'cold_exec'),
             'bootstrap_wall_us': (_bootstrap_end - _python_entry) // 1000,
             'bootstrap_cpu_us': (_bootstrap_cpu_end - _python_cpu_entry) // 1000,
             'engine_import_wall_us': (judge_start - import_start) // 1000,
@@ -453,7 +454,7 @@ impl LaunchHandle {
 }
 
 #[cfg(target_os = "linux")]
-use crate::zygote::{Controller, ZygoteObservation};
+use crate::zygote::{Controller, OneShotProfile, ZygoteObservation};
 
 /// Process ownership shape. Zygote children are not children of aiosd, so their
 /// exit must be observed with a pidfd and their code fetched from the zygote.
@@ -867,6 +868,26 @@ impl DeadlineSignal {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Templates {
+    probe: Option<Controller>,
+    zip: Option<Controller>,
+    judge: Option<Controller>,
+}
+
+#[cfg(target_os = "linux")]
+impl Templates {
+    fn iter(&self) -> impl Iterator<Item = &Controller> {
+        [&self.probe, &self.zip, &self.judge].into_iter().flatten()
+    }
+    fn close(&self) {
+        for controller in self.iter() {
+            controller.close();
+        }
+    }
+}
+
 /// A launched attempt backed by a native attempt group.
 pub struct NativeExecutor {
     manager: Arc<CgroupManager>,
@@ -877,7 +898,7 @@ pub struct NativeExecutor {
     stats: Mutex<ExecutorStats>,
     python_fixture_only: bool,
     #[cfg(target_os = "linux")]
-    oneshot_zygote: Option<Controller>,
+    oneshot_zygote: Templates,
 }
 
 impl std::fmt::Debug for NativeExecutor {
@@ -894,9 +915,7 @@ impl std::fmt::Debug for NativeExecutor {
 impl Drop for NativeExecutor {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
-        if let Some(controller) = &self.oneshot_zygote {
-            controller.close();
-        }
+        self.oneshot_zygote.close();
     }
 }
 
@@ -947,19 +966,35 @@ impl NativeExecutor {
                     "experimental one-shot zygote requires a delegated cgroup root".to_owned(),
                 )
             })?;
-            Some(Controller::start_oneshot(
-                &config.worker_binary,
-                root,
-                crate::zygote::PythonPaths {
-                    library: &paths.library,
-                    executable: &paths.executable,
-                    project: &paths.project,
-                },
-                &backend,
-                &config.env_path,
-            )?)
+            let start = |role| {
+                Controller::start_oneshot(
+                    &config.worker_binary,
+                    root,
+                    crate::zygote::PythonPaths {
+                        library: &paths.library,
+                        executable: &paths.executable,
+                        project: &paths.project,
+                    },
+                    &backend,
+                    &config.env_path,
+                    role,
+                )
+            };
+            Templates {
+                probe: (!paths.judge && !paths.zip)
+                    .then(|| start(None))
+                    .transpose()?,
+                zip: paths
+                    .zip
+                    .then(|| start(Some(OneShotProfile::Zip)))
+                    .transpose()?,
+                judge: paths
+                    .judge
+                    .then(|| start(Some(OneShotProfile::Judge)))
+                    .transpose()?,
+            }
         } else {
-            None
+            Templates::default()
         };
         #[cfg(not(target_os = "linux"))]
         if config.oneshot_zygote.is_some() {
@@ -1135,22 +1170,58 @@ impl NativeExecutor {
         let spawned = {
             #[cfg(target_os = "linux")]
             {
-                let profile = match request.operation {
-                    Operation::MathCalculate | Operation::TextStats => {
-                        Some(crate::zygote::OneShotProfile::Zip)
+                // Select by the actual cold launch contract. A custom policy
+                // must never disappear just because a template is available.
+                let env = |key: &str| {
+                    spec.env
+                        .get(std::ffi::OsStr::new(key))
+                        .and_then(|value| value.to_str())
+                };
+                let templates = &self.oneshot_zygote;
+                let project = &self.config.project_root;
+                let launch = match request.operation {
+                    _ if self.sandbox_policy.is_some() => None,
+                    Operation::MathCalculate | Operation::TextStats => templates
+                        .probe
+                        .as_ref()
+                        .map(|c| (c, OneShotProfile::Zip, project, None)),
+                    Operation::ProjectTest | Operation::ProjectPatchCheck
+                        if env("AIOS_BACKEND") == Some("python") =>
+                    {
+                        templates
+                            .judge
+                            .as_ref()
+                            .map(|c| (c, OneShotProfile::Judge, project, None))
+                    }
+                    op if op.as_str() == OP_PROJECT_ZIP_VERIFY
+                        && request.directory.is_absolute()
+                        && env(crate::ZIP_ALLOW_LANDLOCK_ENOSYS_ENV) == Some("1") =>
+                    {
+                        templates.zip.as_ref().and_then(|c| {
+                            let policy = serde_json::from_str::<aios_proto::SandboxPolicy>(env(
+                                crate::SANDBOX_POLICY_ENV,
+                            )?)
+                            .ok()?;
+                            Some((c, OneShotProfile::Zip, &request.directory, Some(policy)))
+                        })
                     }
                     _ => None,
                 };
-                if let (Some(controller), Some(profile)) = (&self.oneshot_zygote, profile) {
-                    let (gate_rx, gate_tx) = std::os::unix::net::UnixStream::pair()?;
+                if let Some((controller, profile, cwd, policy)) = launch {
+                    let (gate_rx, gate_tx) =
+                        std::os::unix::net::UnixStream::pair().inspect_err(|_| {
+                            let _ = group.remove();
+                            let _ = std::fs::remove_file(&payload_path);
+                        })?;
                     match controller.spawn_oneshot(
                         profile,
                         group.path(),
-                        &self.config.project_root,
+                        cwd,
                         &log_path,
                         &payload_path,
                         &result_path,
                         _probe,
+                        policy.as_ref(),
                         &gate_rx,
                     ) {
                         Ok((pid, starttime)) => {
@@ -1569,9 +1640,7 @@ impl NativeExecutor {
     /// Propagates [`CgroupError`] when residual state could not be reclaimed.
     pub fn close(&self) -> Result<(), ExecutorError> {
         #[cfg(target_os = "linux")]
-        if let Some(controller) = &self.oneshot_zygote {
-            controller.close();
-        }
+        self.oneshot_zygote.close();
         self.manager.close()?;
         Ok(())
     }
@@ -1579,16 +1648,14 @@ impl NativeExecutor {
     /// PID of the experimental zygote, for fault-injection tests only.
     #[cfg(target_os = "linux")]
     pub fn oneshot_zygote_pid(&self) -> Option<u32> {
-        self.oneshot_zygote.as_ref().and_then(Controller::pid)
+        self.oneshot_zygote.iter().find_map(Controller::pid)
     }
 
     /// Stop only the experimental zygote so the next launch exercises the
     /// pre-gate cold fallback. The cgroup manager remains usable.
     #[cfg(target_os = "linux")]
     pub fn stop_oneshot_zygote_experimental(&self) {
-        if let Some(controller) = &self.oneshot_zygote {
-            controller.close();
-        }
+        self.oneshot_zygote.close();
     }
 
     /// Build the spawn specification for one request.

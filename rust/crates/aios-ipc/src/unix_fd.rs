@@ -200,7 +200,7 @@ fn invalid(message: &'static str) -> io::Error {
 mod tests {
     use super::*;
     use std::fs::File;
-    use std::io::{BufReader, Read as _, Write as _};
+    use std::io::{BufRead as _, BufReader, Write as _};
     use std::os::fd::{AsFd, AsRawFd};
 
     #[test]
@@ -248,7 +248,7 @@ mod tests {
 
     #[test]
     fn malformed_live_socket_frame_is_rejected() {
-        let (sender, receiver) = UnixStream::pair().unwrap();
+        let (mut sender, receiver) = UnixStream::pair().unwrap();
         let peer = peer_credentials(&sender).unwrap();
         sender.write_all(&[FRAME_BYTE]).unwrap();
         assert_eq!(
@@ -281,7 +281,7 @@ mod tests {
 
     #[test]
     fn two_step_frame_then_fd_has_no_bufreader_prefetch_competition() {
-        let (sender, receiver) = UnixStream::pair().unwrap();
+        let (mut sender, receiver) = UnixStream::pair().unwrap();
         let peer = peer_credentials(&sender).unwrap();
         let file = File::open("/dev/null").unwrap();
         let mut reader = BufReader::new(receiver);

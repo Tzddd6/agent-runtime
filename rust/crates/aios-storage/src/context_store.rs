@@ -18,6 +18,10 @@ use tempfile::NamedTempFile;
 const LIMIT: usize = 16 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 1024;
 const MAX_CACHE_BYTES: usize = 24 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const MIN_STAGED_BYTES: usize = 128 * 1024;
+#[cfg(target_os = "linux")]
+const MAX_STAGED_FDS: usize = 8;
 const UPSERT: &str = "INSERT OR REPLACE INTO objects(id, metadata, acl) VALUES(?,?,?)";
 
 #[derive(Debug)]
@@ -85,6 +89,10 @@ enum CachedPayload {
     Heap(Arc<Bytes>),
     #[cfg(target_os = "linux")]
     Shared(std::sync::Weak<SharedArena>),
+    // Keep a put's mapping alive until the first share hands it to the
+    // reader. Thereafter the existing weak-reference lifetime applies.
+    #[cfg(target_os = "linux")]
+    Staged(Arc<SharedArena>),
 }
 
 #[cfg(target_os = "linux")]
@@ -124,6 +132,10 @@ impl Cache {
         match self.touch(id)? {
             CachedPayload::Heap(bytes) => Some(bytes.clone()),
             #[cfg(target_os = "linux")]
+            CachedPayload::Staged(arena) => {
+                Some(Arc::new(Bytes::from_owner(ArenaBytes(arena.clone()))))
+            }
+            #[cfg(target_os = "linux")]
             CachedPayload::Shared(arena) => arena
                 .upgrade()
                 .map(|arena| Arc::new(Bytes::from_owner(ArenaBytes(arena)))),
@@ -131,12 +143,25 @@ impl Cache {
     }
 
     fn insert(&mut self, id: &str, data: Arc<Bytes>, capacity: usize) {
+        self.insert_payload(id, data.len(), CachedPayload::Heap(data), capacity);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn can_stage(&self) -> bool {
+        self.entries
+            .values()
+            .filter(|entry| matches!(entry.payload, CachedPayload::Staged(_)))
+            .count()
+            < MAX_STAGED_FDS
+    }
+
+    fn insert_payload(&mut self, id: &str, len: usize, payload: CachedPayload, capacity: usize) {
         let capacity = capacity.min(MAX_CACHE_ENTRIES);
-        if capacity == 0 || data.len() > MAX_CACHE_BYTES || self.get(id).is_some() {
+        if capacity == 0 || len > MAX_CACHE_BYTES || self.get(id).is_some() {
             return;
         }
         self.remove(id);
-        while self.entries.len() >= capacity || self.bytes > MAX_CACHE_BYTES - data.len() {
+        while self.entries.len() >= capacity || self.bytes > MAX_CACHE_BYTES - len {
             // Pages seen only once precede pages with two accesses. Among warm
             // pages, evict the one whose second-most-recent access is oldest.
             let Some(victim) = self
@@ -150,12 +175,12 @@ impl Cache {
             self.remove(&victim);
         }
         self.sequence += 1;
-        self.bytes += data.len();
+        self.bytes += len;
         self.entries.insert(
             id.to_owned(),
             CachedObject {
-                len: data.len(),
-                payload: CachedPayload::Heap(data),
+                len,
+                payload,
                 latest: self.sequence,
                 previous: None,
             },
@@ -200,6 +225,14 @@ fn compress_if_useful(raw: &[u8], threshold: usize) -> Result<Option<Vec<u8>>> {
     let mut gzip = GzEncoder::new(Vec::new(), Compression::new(6));
     gzip.write_all(raw)?;
     Ok(Some(gzip.finish()?).filter(|v| v.len() < raw.len()))
+}
+
+// Both publication paths use the same transaction, file durability and
+// rollback logic. Callers retain ownership until publication succeeds.
+struct Publication<'a> {
+    raw: &'a [u8],
+    digest: &'a str,
+    compressed: Option<&'a [u8]>,
 }
 
 pub struct ContextStore {
@@ -353,6 +386,12 @@ impl ContextStore {
 
     pub fn close(&mut self) {
         self.connection.take();
+        #[cfg(target_os = "linux")]
+        for entry in self.cache.entries.values_mut() {
+            if let CachedPayload::Staged(arena) = &entry.payload {
+                entry.payload = CachedPayload::Shared(Arc::downgrade(arena));
+            }
+        }
     }
 
     fn write(&self, changes: &[IndexChange], hook: &mut Writer<'_>) -> Result<()> {
@@ -415,15 +454,108 @@ impl ContextStore {
         )
     }
 
+    /// Publish immutable bytes without first allocating a full heap payload.
+    /// Staging failures can fall back only *before* the writer has run.
+    #[cfg(target_os = "linux")]
+    pub fn put_shared(
+        &mut self,
+        owner: &str,
+        raw: &[u8],
+        authorized: &[String],
+        tags: &[String],
+        hook: Writer<'_>,
+    ) -> Result<String> {
+        if raw.len() > LIMIT {
+            return Err(Error::Invalid("Context object exceeds limit".into()));
+        }
+        if self.capacity == 0 || raw.len() < MIN_STAGED_BYTES || !self.cache.can_stage() {
+            return self.put(owner, raw.to_vec(), authorized, tags, hook);
+        }
+        let arena = match SharedArena::stage(owner, raw) {
+            Ok(arena) => arena,
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(
+                        libc::ENOSYS
+                            | libc::EPERM
+                            | libc::EACCES
+                            | libc::EINVAL
+                            | libc::EMFILE
+                            | libc::ENFILE
+                            | libc::ENOMEM
+                            | libc::ENOSPC
+                    )
+                ) =>
+            {
+                return self.put(owner, raw.to_vec(), authorized, tags, hook)
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let existing = self.records.get(&arena.handle().ctx_id);
+        // A dedup hit from a different holder must not replace the canonical
+        // owner's identity in a transferred handle.
+        let retain = existing.is_none_or(|record| record.metadata["owner_agent"] == owner);
+        let compressed = if existing.is_some() {
+            None
+        } else {
+            compress_if_useful(arena.as_bytes(), self.gzip_threshold)?
+        };
+        let id = self.publish(
+            owner,
+            Publication {
+                raw: arena.as_bytes(),
+                digest: &arena.handle().sha256,
+                compressed: compressed.as_deref(),
+            },
+            authorized,
+            tags,
+            hook,
+        )?;
+        if retain {
+            self.cache.insert_payload(
+                &id,
+                arena.as_bytes().len(),
+                CachedPayload::Staged(Arc::new(arena)),
+                self.capacity,
+            );
+        }
+        Ok(id)
+    }
+
     pub fn put_prepared(
         &mut self,
         owner: &str,
         payload: PreparedContext,
         authorized: &[String],
         tags: &[String],
+        hook: Writer<'_>,
+    ) -> Result<String> {
+        let id = self.publish(
+            owner,
+            Publication {
+                raw: &payload.raw,
+                digest: &payload.digest,
+                compressed: payload.compressed.as_deref(),
+            },
+            authorized,
+            tags,
+            hook,
+        )?;
+        self.cache
+            .insert(&id, Arc::new(Bytes::from(payload.raw)), self.capacity);
+        Ok(id)
+    }
+
+    fn publish(
+        &mut self,
+        owner: &str,
+        payload: Publication<'_>,
+        authorized: &[String],
+        tags: &[String],
         mut hook: Writer<'_>,
     ) -> Result<String> {
-        let PreparedContext {
+        let Publication {
             raw,
             digest,
             compressed,
@@ -448,7 +580,7 @@ impl ContextStore {
             }
             self.dedup_hits += 1;
         } else {
-            let disk_bytes = compressed.as_deref().unwrap_or(&raw);
+            let disk_bytes = compressed.unwrap_or(raw);
             let path = self.root.join(format!(
                 "{id}{}",
                 if compressed.is_some() {
@@ -509,8 +641,6 @@ impl ContextStore {
             self.physical_bytes += stored_bytes;
         }
         self.logical_bytes += raw_len;
-        self.cache
-            .insert(&id, Arc::new(Bytes::from(raw)), self.capacity);
         Ok(id)
     }
 
@@ -556,8 +686,13 @@ impl ContextStore {
         if let Some(arena) = self
             .cache
             .entries
-            .get(id)
+            .get_mut(id)
             .and_then(|entry| match &entry.payload {
+                CachedPayload::Staged(arena) => {
+                    let live = arena.clone();
+                    entry.payload = CachedPayload::Shared(Arc::downgrade(&live));
+                    Some(live)
+                }
                 CachedPayload::Shared(arena) => arena.upgrade(),
                 CachedPayload::Heap(_) => None,
             })
@@ -853,6 +988,118 @@ mod tests {
         drop(read);
         assert_eq!(&store.get(&id, "owner").unwrap()[..], data);
         assert_eq!(store.cache.bytes, data.len());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn staged_put_shares_the_original_mapping_and_preserves_recovery_and_acl() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = ContextStore::open(root.path(), 1, 2, true).unwrap();
+        let data = vec![b'x'; MIN_STAGED_BYTES];
+        let id = store.put_shared("one", &data, &[], &[], None).unwrap();
+        assert_eq!(id, format!("ctx_{}", sha256_hex(&data)));
+        assert_eq!(store.records[&id].metadata["compressed"], true);
+        let CachedPayload::Staged(arena) = &store.cache.entries[&id].payload else {
+            // Restricted kernels still use the original heap path.
+            assert!(!SharedArena::new("one", &data).unwrap().handle().sealed);
+            return;
+        };
+        let initial = Arc::downgrade(arena);
+        assert!(matches!(
+            store.shared_arena(&id, "other"),
+            Err(Error::Denied(_))
+        ));
+        assert_eq!(store.put_shared("two", &data, &[], &[], None).unwrap(), id);
+        let read = store.get(&id, "two").unwrap();
+        let held = store.shared_arena(&id, "two").unwrap();
+        assert!(Arc::ptr_eq(&initial.upgrade().unwrap(), &held));
+        assert_eq!(held.handle().owner_agent, "one");
+        assert_eq!(held.as_bytes().as_ptr(), read.as_ptr());
+        assert!(matches!(
+            store.cache.entries[&id].payload,
+            CachedPayload::Shared(_)
+        ));
+        assert!(!store.delete(&id, Some("two"), None, None).unwrap());
+        assert!(matches!(
+            store.shared_arena(&id, "two"),
+            Err(Error::Denied(_))
+        ));
+        drop(store);
+        let mut reopened = ContextStore::open(root.path(), 1, 2, false).unwrap();
+        assert_eq!(&reopened.get(&id, "one").unwrap()[..], data.as_slice());
+        assert!(matches!(reopened.get(&id, "two"), Err(Error::Denied(_))));
+        assert!(reopened.delete(&id, Some("one"), None, None).unwrap());
+        assert_eq!(held.as_bytes(), data.as_slice());
+        drop(held);
+        drop(read);
+        assert!(initial.upgrade().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn staged_put_honors_cache_disabled_fd_cap_and_close() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = ContextStore::open(root.path(), usize::MAX, 0, true).unwrap();
+        let raw = vec![0; MIN_STAGED_BYTES];
+        let id = store.put_shared("one", &raw, &[], &[], None).unwrap();
+        assert!(store.cache.entries.is_empty());
+        assert_eq!(&store.get(&id, "one").unwrap()[..], raw.as_slice());
+        store.capacity = MAX_STAGED_FDS + 2;
+        let small = store.put_shared("one", b"small", &[], &[], None).unwrap();
+        assert!(matches!(
+            store.cache.entries[&small].payload,
+            CachedPayload::Heap(_)
+        ));
+        if !SharedArena::new("one", b"test").unwrap().handle().sealed {
+            return;
+        }
+        let mut arenas = Vec::new();
+        for i in 0..MAX_STAGED_FDS {
+            let raw = vec![i as u8; MIN_STAGED_BYTES];
+            let id = store.put_shared("one", &raw, &[], &[], None).unwrap();
+            let CachedPayload::Staged(arena) = &store.cache.entries[&id].payload else {
+                panic!("expected a staged arena");
+            };
+            arenas.push(Arc::downgrade(arena));
+        }
+        assert!(!store.cache.can_stage());
+        let last = store
+            .put_shared("one", &vec![255; MIN_STAGED_BYTES], &[], &[], None)
+            .unwrap();
+        assert!(matches!(
+            store.cache.entries[&last].payload,
+            CachedPayload::Heap(_)
+        ));
+        store.close();
+        assert!(arenas.iter().all(|arena| arena.upgrade().is_none()));
+        assert_eq!(&store.get(&id, "one").unwrap()[..], raw.as_slice());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn staged_writer_failure_rolls_back_without_replaying_the_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = ContextStore::open(root.path(), usize::MAX, 1, true).unwrap();
+        let raw = vec![23; MIN_STAGED_BYTES];
+        let id = format!("ctx_{}", sha256_hex(&raw));
+        let mut writes = 0;
+        let result = store.put_shared(
+            "one",
+            &raw,
+            &[],
+            &[],
+            Some(&mut |_| {
+                writes += 1;
+                Err(Error::Io(io::Error::from_raw_os_error(libc::EMFILE)))
+            }),
+        );
+        assert!(matches!(result, Err(Error::Io(_))));
+        assert_eq!(writes, 1);
+        assert!(!root.path().join(format!("{id}.json")).exists());
+        assert!(store.records.is_empty());
+        assert!(store.cache.entries.is_empty());
+        assert_eq!(store.logical_bytes, 0);
+        assert_eq!(store.put_shared("one", &raw, &[], &[], None).unwrap(), id);
     }
 
     #[test]

@@ -2829,6 +2829,15 @@ impl Inner {
         metadata["zip_unpacked_test_passed"] = json!(true);
         metadata["zip_worker_reclaimed"] = json!(true);
         metadata["zip_worker_receipt"] = receipt;
+        if zip_timing.spawn_method.as_deref() == Some("ZygoteOneShot") {
+            if checked_zip["executor"] != json!({"pid": 1, "ppid": 0})
+                || !checked_zip["sandbox"].is_object()
+            {
+                return Err("未确认预热 ZIP 复验进程隔离");
+            }
+            metadata["zip_executor"] = checked_zip["executor"].clone();
+            metadata["zip_memory_scope"] = checked_zip["memory_scope"].clone();
+        }
         metadata["zip_worker_spawn"] = json!(zip_timing.spawn_method);
         metadata["zip_worker_timing"] = json!(zip_timing);
         if let Some(sandbox) = checked_zip.get("sandbox") {

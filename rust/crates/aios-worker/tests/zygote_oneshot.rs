@@ -80,6 +80,8 @@ impl TestEnv {
                 library,
                 executable,
                 project,
+                zip: false,
+                judge: false,
             }),
         })
         .expect("experimental one-shot executor");

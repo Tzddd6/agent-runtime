@@ -43,11 +43,32 @@ impl SharedArena {
             }
             Err(error) => return Err(error),
         };
-        let sha256 = sha256_hex(bytes);
-        let handle = MemfdContextHandle {
+        Self::map(
+            file,
+            Self::local_handle(owner, bytes.len(), sealed, sha256_hex(bytes)),
+        )
+    }
+
+    /// Stage directly into a memfd. A store can fall back to its in-memory
+    /// representation when this optional transport isn't available.
+    pub(crate) fn stage(owner: &str, bytes: &[u8]) -> io::Result<Self> {
+        validate_len(bytes.len() as u64)?;
+        let file = sealed_file(bytes)?;
+        let handle = Self::local_handle(owner, bytes.len(), true, String::new());
+        let mut arena = Self::map(file, handle)?;
+        // Hash the actual read-only mapping once, after checking inode and seals.
+        // Keep the handle private until both fields are finalized.
+        let digest = sha256_hex(arena.as_bytes());
+        arena.handle.ctx_id = format!("ctx_{digest}");
+        arena.handle.sha256 = digest;
+        Ok(arena)
+    }
+
+    fn local_handle(owner: &str, len: usize, sealed: bool, sha256: String) -> MemfdContextHandle {
+        MemfdContextHandle {
             ctx_id: format!("ctx_{sha256}"),
             sha256,
-            byte_len: bytes.len() as u64,
+            byte_len: len as u64,
             sealed,
             owner_agent: owner.to_owned(),
             fd_passing_supported: sealed,
@@ -55,8 +76,7 @@ impl SharedArena {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs_f64(),
-        };
-        Self::map(file, handle)
+        }
     }
 
     /// Adopt a peer's descriptor only when the kernel proves it is immutable.

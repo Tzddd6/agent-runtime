@@ -63,7 +63,7 @@ def record(path, data):
 
 
 DAEMON_ENV_KEYS = ("AIOS_MAX_CONCURRENT_JOBS", "AIOS_ENGINEERING_TESTER_CPU_MILLI",
-                   "AIOS_ENGINEERING_QUEUE_PER_TENANT", "AIOS_NN_DISABLE")
+                   "AIOS_ENGINEERING_QUEUE_PER_TENANT", "AIOS_NN_DISABLE", "AIOS_NN_ONESHOT")
 
 
 class Telemetry:
@@ -234,6 +234,10 @@ def server(args, attempts):
                    AIOS_ENGINEERING_PYTHON=sys.executable, AIOS_ENGINEERING_ROOT=str(args.source),
                    AIOS_PROJECT_ZIP_ALLOW_LANDLOCK_ENOSYS="1", AIOS_NN_DISABLE=args.disable)
         env.update(args.daemon_env)
+        if "AIOS_NN_ONESHOT" in args.daemon_env:
+            import sysconfig
+            library = Path(sysconfig.get_config_var("LIBDIR")) / sysconfig.get_config_var("LDLIBRARY")
+            env["AIOS_NN_LIBPYTHON"] = str(library.resolve(strict=True))
         proc = subprocess.Popen([args.binary, "--port", "0", "--data-dir",
                                  Path(scratch) / "data", "--cgroup-root", attempts],
                                 cwd=args.source, env=env, stdout=subprocess.PIPE, stderr=log)
@@ -416,6 +420,8 @@ def parse_daemon_env(items):
         key, sep, value = item.partition("=")
         if not sep or key not in DAEMON_ENV_KEYS or not value or any(ch.isspace() for ch in value):
             raise argparse.ArgumentTypeError(f"invalid diagnostic daemon environment: {item!r}")
+        if key == "AIOS_NN_ONESHOT" and value not in ("zip", "judge", "both"):
+            raise argparse.ArgumentTypeError("one-shot mode must be zip, judge or both")
         result[key] = value
     return result
 
