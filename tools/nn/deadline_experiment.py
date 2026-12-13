@@ -85,7 +85,7 @@ def demand(j):
     return (j['cpu'], j['memory'], j['calls'])
 
 
-def schedule(policy, jobs, capacity, invoke, out):
+def schedule(policy, jobs, capacity, invoke, out, decide=None):
     """Online dispatcher. Admission consumes calls permanently, CPU/RAM until reap."""
     active, done = {}, {}
     assigned = defaultdict(int)
@@ -107,10 +107,18 @@ def schedule(policy, jobs, capacity, invoke, out):
             free = tuple(x-sum(v[i] for v in usage.values()) for i,x in enumerate(capacity))
             ready = [dict(j) for j in pending.values() if j['arrival']<=now]
             start = CLOCK()
-            take = choose(policy, now, ready, free, capacity, dict(usage)) if ready else []
+            running = [j['id'] for j in active.values()]
+            if decide is None:
+                take = choose(policy, now, ready, free, capacity, dict(usage)) if ready else []
+            else:
+                native = decide(now, ready, running)
+                check(native['free'] == list(free) and native['policy'] == policy, 'native ledger')
+                take = native['take']
             cost = CLOCK()-start
             before = dict(now=now, free=free, usage=usage, ready=[j['id'] for j in ready],
-                          take=take, decision_ns=cost, running=[j['id'] for j in active.values()])
+                          take=take, decision_ns=cost, running=running)
+            if decide is not None:
+                before['native'] = native
             events.append(before)
             left = list(free)
             for key in take:
@@ -137,7 +145,7 @@ def schedule(policy, jobs, capacity, invoke, out):
     return origin, done, sum(assigned.values())
 
 
-def run(a):
+def run(a, controller=None):
     check(os.geteuid()!=0 and [n for _,n in socket.if_nameindex()]==['lo'], 'private network required')
     root = prepare_delegation()
     limits = [(root/f).read_text().strip() for f in ('cpu.max','memory.max','memory.swap.max')]
@@ -148,23 +156,30 @@ def run(a):
         (group/'cgroup.subtree_control').write_text('+cpu +memory +pids')
     a.out.mkdir()
     a.disable, a.daemon_env = '', ENV
-    jobs = trace(a.seed,a.scenario)
-    capacity = CAP
+    if controller is None:
+        jobs, capacity = trace(a.seed,a.scenario), CAP
+    else:
+        jobs, capacity = controller.jobs, controller.capacity
+        a.daemon_env = dict(ENV, **controller.options)
     ab.write(a.out/'input.json', dict(tasks=jobs,capacity=capacity,seed=a.seed,scenario=a.scenario,
                                     limits=limits,env=ENV))
     with ab.server(a,attempts) as (port,csrf,watch):
         warm = ab.order(port,csrf,-1,CLOCK(),a.out)
         ab.write(a.out/'warmup.json',warm)
         check(warm['verified'],'warmup')
+        if controller is not None:
+            controller.connect()
         before = counters(root)
         origin, done, booked = schedule(a.policy,jobs,capacity,
-            lambda j,o:execute(clients,j,port,csrf,a.out,o),a.out)
+            lambda j,o:execute(clients,j,port,csrf,a.out,o),a.out,controller)
         elapsed = CLOCK()-origin
         after = counters(root)
         budget = ab.diagnostic_snapshot(port)['model_budget']
     summary = dict(policy=a.policy, cgroup=str(root), elapsed_ns=elapsed, origin=origin,
                    before=before, after=after, budget=budget, booked=booked, post=counters(root),
                    leftovers=[str(p) for g in (clients,attempts) for p in g.iterdir() if p.is_dir()])
+    if controller is not None:
+        summary['pid'] = controller.pid
     ab.write(a.out/'meta.json',summary)
     result = audit(a.out)
     ab.write(a.out/'result.json',result)
