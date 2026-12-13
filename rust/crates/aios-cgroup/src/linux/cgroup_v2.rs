@@ -13,7 +13,7 @@
 //! *before* the rmdir so receipts carry real kernel numbers.
 
 use parking_lot::Mutex;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -71,7 +71,6 @@ fn fault_counters_preserve_missing_values() {
 pub struct LinuxManager {
     root: PathBuf,
     agents: Mutex<BTreeMap<String, AgentCgroupSlot>>,
-    next_attempt: Mutex<HashMap<(String, String), u64>>,
     closed: AtomicBool,
 }
 
@@ -81,6 +80,9 @@ struct AgentCgroupSlot {
     explicit_quota: Option<ResourceLimits>,
     freeze: Arc<Mutex<FreezeOwners>>,
     cpu_weight: Option<u32>,
+    // Allocate names under the existing agent lock. ProcessService assigns
+    // unique request IDs, so retaining one counter per ID grows without bound.
+    last_attempt: u64,
 }
 
 #[derive(Debug, Default)]
@@ -96,7 +98,6 @@ impl LinuxManager {
         Self {
             root,
             agents: Mutex::new(BTreeMap::new()),
-            next_attempt: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
         }
     }
@@ -154,6 +155,7 @@ impl LinuxManager {
                     explicit_quota: None,
                     freeze: Arc::new(Mutex::new(FreezeOwners::default())),
                     cpu_weight: None,
+                    last_attempt: 0,
                 }))
             }
         }
@@ -175,20 +177,18 @@ impl LinuxManager {
         attempt: &str,
         limits: ResourceLimits,
     ) -> CgroupResult<LinuxAttempt> {
-        let (agent_path, name) = {
+        let (agent_path, sequence) = {
             let mut agents = self.agents.lock();
             self.ensure_open()?;
-            let name = agent_dir_name(agent);
-            let slot = self.ensure_agent_slot(&mut agents, name.clone())?;
-            (slot.path.clone(), name)
+            let slot = self.ensure_agent_slot(&mut agents, agent_dir_name(agent))?;
+            // Never recycle a suffix, even after reclaim or failed creation.
+            // This also handles different IDs with the same sanitized name.
+            slot.last_attempt = slot.last_attempt.checked_add(1).ok_or_else(|| {
+                CgroupError::delegation("agent cgroup attempt sequence exhausted")
+            })?;
+            (slot.path.clone(), slot.last_attempt)
         };
         let key = sanitize_component(attempt);
-        let sequence = {
-            let mut counters = self.next_attempt.lock();
-            let counter = counters.entry((name, key.clone())).or_insert(0);
-            *counter += 1;
-            *counter
-        };
         let name = format!("{key}-attempt-{sequence}");
         let path = agent_path.join(&name);
         std::fs::create_dir(&path).map_err(|error| CgroupError::io(&path, error))?;

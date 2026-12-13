@@ -117,6 +117,36 @@ fn serialized() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+#[test]
+fn delegated_attempt_serials_survive_collisions_and_reclamation() {
+    let _lock = serialized();
+    let Some(root) = test_environment("AIOS_TEST_CGROUP_ROOT") else {
+        return;
+    };
+    let manager = aios_cgroup::CgroupManager::new(Some(PathBuf::from(root)), true).unwrap();
+    let allocate = |agent: &str, id: &str| {
+        let group = manager.create_attempt(agent, id, limits()).unwrap();
+        let label = group.label();
+        group.remove().unwrap();
+        assert!(!Path::new(&label).exists());
+        label
+    };
+    let mut serials = thread::scope(|scope| {
+        let workers = ["same/id", "same id", "same/id", "distinct"]
+            .map(|id| scope.spawn(move || allocate("slot", id)));
+        workers.map(|worker| {
+            let label = worker.join().unwrap();
+            let (_, suffix) = label.rsplit_once("-attempt-").unwrap();
+            suffix.parse::<u64>().unwrap()
+        })
+    });
+    serials.sort_unstable();
+    assert_eq!(serials, [1, 2, 3, 4]);
+    assert!(allocate("slot", "same/id").ends_with("/same_id-attempt-5"));
+    assert!(allocate("peer", "same/id").ends_with("/same_id-attempt-1"));
+    manager.close().unwrap();
+}
+
 fn math_request(env: &TestEnv, label: &str, timeout: f64) -> LaunchRequest {
     env.request(label, Operation::MathCalculate, timeout)
 }
