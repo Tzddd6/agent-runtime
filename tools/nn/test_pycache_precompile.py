@@ -35,7 +35,7 @@ class PycachePrecompileTests(unittest.TestCase):
         (self.source / "aios" / "tool").mkdir(parents=True)
         (self.source / "aios" / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8")
         (self.source / "aios" / "tool" / "engineering.py").write_text(
-            "VALUE = 2\n", encoding="utf-8")
+            "import unittest\nVALUE = 2\n", encoding="utf-8")
 
     def tearDown(self):
         self.temporary.cleanup()
@@ -61,15 +61,21 @@ class PycachePrecompileTests(unittest.TestCase):
         result = self.run_precompile()
         self.assertEqual(result.returncode, 0, result.stderr)
         stats = json.loads(result.stdout)
-        self.assertEqual(stats["source_files"], 2)
-        self.assertEqual(stats["pyc_files"], 2)
+        self.assertGreaterEqual(stats["source_files"], 2)
+        self.assertEqual(stats["pyc_files"], stats["source_files"])
         self.assertEqual(stats["peak_written_bytes"], stats["pyc_bytes"])
         self.assertLessEqual(stats["peak_written_bytes"], 64 * 1024 * 1024)
         self.assertIs(type(stats["source_files"]), int)
         self.assertIs(type(stats["force_rebuild"]), bool)
         self.assertTrue(stats["force_rebuild"])
-        self.assertEqual(len(list(self.cache.rglob("*.pyc"))), 2)
+        self.assertEqual(len(list(self.cache.rglob("*.pyc"))), stats["source_files"])
         self.assertEqual(list(self.source.rglob("*.pyc")), [])
+
+    def test_precompile_includes_trusted_stdlib_import_closure(self):
+        result = self.run_precompile()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(any("unittest" in str(path) for path in self.cache.rglob("*.pyc")))
+        self.assertGreater(json.loads(result.stdout)["source_files"], 2)
 
     def test_cache_is_per_data_dir_and_not_in_source(self):
         result = self.run_precompile()
@@ -140,7 +146,7 @@ class PycachePrecompileTests(unittest.TestCase):
         before = pyc.read_bytes()
         source = self.source / "aios" / "tool" / "engineering.py"
         stat = source.stat()
-        source.write_text("VALUE = 3\n", encoding="utf-8")
+        source.write_text("import unittest\nVALUE = 3\n", encoding="utf-8")
         os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
 
         second = self.run_precompile()
@@ -153,7 +159,7 @@ class PycachePrecompileTests(unittest.TestCase):
             "def broken(:\n", encoding="utf-8")
         result = self.run_precompile()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("source compilation failed", result.stderr)
+        self.assertIn("trusted import closure import failed", result.stderr)
         self.assertEqual(list(self.cache.rglob("*.pyc")), [])
 
     def test_cache_bounds_fail_before_compile(self):
@@ -165,7 +171,7 @@ class PycachePrecompileTests(unittest.TestCase):
     def test_planned_byte_limit_prevents_any_write(self):
         result = self.run_precompile(max_bytes=174)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("planned bytecode output exceeds", result.stderr)
+        self.assertIn("trusted import closure exceeds bytecode cache bounds", result.stderr)
         self.assertEqual(list(self.cache.rglob("*.pyc")), [])
 
     def test_reproduce_accepts_only_implemented_ablation_tokens(self):

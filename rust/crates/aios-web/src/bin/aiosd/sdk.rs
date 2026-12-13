@@ -51,6 +51,7 @@ import os
 from pathlib import Path
 import py_compile
 import sys
+import sysconfig
 
 
 def fail(message):
@@ -100,6 +101,33 @@ for current, directories, filenames in os.walk(fixture_root, followlinks=False):
             fail("trusted fixture exceeds bytecode cache bounds")
 if not sources:
     fail("trusted fixture contains no Python sources")
+
+# PYTHONPYCACHEPREFIX applies to the standard library too. Precompile the
+# judge's actual trusted import closure, otherwise unittest/ast/re are
+# recompiled on every order and the cache becomes a large regression.
+saved_prefix = os.environ.pop("PYTHONPYCACHEPREFIX", None)
+try:
+    sys.path.insert(0, str(source_root))
+    try:
+        import aios.tool.engineering
+    except Exception as error:
+        fail("trusted import closure import failed: {}".format(error))
+    stdlib_root = Path(sysconfig.get_path("stdlib")).resolve()
+    closure = set()
+    for module in list(sys.modules.values()):
+        filename = getattr(module, "__file__", None)
+        if not filename or not filename.endswith(".py"):
+            continue
+        module_path = Path(filename).resolve()
+        if module_path.is_relative_to(fixture_root) or module_path.is_relative_to(stdlib_root):
+            closure.add(module_path)
+finally:
+    if saved_prefix is not None:
+        os.environ["PYTHONPYCACHEPREFIX"] = saved_prefix
+sources = sorted(set(sources) | closure)
+source_bytes = sum(path.stat().st_size for path in sources)
+if len(sources) > max_files or source_bytes > max_bytes:
+    fail("trusted import closure exceeds bytecode cache bounds")
 
 planned = []
 planned_bytes = 0
@@ -1290,8 +1318,10 @@ mod pycache_tests {
         let python = env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
         let stats = precompile_python_sources(Path::new(&python), &source, &cache)
             .expect("precompile fixtures");
-        assert_eq!(stats["source_files"], 2);
-        assert_eq!(stats["pyc_files"], 2);
+        assert!(stats["source_files"]
+            .as_u64()
+            .is_some_and(|value| value >= 2));
+        assert_eq!(stats["source_files"], stats["pyc_files"]);
         assert_eq!(stats["pyc_bytes"], stats["peak_written_bytes"]);
         assert!(stats["peak_written_bytes"]
             .as_u64()
