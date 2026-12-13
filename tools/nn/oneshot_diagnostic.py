@@ -13,6 +13,25 @@ from order_stats import load_run, read, summarize
 from order_judge import check
 
 
+def budget_failures(run):
+    """Count pre-call rejections as failed orders, never as 429 or a successful delivery."""
+    budget = run["meta"]["after"]["model_budget"]
+    used = budget["model_calls_used"]
+    verified = sum(row["verified"] for row in run["rows"])
+    check(used == len(run["provider"]) == verified + 1, "unexpected call or replay")
+    check(used == budget["global_model_calls"]["used"], "global and agent calls disagree")
+    failed = [row for row in run["rows"] if not row["verified"] and row.get("http") != 429]
+    for row in failed:
+        check(row.get("http") == 202 and row.get("status") == "failed"
+              and row.get("error") == "模型预算拒绝，未发起请求" and row.get("model_calls") == 0
+              and row.get("artifact") is None and "downloaded_ns" not in row
+              and (row.get("wal_recovery") or {}).get("zip_publish_count") == 0,
+              f"unexplained failure at {row['index']}")
+        check(used == budget["max_model_calls"] and used < budget["global_model_calls"]["limit"]
+              and budget["tokens_used"] < budget["max_tokens"], "unconfirmed call cap")
+    return len(failed)
+
+
 def audit(path, mode):
     run = load_run(path)
     config = run["config"]
@@ -21,7 +40,8 @@ def audit(path, mode):
     result = summarize([run])
     check(result["publication_audit"]["passed"] is True, "missing or inconsistent publication evidence")
     check(not result["oom_kills"] and not result["leftover_groups"], "resource or cleanup failure")
-    check(result["verified"] and result["verified"] + result["http_429"] == result["attempts"],
+    rejected = budget_failures(run)
+    check(result["verified"] and result["verified"] + result["http_429"] + rejected == result["attempts"],
           "unverified or missing orders")
     hits = Counter()
     for row in [read(path / "warmup.json"), *run["rows"]]:
@@ -53,6 +73,10 @@ def audit(path, mode):
 
 def arm_summary(runs):
     result = summarize(runs)
+    result["budget_rejected"] = sum(budget_failures(run) for run in runs)
+    result["budget_rejected_per_120"] = 120 * result["budget_rejected"] / result["attempts"]
+    result["total_not_verified"] = result["attempts"] - result["verified"]
+    result["drf_receipts"] = [run["meta"]["after"]["model_budget"] for run in runs]
     # "before" is sampled after starting the daemon and its warmup. Keep the
     # existing steady-state definition and report the full arm separately.
     for phase in ("before", "post_stop"):
@@ -78,7 +102,7 @@ def run_block(binary, out, smoke):
             path = out / str(width) / f"{i}-{mode}"
             cmd = [sys.executable, "-B", str(ROOT / "benchmarks_v2/nn/order_ab.py"),
                    "smoke" if smoke else "single", "--binary", str(binary), "--source", str(ROOT),
-                   "--width", str(width), "--out", str(path)]
+                   "--width", str(width), "--out", str(path), "--audit-budget"]
             if mode != "cold":
                 cmd.extend(["--daemon-env", "AIOS_NN_ONESHOT=" + mode])
             print(path, flush=True)
@@ -93,7 +117,7 @@ def run_block(binary, out, smoke):
             by_mode.setdefault(mode, []).append(run)
             proof = dict(hits=hits, mode=mode, **arm_summary([run]))
             (path / "audit.json").write_text(json.dumps(proof, indent=2) + "\n")
-            print(width, mode, hits, "publication", proof["publication_audit"]["passed"], flush=True)
+            print(width, mode, hits, "budget_failed", proof["budget_rejected"], "publication", proof["publication_audit"]["passed"], flush=True)
         summary["arms"][width] = {mode: arm_summary(runs) for mode, runs in by_mode.items()}
     (out / "diagnostic.json").write_text(json.dumps(summary, allow_nan=False, indent=2) + "\n")
 

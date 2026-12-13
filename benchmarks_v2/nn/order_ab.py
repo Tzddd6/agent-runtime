@@ -156,6 +156,16 @@ def pressure_totals(group):
     return result
 
 
+def model_budget_snapshot(port):
+    code, raw = request(port, "/core/status")
+    check(code == 200, "missing DRF snapshot")
+    drf = json.loads(raw)["drf"]
+    name = REQUEST["project"] + "_patcher_agent"
+    agent = drf["agents"][name]
+    return {"agent": name, "global_model_calls": drf["global_model_calls"],
+            **{key: agent[key] for key in ("model_calls_used", "max_model_calls", "tokens_used", "max_tokens")}}
+
+
 def status_psi(port):
     code, raw = request(port, "/api/status")
     if code != 200:
@@ -385,6 +395,10 @@ def arm(args):
         after = counters(group)
         after.update(proc_cpu_ms=telemetry("proc_cpu_ms", proc_cpu_ms, group), process_inventory=telemetry("process_inventory", process_inventory, group), rusage_ms=telemetry("rusage_ms", rusage_ms), pressure_totals=telemetry("pressure_totals", pressure_totals, group), psi_preemption=telemetry("psi_preemption", status_psi, port))  # NN-ORDER-TELEMETRY
         pss = tree_pss([group])
+        # Unscored diagnostics only. Keep this extra read outside the timed
+        # interval, the CPU counters and the fixed PSS sampling point.
+        if args.audit_budget:
+            after["model_budget"] = model_budget_snapshot(port)
     summary = dict(total=len(rows), on_time=sum(r["on_time"] for r in rows),
                    strict=sum(r["strict"] for r in rows), duration_s=duration,
                    http_429=sum(r.get("http") == 429 for r in rows),
@@ -406,6 +420,8 @@ def launch(args):
            "--binary", str(args.binary.resolve()), "--source", str(args.source.resolve()),
            "--width", str(args.width), "--out", str(args.out.resolve()),
            "--disable", args.disable, "--size", str(args.size)]
+    if args.audit_budget:
+        cmd.append("--audit-budget")
     for key, value in args.daemon_env.items():
         cmd.extend(["--daemon-env", f"{key}={value}"])
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -435,6 +451,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--disable", default="")
     parser.add_argument("--size", type=int, choices=[2, SIZE], help=argparse.SUPPRESS)
+    parser.add_argument("--audit-budget", action="store_true", help="Read DRF counters after draining")
     parser.add_argument("--daemon-env", action="append", default=[], metavar="KEY=VALUE")
     args = parser.parse_args()
     args.daemon_env = parse_daemon_env(args.daemon_env)

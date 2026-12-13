@@ -25,9 +25,25 @@ def example(index):
 
 
 class DiagnosticTests(unittest.TestCase):
+    def test_only_proven_budget_rejections_are_classified(self):
+        budget = {"model_calls_used": 100, "max_model_calls": 100, "tokens_used": 21000,
+                  "max_tokens": 200000, "global_model_calls": {"used": 100, "limit": 1000}}
+        reject = dict(verified=False, index=99, http=202, status="failed", error="模型预算拒绝，未发起请求",
+                      model_calls=0, wal_recovery={"zip_publish_count": 0})
+        run = dict(meta={"after": {"model_budget": budget}}, provider=[{}]*100,
+                   rows=[example(i) for i in range(99)] + [reject])
+        self.assertEqual(diag.budget_failures(run), 1)
+        for field, bad in (("model_calls", 1), ("artifact", {}), ("error", "failure")):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                diag.budget_failures(dict(run, rows=run["rows"][:-1]+[{**reject, field: bad}]))
+        budget["max_model_calls"] = 101
+        with self.assertRaises(ValueError):
+            diag.budget_failures(run)
+
     def audit(self, row, **overrides):
         run = dict(config={"daemon_env": {"AIOS_NN_ONESHOT": "both"}, "disable": ""},
-                   rows=[row, {"index": 1, "verified": False, "http": 429}])
+                   meta={"after": {"model_budget": {"model_calls_used": 2, "global_model_calls": {"used": 2}}}},
+                   provider=[{}, {}], rows=[row, {"index": 1, "verified": False, "http": 429}])
         result = dict(publication_audit={"passed": True}, oom_kills=0, leftover_groups=0,
                       verified=1, http_429=1, attempts=2)
         result.update(overrides)
