@@ -80,7 +80,6 @@ impl NativeExecutor {
             worker_binary: PathBuf::from(worker_binary),
             backend,
             env_path,
-            python_pycache_prefix: None,
         };
         let executor = RustExecutor::new(config).map_err(executor_error)?;
         Ok(Self {

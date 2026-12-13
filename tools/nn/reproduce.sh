@@ -131,7 +131,7 @@ case "$mode" in
         verify
         switch=${3:-}
         if [[ $mode == ablate ]]; then
-            [[ $switch =~ ^(A[1-6]|B[1-8]|D5)$ ]] || exit 64
+            [[ $switch =~ ^(A[1-6]|B[1-8])$ ]] || exit 64
         else
             switch=""
         fi

@@ -181,37 +181,6 @@ pub struct ExecutorConfig {
     pub backend: String,
     /// Value of `PATH` propagated to workers (`os.defpath` in Python).
     pub env_path: String,
-    /// Daemon-private bytecode cache for the trusted Python fixture tree.
-    ///
-    /// `None` disables the O2 optimization. The daemon sets this only after a
-    /// successful bounded precompile; `AIOS_NN_DISABLE=D5` suppresses it again
-    /// at the worker boundary.
-    pub python_pycache_prefix: Option<PathBuf>,
-}
-
-fn ablation_contains(disabled: Option<&str>, token: &str) -> bool {
-    disabled.is_some_and(|value| value.split(',').any(|item| item.trim() == token))
-}
-
-fn worker_pycache_prefix(prefix: Option<&Path>, disabled: Option<&str>) -> Option<PathBuf> {
-    if ablation_contains(disabled, "D5") {
-        None
-    } else {
-        prefix.map(Path::to_path_buf)
-    }
-}
-
-fn insert_worker_pycache_prefix(
-    environment: &mut BTreeMap<OsString, OsString>,
-    prefix: Option<&Path>,
-    disabled: Option<&str>,
-) {
-    if let Some(prefix) = worker_pycache_prefix(prefix, disabled) {
-        environment.insert(
-            OsString::from("PYTHONPYCACHEPREFIX"),
-            prefix.into_os_string(),
-        );
-    }
 }
 
 /// One launch request, matching the Python `Executor.launch(payload, dir, limits)`.
@@ -1326,17 +1295,13 @@ impl NativeExecutor {
             ];
             (self.config.worker_binary.clone(), args)
         } else {
-            let nn_disable = std::env::var("AIOS_NN_DISABLE").ok();
-            // Only fixed ablation tokens may cross the worker boundary, never
-            // arbitrary contents of the coordinator's environment.
-            if ablation_contains(nn_disable.as_deref(), "B5") {
+            // Only the fixed ablation token may cross the worker boundary,
+            // never arbitrary contents of the coordinator's environment.
+            if std::env::var("AIOS_NN_DISABLE")
+                .is_ok_and(|v| v.split(',').any(|s| s.trim() == "B5"))
+            {
                 environment.insert(OsString::from("AIOS_NN_DISABLE"), OsString::from("B5"));
             }
-            insert_worker_pycache_prefix(
-                &mut environment,
-                self.config.python_pycache_prefix.as_deref(),
-                nn_disable.as_deref(),
-            );
             let mut args = Vec::new();
             if self.python_fixture_only {
                 // The standalone judge uses only the standard library and checkout modules.
@@ -1662,50 +1627,5 @@ mod tests {
         assert!(PYTHON_RUNNER_SOURCE.contains("engineering.run_check"));
         assert!(!PYTHON_RUNNER_SOURCE.contains("aios.tool.worker"));
         assert!(PYTHON_RUNNER_SOURCE.contains("Isolated operation failed"));
-    }
-
-    #[test]
-    fn worker_pycache_prefix_requires_cache_and_no_d5() {
-        let prefix = Path::new("/private/data/python-pycache");
-        assert_eq!(
-            worker_pycache_prefix(Some(prefix), None),
-            Some(prefix.to_path_buf())
-        );
-        assert_eq!(worker_pycache_prefix(None, None), None);
-        assert_eq!(
-            worker_pycache_prefix(Some(prefix), Some("B5")),
-            Some(prefix.to_path_buf())
-        );
-        assert_eq!(worker_pycache_prefix(Some(prefix), Some("B5, D5")), None);
-        assert_eq!(
-            worker_pycache_prefix(Some(prefix), Some("D50")),
-            Some(prefix.to_path_buf())
-        );
-    }
-
-    #[test]
-    fn ablation_tokens_are_comma_separated_and_trimmed() {
-        assert!(ablation_contains(Some("B5, D5"), "D5"));
-        assert!(ablation_contains(Some(" B5 ,  D5 "), "B5"));
-        assert!(!ablation_contains(Some("D50"), "D5"));
-        assert!(!ablation_contains(None, "D5"));
-    }
-
-    #[test]
-    fn worker_environment_receives_prefix_only_when_enabled() {
-        let prefix = Path::new("/private/data/python-pycache");
-        let mut environment = BTreeMap::new();
-        insert_worker_pycache_prefix(&mut environment, Some(prefix), None);
-        assert_eq!(
-            environment.get(OsString::from("PYTHONPYCACHEPREFIX").as_os_str()),
-            Some(&prefix.as_os_str().to_owned())
-        );
-
-        environment.clear();
-        insert_worker_pycache_prefix(&mut environment, Some(prefix), Some("B5, D5"));
-        assert!(!environment.contains_key(OsString::from("PYTHONPYCACHEPREFIX").as_os_str()));
-
-        insert_worker_pycache_prefix(&mut environment, None, None);
-        assert!(!environment.contains_key(OsString::from("PYTHONPYCACHEPREFIX").as_os_str()));
     }
 }

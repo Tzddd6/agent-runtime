@@ -632,7 +632,6 @@ mod tests {
                 worker_binary: root.join("aios-worker"),
                 backend: "rust".to_owned(),
                 env_path: ".".to_owned(),
-                python_pycache_prefix: None,
             },
         );
         ProcessService::new(config).expect("process service")
