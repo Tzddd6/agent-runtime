@@ -1,14 +1,14 @@
 # Agent Runtime
 
-在 openEuler 上运行多智能体任务。Rust 服务 `aiosd` 管理任务依赖、执行进程和交付记录。项目用一个可以独立检查的结果衡量调度效果。工作包中的每个订单都通过复验并在截止前完成回收，才计一件。
+Agent Runtime 在 openEuler 上编排多智能体任务。Rust 服务 `aiosd` 按依赖派发任务，管理进程和模型调用预算，复验通过后交付可下载的工程包。
 
-[技术报告](docs/TECHNICAL_REPORT.md) · [性能与实验](docs/IMPACT.md) · [实现边界](docs/NN_ARCHITECTURE.md) · [Joint 2.0 算法](docs/JOINT2.md)
+[技术报告](docs/TECHNICAL_REPORT.md) · [实验结果](docs/IMPACT.md) · [运行时架构](docs/NN_ARCHITECTURE.md) · [Joint 2.0 调度](docs/JOINT2.md)
 
-**当前是研究版，尚未完成本版本的 N0–N7 全套验收。** 最近通过的[独立验收](docs/N3_SHARDED.md)绑定 `833a45c` 和 N3 v2 客户端。工作包调度、真实模型和内存实验分别记录配置与样本。默认启动不会自动启用这些优化。
+当前开发版待完成 N0–N7 验收。[已通过验收的版本](docs/N3_SHARDED.md)为 `833a45c`，采用 N3 v2 客户端。Joint 2.0 和专用上下文进程需另行启用。
 
 ## 运行一次工程修复
 
-在 Linux x86-64 干净检出中准备 Rust、Cargo、C/C++ 工具链和 Python 3.11+。离线构建从 `rust/` 读取仓内依赖。以下命令在仓库根目录执行。
+在 Linux x86-64 上准备 Rust、Cargo、C/C++ 工具链和 Python 3.11+。从干净检出的仓库根目录离线构建并启动服务。
 
 ```bash
 git rev-parse HEAD
@@ -22,7 +22,7 @@ AIOS_ENGINEERING_PYTHON="$(command -v python3)" AIOS_ENGINEERING_ROOT="$PWD" \
   ./rust/target/release/aiosd --port 18892 --data-dir "$(mktemp -d)"
 ```
 
-打开[控制台](http://127.0.0.1:18892/console/)，提交 `order_service` 离线工程修复。查看原测试的失败断言、修复后的公开和保留测试、工作进程回执，最后下载 ZIP。演示使用固定参考补丁，不消耗模型额度。验证资源强制限制时还需配置委派的 cgroup v2 目录，详见[工程演示与恢复检查](docs/native-engineering-demo.md)。
+打开[控制台](http://127.0.0.1:18892/console/)，提交 `order_service`。查看失败断言、补丁和复验结果，下载 ZIP。[离线演示](docs/native-engineering-demo.md)使用固定补丁，模型调用为零。验证资源限额需另配 cgroup v2 委派目录。
 
 ## 赛题要求与实现
 
@@ -38,6 +38,6 @@ AIOS_ENGINEERING_PYTHON="$(command -v python3)" AIOS_ENGINEERING_ROOT="$PWD" \
 
 ## 复核与交付
 
-- 运行 `python3 -B tools/check_results.py` 可离线复算[实验表](docs/IMPACT.md)的主要数字，无需模型密钥。实机流程见 [NN 实验说明](tools/nn/IMPACT.md)。
-- [项目许可](LICENSE) · [第三方来源](THIRD_PARTY_NOTICES.md) · [AI 工具和提交材料](docs/TECHNICAL_REPORT.md#提交材料)
-- **演示视频**尚未提供可核验的分享链接。当前可直接运行[工程演示](docs/native-engineering-demo.md)和[聊天演示](docs/native-chat.md)。
+运行 [`python3 -B tools/check_results.py`](tools/check_results.py) 可离线复算实验数据。实机流程见 [NN 实验](tools/nn/IMPACT.md)和[真实模型实验](tools/live/README.md)。
+
+[工程演示](docs/native-engineering-demo.md) · [聊天演示](docs/native-chat.md) · [提交材料与 AI 工具说明](docs/TECHNICAL_REPORT.md#提交材料)

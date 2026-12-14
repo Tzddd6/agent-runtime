@@ -62,8 +62,11 @@ def scheduling():
         group = [r for r in nn if r.policy == p]
         totals[p] = [sum(getattr(r, k) for r in group) for k in ("valid", "long", "late", "spent")]
         valid, long, late, spent = totals[p]
+        cpu_ms = sum(r.cpu_ms for r in group)
+        unit_cost = f"{cpu_ms/valid:.0f} ms" if valid else "无按时包"
         print(f"NN {p:8} 按时 {valid}/{24*len(group)}，长包 {long}，迟到 {late}，调用 {spent}，"
               f"预算不足 {sum(r.budget for r in group)}，时间不足 {sum(r.slack for r in group)}，"
+              f"计量 CPU {cpu_ms/1000:.2f} s，每按时包 {unit_cost}，"
               f"每百调用 {100*valid/spent:.2f} 包，Jain {mean(r.jain for r in group):.3f}")
     for p in ("fewest", "joint", "fifo"):
         diff = [a-b for a, b in zip(totals["joint2"], totals[p])]
