@@ -1,0 +1,84 @@
+{
+  "mode": "full",
+  "model": "step-5",
+  "duration_sec": 3604.03,
+  "unique_tasks": 128,
+  "stages": 3,
+  "agents": 6,
+  "branches": 3,
+  "abba_blocks": 10,
+  "baseline": {
+    "tasks": 128,
+    "calls": 2697,
+    "prompt_tokens": 1571130,
+    "cached_tokens": 107328,
+    "total_tokens": 1624764,
+    "api_cost_units": 2292837.6,
+    "variable_cost_units": 2612837.6,
+    "prompt_bytes": 5093028,
+    "accuracy": 0.9974,
+    "p95_ms": 14013.55,
+    "stage1_p95_ms": 13977.56,
+    "vec_hits": 0,
+    "reval_passed": 2097,
+    "reval_failed": 0,
+    "dynamic_nodes": 4608
+  },
+  "vieg": {
+    "tasks": 128,
+    "calls": 1299,
+    "prompt_tokens": 519703,
+    "cached_tokens": 59456,
+    "total_tokens": 538074,
+    "api_cost_units": 823793.2,
+    "variable_cost_units": 1143793.2,
+    "prompt_bytes": 1611916,
+    "accuracy": 1.0,
+    "p95_ms": 12412.22,
+    "stage1_p95_ms": 13662.71,
+    "vec_hits": 2097,
+    "reval_passed": 2097,
+    "reval_failed": 0,
+    "dynamic_nodes": 4608
+  },
+  "ipc": {
+    "sent": 1280,
+    "delivered": 1280,
+    "delivery_rate": 1.0,
+    "disconnect_recovery_rate": 1.0,
+    "p95_ms": 1.984,
+    "median_ms": 1.525
+  },
+  "cny_observed": 14.7587,
+  "comparison": {
+    "variable_unit_cost_ratio": 0.4378,
+    "api_token_cost_ratio": 0.3593,
+    "step_calls_delta_pct": -51.84,
+    "step_calls_ci95_ratio": {
+      "low": 0.4787,
+      "high": 0.4848
+    },
+    "tokens_delta_pct": -66.88,
+    "tokens_ci95_ratio": {
+      "low": 0.3308,
+      "high": 0.3315
+    },
+    "cost_delta_pct": -56.22,
+    "context_tokens_delta_pct": -66.92,
+    "context_bytes_delta_pct": -68.35,
+    "p95_latency_ratio": 0.8857,
+    "accuracy_delta": 0.0026,
+    "stale_or_duplicate": 0
+  },
+  "savings_decomposition": {
+    "vec_calls_avoided": 1398,
+    "vec_revalidations_passed": 2097,
+    "vec_revalidations_failed": 0,
+    "context_bytes_saved": 3481112,
+    "api_token_cost_ratio": 0.3593,
+    "avg_prompt_bytes_baseline": 1888.4,
+    "avg_prompt_bytes_vieg": 1240.9,
+    "avg_prompt_tokens_baseline": 582.5,
+    "avg_prompt_tokens_vieg": 400.1
+  }
+}

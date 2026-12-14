@@ -1,0 +1,63 @@
+{
+  "mode": "preflight",
+  "model": "step-5",
+  "wall_ms": 9138.88,
+  "receipts_count": 4,
+  "all_http_200": true,
+  "cny_delta": 0.0,
+  "synthesizer_verdict": "SHIP",
+  "receipts": [
+    {
+      "serial": 1,
+      "http": 200,
+      "finish": "stop",
+      "upstream_ms": 1801.978,
+      "prompt": 64,
+      "completion": 11,
+      "reasoning": 1,
+      "total": 75,
+      "prompt_bytes": 215
+    },
+    {
+      "serial": 2,
+      "http": 200,
+      "finish": "stop",
+      "upstream_ms": 3961.998,
+      "prompt": 47,
+      "completion": 38,
+      "reasoning": 32,
+      "total": 85,
+      "prompt_bytes": 183
+    },
+    {
+      "serial": 3,
+      "http": 200,
+      "finish": "stop",
+      "upstream_ms": 2094.348,
+      "prompt": 61,
+      "completion": 11,
+      "reasoning": 1,
+      "total": 72,
+      "prompt_bytes": 205
+    },
+    {
+      "serial": 4,
+      "http": 200,
+      "finish": "stop",
+      "upstream_ms": 3062.863,
+      "prompt": 424,
+      "completion": 24,
+      "reasoning": 21,
+      "total": 448,
+      "prompt_bytes": 1296
+    }
+  ],
+  "states": {
+    "branch_a_audit": "succeeded",
+    "branch_b_audit": "succeeded",
+    "branch_c_verify": "succeeded",
+    "planner_ctx": "succeeded",
+    "planner_review": "succeeded",
+    "synthesizer": "succeeded"
+  }
+}

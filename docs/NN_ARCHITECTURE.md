@@ -45,3 +45,11 @@ SDK 在调用前预扣次数和 token，收到有效用量后只校正 token。�
 **共享上下文**　[上下文存储](../rust/crates/aios-storage/src/context_store.rs)每次共享前检查读者 ACL。Linux 通过 `SCM_RIGHTS` 传递密封 memfd。接收端校验密封位、长度和摘要后读取只读映射。撤权后已发出的描述符仍有效。
 
 Python 发布端默认先复制到堆。Linux 上设置 `AIOS_NN_SHARED_PUT=1`，缓存有空间时可把至少 128 KiB 的原生 `bytes` 直接写入 memfd 后密封。精简 SDK 和专用读者需另行启用。[专项实验](IMPACT.md)分别报告整树 PSS、IPC 字节和模型 token。
+
+## VIEG / AEO 统一执行图与租户隔离演进
+
+在单一 `aiosd` 主路径与 [`vieg_api.rs`](../rust/crates/aios-web/src/bin/aiosd/vieg_api.rs) 下，工作流引擎、调度预算、上下文存储、安全沙箱与持久 IPC 已统一为以 `tenant_id` 与 `ExecutionKey` 强绑定的 AEO/VIEG 运行时：
+- **租户作用域与预算继承**：`drf.rs` 通过 `scoped_agent_key`、`set_tenant_budget`（`/api/v2/tenants/budget`）严格隔离租户配额，且 `ViegTaskExecutor` 显式透传工作流 `tenant_id` 并对 `sdk.query` 内层 `429/502/504` fail-closed，防止异常结果污染 `VecStore`。
+- **VEC、独立重校验与副作用账本**：[vec_store.rs](../rust/crates/aios-storage/src/vec_store.rs) 命中必须经过 `ViegVerifier` 校验当前 epoch 与上下文摘要；[side_effect_ledger.rs](../rust/crates/aios-storage/src/side_effect_ledger.rs) 记录 `Prepare → Committed / Uncertain`，配合 `reconciler.rs` 的 `pidfd` `AttachRunning` 与 `RequireManual` 协调防止崩溃重放产生重复副作用。
+- **持久 IPC 与能力撤权**：[aios-ipc](../rust/crates/aios-ipc/src/lib.rs) 以 WAL 持久化邮箱消息、发布与撤权记录；[cgroup_v2.rs](../rust/crates/aios-cgroup/src/linux/cgroup_v2.rs) 在通用 VIEG 路径启用 `OrphanPolicy::PreserveLive` 保留存活孤儿进程组供接管。
+- **NN 环境沙箱**：openEuler 24.03 LTS 内核触发 Landlock `ENOSYS` 时自动回退 namespace + 只读根 + 严格 seccomp 策略（200 次负向探针 100% 拦截，实测中位开销 `−0.08%` 至 `0.32%`）。

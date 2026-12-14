@@ -1,0 +1,10 @@
+{
+  "root": "/var/tmp/nn-bcae/formal",
+  "single_build_sha256_verified": true,
+  "reruns_audited": [
+    "run1",
+    "run2"
+  ],
+  "passed": true,
+  "failures": []
+}
