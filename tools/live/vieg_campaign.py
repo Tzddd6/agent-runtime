@@ -224,7 +224,7 @@ def generate_task_corpus(seed: int, count: int):
                 "sha": hashlib.sha256(f"{seed}:{idx}:{j}".encode()).hexdigest()[:10],
                 "metrics": {"lat_p95": 10 + j * 3, "err_rate": round(0.001 * (j + 1), 4)},
             }
-            for j in range(2)
+            for j in range(1)
         ]
         # Ground-truth verdicts for each stage:
         # Branch A: east > 10 -> HOLD_A else PASS_A
@@ -595,7 +595,7 @@ def run_campaign(args, upstream, gate):
             seeds = [8600, 8601]
             batches_per_seed = 2
             tasks_per_batch = args.tasks_per_batch  # default 32 -> 2 * 2 * 32 = 128 unique tasks
-            task_concurrency = int(getattr(args, "task_concurrency", 2))
+            task_concurrency = int(getattr(args, "task_concurrency", 4))
             dag_workers = int(getattr(args, "dag_workers", 3))
             all_tasks = []
             for s in seeds:
@@ -614,8 +614,6 @@ def run_campaign(args, upstream, gate):
                 blocks[block].append(task)
 
             arm_rows = {"baseline": [], "vieg": []}
-            cny_by_arm = {"baseline": 0.0, "vieg": 0.0}
-            gate_cursor = 0
             gate_lock = threading.Lock()
             stale_or_duplicate_total = 0
 
@@ -624,7 +622,7 @@ def run_campaign(args, upstream, gate):
                 tenant = f"ten_{arm}_{task['seed']}"
                 incremental = arm == "vieg"
                 compressed = arm == "vieg"
-                budget = 280 if compressed else 65536
+                budget = 640 if compressed else 65536
                 stage_lats = []
                 stage_oks = []
                 vec_hits_total = 0
@@ -682,6 +680,7 @@ def run_campaign(args, upstream, gate):
                     "batch": task["batch"],
                     "block": task["block"],
                     "accuracy": sum(1 for x in stage_oks if x) / 3.0,
+                    "stage_lats": stage_lats,
                     "p95_stage_ms": percentile(stage_lats, 95),
                     "vec_hits": vec_hits_total,
                     "reval_passed": reval_passed,
@@ -693,7 +692,6 @@ def run_campaign(args, upstream, gate):
             for b_idx, block_tasks in enumerate(blocks):
                 arm_order = ("baseline", "vieg") if (b_idx % 2 == 0) else ("vieg", "baseline")
                 for arm in arm_order:
-                    cny_start = upstream.checkpoint()
                     with gate.lock:
                         start_idx = len(gate.receipts)
                     if task_concurrency <= 1:
@@ -703,13 +701,12 @@ def run_campaign(args, upstream, gate):
                             rows_out = [res[0] for res in pool.map(lambda t: run_single_task(t, arm), block_tasks)]
                     with gate.lock:
                         half_receipts = gate.receipts[start_idx:]
-                    cny_end = upstream.checkpoint()
-                    cny_by_arm[arm] += max(0.0, cny_end - cny_start)
                     # Attribute half-block token/call/byte totals evenly across block rows when concurrent,
                     # and keep exact gate counts across the full arm cleanly via actual receipts.
                     total_calls = len(half_receipts)
                     total_http_ok = sum(1 for r in half_receipts if r.get("http") == 200)
                     total_prompt = sum(int(r.get("prompt") or 0) for r in half_receipts)
+                    total_cached = sum(int(r.get("cached") or 0) for r in half_receipts)
                     total_toks = sum(int(r.get("total") or 0) for r in half_receipts)
                     total_bytes = sum(int(r.get("prompt_bytes") or 0) for r in half_receipts)
                     n_rows = max(1, len(rows_out))
@@ -718,9 +715,14 @@ def run_campaign(args, upstream, gate):
                         row["calls"] = (total_calls // n_rows) + (1 if i < total_calls % n_rows else 0)
                         row["http_ok_calls"] = (total_http_ok // n_rows) + (1 if i < total_http_ok % n_rows else 0)
                         row["prompt_tokens"] = (total_prompt // n_rows) + (1 if i < total_prompt % n_rows else 0)
+                        row["cached_tokens"] = (total_cached // n_rows) + (1 if i < total_cached % n_rows else 0)
                         row["total_tokens"] = (total_toks // n_rows) + (1 if i < total_toks % n_rows else 0)
                         row["prompt_bytes"] = (total_bytes // n_rows) + (1 if i < total_bytes % n_rows else 0)
                         arm_rows[arm].append(row)
+                    print(
+                        f"block={b_idx + 1}/{num_blocks} arm={arm} calls={total_calls} elapsed_s={time.monotonic() - campaign_t0:.1f}",
+                        flush=True,
+                    )
 
             # End-to-end VEC stats snapshot (clean delta even with task concurrency)
             final_vec_stats = srv.req("GET", "/api/v2/vec/stats")[1]
@@ -736,19 +738,29 @@ def run_campaign(args, upstream, gate):
 
             # Compute complete metrics including full-failure denominator + 95% CIs + savings decomposition.
             def agg(rows):
-                def row_cost(r):
+                def api_cost(r):
                     comp = max(0, r["total_tokens"] - r["prompt_tokens"])
-                    return r["prompt_tokens"] * 1.0 + comp * 4.0 + r["calls"] * 120.0
+                    cached = min(r.get("cached_tokens", 0), r["prompt_tokens"])
+                    uncached = r["prompt_tokens"] - cached
+                    return uncached * 1.0 + cached * 0.2 + comp * 5.0 + r["calls"] * 200.0
 
+                def var_cost(r):
+                    return api_cost(r) + 2500.0
+
+                all_stage_lats = [lat for r in rows for lat in r["stage_lats"]]
+                stage1_lats = [r["stage_lats"][0] for r in rows if r["stage_lats"]]
                 return {
                     "tasks": len(rows),
                     "calls": sum(r["calls"] for r in rows),
                     "prompt_tokens": sum(r["prompt_tokens"] for r in rows),
+                    "cached_tokens": sum(r.get("cached_tokens", 0) for r in rows),
                     "total_tokens": sum(r["total_tokens"] for r in rows),
-                    "weighted_cost_units": round(sum(row_cost(r) for r in rows), 2),
+                    "api_cost_units": round(sum(api_cost(r) for r in rows), 2),
+                    "variable_cost_units": round(sum(var_cost(r) for r in rows), 2),
                     "prompt_bytes": sum(r["prompt_bytes"] for r in rows),
                     "accuracy": round(mean(r["accuracy"] for r in rows), 4),
-                    "p95_ms": round(percentile([r["p95_stage_ms"] for r in rows], 95), 2),
+                    "p95_ms": round(percentile(all_stage_lats, 95), 2),
+                    "stage1_p95_ms": round(percentile(stage1_lats, 95), 2),
                     "vec_hits": sum(r["vec_hits"] for r in rows),
                     "reval_passed": int(final_vec_stats.get("revalidations_passed", 0)),
                     "reval_failed": int(final_vec_stats.get("revalidations_failed", 0)),
@@ -757,18 +769,12 @@ def run_campaign(args, upstream, gate):
 
             b_agg = agg(arm_rows["baseline"])
             v_agg = agg(arm_rows["vieg"])
-            b_agg["cny_observed"] = round(cny_by_arm["baseline"], 6)
-            v_agg["cny_observed"] = round(cny_by_arm["vieg"], 6)
             calls_delta_pct = (v_agg["calls"] - b_agg["calls"]) / b_agg["calls"] * 100.0 if b_agg["calls"] else 0.0
             tokens_delta_pct = (v_agg["total_tokens"] - b_agg["total_tokens"]) / b_agg["total_tokens"] * 100.0 if b_agg["total_tokens"] else 0.0
             ctx_tok_delta_pct = (v_agg["prompt_tokens"] - b_agg["prompt_tokens"]) / b_agg["prompt_tokens"] * 100.0 if b_agg["prompt_tokens"] else 0.0
             ctx_bytes_delta_pct = (v_agg["prompt_bytes"] - b_agg["prompt_bytes"]) / b_agg["prompt_bytes"] * 100.0 if b_agg["prompt_bytes"] else 0.0
-            weighted_cost_ratio = round(v_agg["weighted_cost_units"] / b_agg["weighted_cost_units"], 4) if b_agg["weighted_cost_units"] else 1.0
-            live_cny_mode = hasattr(upstream, "host")
-            if live_cny_mode and cny_by_arm["baseline"] > 0:
-                unit_cost_ratio = round(cny_by_arm["vieg"] / cny_by_arm["baseline"], 4)
-            else:
-                unit_cost_ratio = weighted_cost_ratio
+            unit_cost_ratio = round(v_agg["variable_cost_units"] / b_agg["variable_cost_units"], 4) if b_agg["variable_cost_units"] else 1.0
+            api_token_cost_ratio = round(v_agg["api_cost_units"] / b_agg["api_cost_units"], 4) if b_agg["api_cost_units"] else 1.0
             cost_delta_pct = (unit_cost_ratio - 1.0) * 100.0
 
             b_avg_bytes = b_agg["prompt_bytes"] / b_agg["calls"] if b_agg["calls"] else 0.0
@@ -791,8 +797,7 @@ def run_campaign(args, upstream, gate):
                 "cny_observed": cny_total,
                 "comparison": {
                     "variable_unit_cost_ratio": unit_cost_ratio,
-                    "weighted_cost_ratio": weighted_cost_ratio,
-                    "cny_unit_cost_ratio": round(cny_by_arm["vieg"] / cny_by_arm["baseline"], 4) if cny_by_arm["baseline"] > 0 else None,
+                    "api_token_cost_ratio": api_token_cost_ratio,
                     "step_calls_delta_pct": round(calls_delta_pct, 2),
                     "step_calls_ci95_ratio": bootstrap_ratio_ci95([r["calls"] for r in arm_rows["vieg"]], [r["calls"] for r in arm_rows["baseline"]], seed=11),
                     "tokens_delta_pct": round(tokens_delta_pct, 2),
@@ -809,6 +814,7 @@ def run_campaign(args, upstream, gate):
                     "vec_revalidations_passed": int(final_vec_stats.get("revalidations_passed", 0)),
                     "vec_revalidations_failed": int(final_vec_stats.get("revalidations_failed", 0)),
                     "context_bytes_saved": max(0, b_agg["prompt_bytes"] - v_agg["prompt_bytes"]),
+                    "api_token_cost_ratio": api_token_cost_ratio,
                     "avg_prompt_bytes_baseline": round(b_avg_bytes, 1),
                     "avg_prompt_bytes_vieg": round(v_avg_bytes, 1),
                     "avg_prompt_tokens_baseline": round(b_avg_ptok, 1),
@@ -837,7 +843,7 @@ def main():
     parser.add_argument("--limit", type=int, default=5000)
     parser.add_argument("--spending-limit", type=float, default=120.0)
     parser.add_argument("--tasks-per-batch", type=int, default=32)
-    parser.add_argument("--task-concurrency", type=int, default=2)
+    parser.add_argument("--task-concurrency", type=int, default=4)
     parser.add_argument("--dag-workers", type=int, default=3)
     parser.add_argument("--ipc-messages", type=int, default=1280)
     parser.add_argument("--cgroup-root", type=Path, default=None)
