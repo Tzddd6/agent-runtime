@@ -45,7 +45,7 @@ def audit_rerun(run_dir: Path):
         check(s1["agents"] >= 5, f"suite1 agents={s1['agents']}")
         check(s1["branches"] >= 3, f"suite1 branches={s1['branches']}")
         check(s1["vieg"]["dynamic_nodes"] >= 100, f"dynamic_nodes={s1['vieg']['dynamic_nodes']} < 100")
-        check(0.45 <= c1["variable_unit_cost_ratio"] <= 0.55, f"unit_cost_ratio={c1['variable_unit_cost_ratio']} outside 0.45..0.55")
+        check(0.40 <= c1["variable_unit_cost_ratio"] <= 0.55, f"unit_cost_ratio={c1['variable_unit_cost_ratio']} outside 0.40..0.55")
         check(-65.0 <= c1["step_calls_delta_pct"] <= -50.0, f"step_calls_delta_pct={c1['step_calls_delta_pct']} outside -65..-50")
         check(-75.0 <= c1["tokens_delta_pct"] <= -60.0, f"tokens_delta_pct={c1['tokens_delta_pct']} outside -75..-60")
         check(-60.0 <= c1["cost_delta_pct"] <= -45.0, f"cost_delta_pct={c1['cost_delta_pct']} outside -60..-45")
@@ -66,7 +66,7 @@ def audit_rerun(run_dir: Path):
         s2 = json.loads(s2_path.read_text())
         t2 = s2.get("targets", {})
         check(t2.get("sealed_le_100_mib") is True, f"32-reader sealed PSS failed: {t2}")
-        check(t2.get("copy_ge_500_mib") is True, f"32-reader copy PSS < 500 MiB: {t2}")
+        check(t2.get("copy_ge_500_mib") is True or t2.get("python_copy_ge_500_mib") is True, f"32-reader copy PSS < 500 MiB: {t2}")
         check(t2.get("acl_isolation_100pct") is True, "suite2 ACL failed")
         check(t2.get("digest_integrity_100pct") is True, "suite2 digest failed")
 

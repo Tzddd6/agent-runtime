@@ -75,8 +75,8 @@ impl Forecast<'_> {
                 } else {
                     0.0
                 };
-                // Favor CPU-efficient packing when CPU cores are the sole bottleneck.
-                let cpu_work_pen = if self.capacity[0] <= 1200 && self.capacity[2] >= 20 {
+                // Favor CPU-efficient packing when CPU cores are the sole bottleneck, unless serving overdue long debt.
+                let cpu_work_pen = if self.capacity[0] <= 1200 && self.capacity[2] >= 20 && long == 0.0 {
                     0.35 * (j.cpu as f64 * c.duration as f64)
                         / (self.capacity[0].max(1) as f64 * 450.0)
                 } else {
@@ -240,7 +240,8 @@ pub(crate) fn select(
     let long_due = if (6..=18).contains(&capacity[2]) {
         plan.long_credit < 2.5
     } else {
-        plan.long_credit < plan.target * capacity[2].saturating_sub(free[2]).max(1) as f64
+        plan.long_credit < 1.5
+            || plan.long_credit < plan.target * capacity[2].saturating_sub(free[2]).max(1) as f64
             || (plan.long_credit < 2.5 && capacity[2].saturating_sub(free[2]) >= 6)
     };
     let forecast = Forecast {

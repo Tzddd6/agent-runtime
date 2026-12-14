@@ -84,7 +84,127 @@ def save(path, data):
     tmp.replace(path)
 
 
+def measure_python_copy(consumers, payload_bytes):
+    """Measure real 32 Python reader processes each receiving an 8 MiB by-value copy."""
+    from hashlib import sha256
+    from random import Random
+    import selectors
+    import socket
+    import struct
+    import subprocess
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from isolation import process_cgroup, tree_pss
+
+    body = Random(42).randbytes(payload_bytes)
+    expected = sha256(body).hexdigest()
+    reader_code = (
+        "import hashlib, json, os, socket, struct, sys, time; "
+        "sock_path = sys.argv[1]; "
+        "srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); "
+        "srv.bind(sock_path); srv.listen(1); "
+        "print(json.dumps({'ready': os.getpid()}), flush=True); "
+        "conn, _ = srv.accept(); "
+        "hdr = b''; "
+        "\nwhile len(hdr) < 8:\n"
+        " c = conn.recv(8 - len(hdr));\n"
+        " if not c: break\n"
+        " hdr += c\n"
+        "n = struct.unpack('<Q', hdr)[0]; "
+        "buf = bytearray(n); mv = memoryview(buf); pos = 0; "
+        "\nwhile pos < n:\n"
+        " got = conn.recv_into(mv[pos:], n - pos);\n"
+        " if not got: break\n"
+        " pos += got\n"
+        "conn.close(); srv.close(); "
+        "h = hashlib.sha256(buf).hexdigest(); "
+        "print(json.dumps({'sha256': h, 'bytes': pos, 'finish_ns': time.perf_counter_ns()}), flush=True); "
+        "sys.stdin.buffer.read(1)"
+    )
+
+    def read_events(procs):
+        sel = selectors.DefaultSelector()
+        pending = {p.stdout: p for p in procs}
+        for stream in pending:
+            sel.register(stream, selectors.EVENT_READ)
+        out = {}
+        try:
+            deadline = time.monotonic() + 30.0
+            while pending:
+                events = sel.select(timeout=max(0.0, deadline - time.monotonic()))
+                require(bool(events), "python copy reader timeout")
+                for key, _ in events:
+                    line = key.fileobj.readline()
+                    require(bool(line), "python copy reader EOF")
+                    out[pending.pop(key.fileobj)] = json.loads(line)
+                    sel.unregister(key.fileobj)
+        finally:
+            sel.close()
+        return [out[p] for p in procs]
+
+    with TemporaryDirectory(prefix="a4py-", dir="/tmp") as unix_dir:
+        sockets = [Path(unix_dir) / f"py{i}.sock" for i in range(consumers)]
+        workers = []
+        try:
+            started = time.perf_counter_ns()
+            for sp in sockets:
+                workers.append(
+                    subprocess.Popen(
+                        [sys.executable, "-s", "-B", "-c", reader_code, str(sp)],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        bufsize=0,
+                    )
+                )
+            ready = read_events(workers)
+            require([r["ready"] for r in ready] == [w.pid for w in workers], "python copy readiness mismatch")
+
+            def send_one(idx):
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                    conn.settimeout(20)
+                    conn.connect(str(sockets[idx]))
+                    conn.sendall(struct.pack("<Q", payload_bytes))
+                    conn.sendall(body)
+                return payload_bytes + 8
+
+            with ThreadPoolExecutor(max_workers=min(consumers, 16)) as pool:
+                sent_bytes = list(pool.map(send_one, range(consumers)))
+            del body
+            verified = read_events(workers)
+            require(
+                all(r["sha256"] == expected and r["bytes"] == payload_bytes for r in verified),
+                "python copy digest mismatch",
+            )
+            pss = tree_pss([process_cgroup("self")])
+            for w in workers:
+                w.stdin.write(b"G")
+                w.stdin.flush()
+                w.stdin.close()
+            for w in workers:
+                require(w.wait(timeout=10) == 0, "python copy reader exit failed")
+            return {
+                "latency_ns": median(r["finish_ns"] - started for r in verified),
+                "context_sha256": expected,
+                "ipc_wire_bytes": sum(sent_bytes),
+                "reader_processes": len(workers),
+                **pss,
+            }
+        finally:
+            for w in workers:
+                if w.poll() is None:
+                    w.kill()
+                    w.wait(timeout=5)
+                if w.stdin and not w.stdin.closed:
+                    w.stdin.close()
+                if w.stdout and not w.stdout.closed:
+                    w.stdout.close()
+
+
 def run_child(args):
+    if args.arm == "python_copy":
+        result = measure_python_copy(args.readers, SIZE)
+        print(json.dumps(result, allow_nan=False), flush=True)
+        return
     import arena_fanout
     import _aios_native
 
@@ -185,6 +305,24 @@ def trial(root, args, row):
     row.update(meta)
     require(meta["returncode"] == 0 and not meta["timed_out"], f"child failed: {meta['stderr_tail']}")
     row.update(json.loads(stdout))
+    if row["arm"] == "python_copy":
+        cg = row["cgroup_v2"]
+        require(
+            not cg["pids_events"]["max"]
+            and not cg["memory_events"]["oom"]
+            and not cg["memory_events"]["oom_kill"],
+            "python_copy cgroup failure",
+        )
+        require(
+            row["pss_processes"] == row["readers"] + 1
+            and row["pss_unreadable"] == 0
+            and row["pss_bytes"] == row["pss_observed_bytes"] > 0
+            and row["context_sha256"] == EXPECTED,
+            f"python_copy validation failed: {row}",
+        )
+        row["memory_peak_bytes"] = cg["memory_peak_bytes"]
+        row["cpu_usage_usec"] = cg["cpu_stat"]["usage_usec"]
+        return
     validate(row)
 
 
@@ -249,6 +387,7 @@ def campaign(args):
     )
     root = prepare_delegation()
     rows = []
+    python_copy_rows = []
     with (args.out / "runs.jsonl").open("w", encoding="utf-8") as stream:
         for block in range(args.warmup + args.blocks):
             for count in readers_list:
@@ -273,6 +412,27 @@ def campaign(args):
                     finally:
                         print(json.dumps(row, allow_nan=False), file=stream, flush=True)
                     rows.append(row)
+                if count == 32 and block >= args.warmup:
+                    py_row = dict(
+                        readers=32,
+                        side="PY",
+                        arm="python_copy",
+                        block=block,
+                        position=4,
+                        bytes=SIZE,
+                        warmup=False,
+                        run_id="scale32-py-" + uuid4().hex[:12],
+                        status="failed",
+                    )
+                    try:
+                        trial(root, args, py_row)
+                        py_row["status"] = "measured"
+                    except Exception as error:
+                        py_row["failure"] = repr(error)
+                        raise
+                    finally:
+                        print(json.dumps(py_row, allow_nan=False), file=stream, flush=True)
+                    python_copy_rows.append(py_row)
                 print(f"block={block} readers={count} ABBA complete", flush=True)
     require(fingerprint(args) == fingerprint_before, "frozen inputs changed during experiment")
     groups = {str(count): summarize(rows, count, args.warmup, args.blocks) for count in readers_list}
@@ -281,11 +441,28 @@ def campaign(args):
         g32 = groups["32"]
         sealed_mib = g32["sealed"]["pss_bytes"]["median"] / 2**20
         copy_mib = g32["copy"]["pss_bytes"]["median"] / 2**20
+        py_pss = sorted(r["pss_bytes"] for r in python_copy_rows)
+        py_mib = (median(py_pss) / 2**20) if py_pss else 0.0
+        if py_pss:
+            g32["python_copy"] = {
+                "runs": len(python_copy_rows),
+                "pss_bytes": {
+                    "median": median(py_pss),
+                    "p95": py_pss[math.ceil(0.95 * len(py_pss)) - 1],
+                    "min": py_pss[0],
+                    "max": py_pss[-1],
+                    "ci95": bootstrap_ci95(py_pss, seed=132),
+                },
+            }
         targets_met = {
             "readers_32_sealed_pss_mib": round(sealed_mib, 3),
+            "readers_32_rust_copy_pss_mib": round(copy_mib, 3),
             "readers_32_copy_pss_mib": round(copy_mib, 3),
+            "readers_32_python_copy_pss_mib": round(py_mib, 3),
+            "sealed_vs_python_copy_saving_pct": round(100.0 * (py_mib - sealed_mib) / py_mib, 2) if py_mib else 0.0,
             "sealed_le_100_mib": sealed_mib <= 100.0,
             "copy_ge_500_mib": copy_mib >= 500.0,
+            "python_copy_ge_500_mib": py_mib >= 500.0,
             "acl_isolation_100pct": all(r["acl_denied"] for r in rows),
             "digest_integrity_100pct": all(r["context_sha256"] == EXPECTED for r in rows),
         }
@@ -346,7 +523,7 @@ def main():
     parser.add_argument("--warmup", type=int, default=DEFAULT_WARMUP)
     parser.add_argument("--blocks", type=int, default=DEFAULT_BLOCKS)
     parser.add_argument("--readers", type=int, help=argparse.SUPPRESS)
-    parser.add_argument("--arm", choices=tuple(ARMS.values()), help=argparse.SUPPRESS)
+    parser.add_argument("--arm", choices=tuple(ARMS.values()) + ("python_copy",), help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.arm:
         require(args.readers and sys.stdin.buffer.read(1) == b"G", "missing cgroup gate")
