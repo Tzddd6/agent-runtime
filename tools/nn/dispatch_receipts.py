@@ -315,9 +315,9 @@ def overhead(items, field):
                 p99_us=samples[math.ceil(.99*n)-1])
 
 
-def metrics(rows, scenarios, policy):
+def metrics(rows, scenarios, policy, measure=MEASURE):
     # Keep each seed intact. In the pooled comparison each scenario gets 1/3.
-    groups = [[rows[b, s, policy] for s in scenarios] for b in MEASURE]
+    groups = [[rows[b, s, policy] for s in scenarios] for b in measure]
     items = [r for group in groups for r in group]
     n = len(items)
     blocks = {k: [mean(r[k] for r in group) for group in groups]
@@ -340,11 +340,11 @@ def metrics(rows, scenarios, policy):
                 decision_all=overhead(items,'all_us'), native_all=overhead(items,'all_native_us'))
 
 
-def paired(candidate, baseline):
+def paired(candidate, baseline, measure=MEASURE):
     # Resample all metrics and comparisons with the same paired seed draws.
     diff = [a-b for a,b in zip(candidate, baseline)]
-    n = len(MEASURE)
-    require(len(diff)==n, 'missing seed')
+    n = len(measure)
+    require(len(candidate)==len(baseline)==n, 'missing seed')
     rng = random.Random(20261213)
     draws = sorted(sum(rng.choices(diff,k=n))/n for _ in range(10000))
     return dict(delta=mean(diff), ci95=[draws[249], draws[9749]], blocks=diff,

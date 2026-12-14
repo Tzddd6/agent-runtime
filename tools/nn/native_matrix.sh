@@ -5,9 +5,13 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
 base=${1:?frozen runtime root}
 out=${2:?new evidence directory}
-phase=${3:?queue, smoke, matrix, balance or joint2}
+phase=${3:?queue, smoke, matrix, balance, joint2 or joint2-all}
 case "$phase" in
     queue|smoke|matrix|balance|balance-queue|balance-smoke|joint2|joint2-queue|joint2-smoke) ;;
+    joint2-all|joint2-all-queue|joint2-all-smoke)
+        # Keep this series disjoint from the three earlier native campaigns.
+        seed=${4:-473200}
+        [[ "$seed" =~ ^[1-9][0-9]{5}$ ]] && ((seed >= 473200 && seed <= 999909)) || exit 64 ;;
     *) exit 64 ;;
 esac
 host_hash=$(hostname | sha256sum)
@@ -22,7 +26,14 @@ cd "$root"
 sha256sum tools/nn/{deadline_*,native_*} > "$out/driver.sha256"
 py=$(command -v python3)
 scenarios=(calls cpu memory)
+blocks=14
 case "$phase" in
+    joint2-all*)
+        policies=(fifo drf edf fewest joint adaptive balanced joint2)
+        # Eight rotations of this Williams square balance position and
+        # ordered neighbours within each scenario. Two warmups precede them.
+        order=(0 1 7 2 6 3 5 4)
+        blocks=10 ;;
     joint2*)
         policies=(joint adaptive balanced joint2)
         seed=${4:-362100}
@@ -54,7 +65,7 @@ if [[ $phase == *queue || $phase == *smoke ]]; then
     if [[ $phase == *queue ]]; then scenario=queue; fi
     for i in "${order[@]}"; do arm "$i"; done
 else
-    for block in {0..13}; do
+    for ((block=0; block<blocks; block++)); do
         if ((block<2)); then part=warmup; else part=measure; fi
         if [[ $phase == balance ]]; then
             if (((block/3)%2)); then order=(0 2 1); else order=(0 1 2); fi
