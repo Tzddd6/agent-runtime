@@ -368,7 +368,11 @@ impl ViegRuntime {
             ),
         };
 
-        let executor = Arc::new(ViegTaskExecutor::new(workflow_id.clone(), Arc::clone(self)));
+        let executor = Arc::new(ViegTaskExecutor::new(
+            workflow_id.clone(),
+            options.tenant_id.clone(),
+            Arc::clone(self),
+        ));
         let res = self.runtime.block_on(
             self.engine
                 .run_workflow_with_replayable_tasks(&workflow_id, tasks, options, executor, replayable),
@@ -1076,15 +1080,17 @@ fn ipc_error_reply<E: std::fmt::Debug>(err: aios_ipc::Error<E>) -> Reply {
 
 struct ViegTaskExecutor {
     workflow_id: String,
+    tenant_id: String,
     runtime: Arc<ViegRuntime>,
     binders: Mutex<HashMap<String, LeaseBinder>>,
     subprocess_seq: AtomicUsize,
 }
 
 impl ViegTaskExecutor {
-    fn new(workflow_id: String, runtime: Arc<ViegRuntime>) -> Self {
+    fn new(workflow_id: String, tenant_id: String, runtime: Arc<ViegRuntime>) -> Self {
         Self {
             workflow_id,
+            tenant_id,
             runtime,
             binders: Mutex::new(HashMap::new()),
             subprocess_seq: AtomicUsize::new(0),
@@ -1165,6 +1171,7 @@ impl WorkflowTaskExecutor for ViegTaskExecutor {
         let rt = Arc::clone(&self.runtime);
         let binder = self.binders.lock().get(&task.id).cloned();
         let workflow_id = self.workflow_id.clone();
+        let default_tenant = self.tenant_id.clone();
         let seq = self.subprocess_seq.fetch_add(1, Ordering::Relaxed);
         Box::pin(async move {
             let query_type = task.query_type.as_deref().unwrap_or("pure");
@@ -1173,10 +1180,7 @@ impl WorkflowTaskExecutor for ViegTaskExecutor {
                 .agent
                 .clone()
                 .unwrap_or_else(|| format!("wf_{}", task.id));
-            let tenant = task
-                .tenant_id
-                .clone()
-                .unwrap_or_else(|| "default".to_owned());
+            let tenant = task.tenant_id.clone().unwrap_or(default_tenant);
 
             if let Some(fail_until) = data["fail_until_attempt"].as_u64() {
                 if u64::from(attempt) <= fail_until {
@@ -1208,11 +1212,21 @@ impl WorkflowTaskExecutor for ViegTaskExecutor {
                         .map_err(|e| format!("Executor task panicked: {e}"))?;
                     let parsed: Value = serde_json::from_slice(reply.body_bytes())
                         .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(reply.body_bytes()).into_owned()}));
-                    if reply.status_code() >= 400 {
-                        Err(parsed["error"]
+                    let inner_status = parsed["response"]["status_code"].as_u64().unwrap_or(200);
+                    let inner_finished = parsed["response"]["finished"].as_bool().unwrap_or(true);
+                    if reply.status_code() >= 400 || inner_status >= 400 || !inner_finished {
+                        let msg = parsed["response"]["error"]
                             .as_str()
+                            .or_else(|| parsed["error"].as_str())
                             .map(str::to_owned)
-                            .unwrap_or_else(|| format!("Query failed with HTTP {}", reply.status_code())))
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "Query failed (http={}, response_status={})",
+                                    reply.status_code(),
+                                    inner_status
+                                )
+                            });
+                        Err(msg)
                     } else {
                         Ok(parsed)
                     }

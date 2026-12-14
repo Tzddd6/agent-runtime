@@ -532,6 +532,12 @@ def run_campaign(args, upstream, gate):
         srv.start(gate.server_port, gate.secret, args.model)
         try:
             if args.mode == "preflight":
+                c_b, _ = srv.req(
+                    "POST",
+                    "/api/v2/tenants/budget",
+                    {"tenant_id": "pf_tenant", "max_calls": 1000, "max_tokens": 2_000_000},
+                )
+                require(c_b == 200, "preflight tenant budget setup failed")
                 t0 = time.perf_counter_ns()
                 task = generate_task_corpus(9100, 1)[0]
                 nodes = build_preflight_4_call_dag(task, args.model)
@@ -595,8 +601,17 @@ def run_campaign(args, upstream, gate):
             seeds = [8600, 8601]
             batches_per_seed = 2
             tasks_per_batch = args.tasks_per_batch  # default 32 -> 2 * 2 * 32 = 128 unique tasks
-            task_concurrency = int(getattr(args, "task_concurrency", 4))
+            task_concurrency = int(getattr(args, "task_concurrency", 3))
             dag_workers = int(getattr(args, "dag_workers", 3))
+            for s in seeds:
+                for arm_name in ("baseline", "vieg"):
+                    ten = f"ten_{arm_name}_{s}"
+                    c_b, _ = srv.req(
+                        "POST",
+                        "/api/v2/tenants/budget",
+                        {"tenant_id": ten, "max_calls": 10_000, "max_tokens": 20_000_000},
+                    )
+                    require(c_b == 200, f"tenant budget setup failed for {ten}")
             all_tasks = []
             for s in seeds:
                 for b in range(batches_per_seed):
@@ -651,8 +666,10 @@ def run_campaign(args, upstream, gate):
                     )
                     stage_lats.append((time.perf_counter_ns() - t0) / 1e6)
                     if c == 200:
+                        states = rep.get("states") or {}
+                        all_ok = bool(states) and all(v == "succeeded" for v in states.values())
                         ok_acc, _, _ = parse_llm_verdict(rep, task, stage)
-                        stage_oks.append(ok_acc)
+                        stage_oks.append(all_ok and ok_acc)
                         hits = set(rep.get("vec_hits", []))
                         vec_hits_total += len(hits)
                         dyn_nodes_total += len(rep.get("graph", {}).get("nodes", []))
@@ -843,7 +860,7 @@ def main():
     parser.add_argument("--limit", type=int, default=5000)
     parser.add_argument("--spending-limit", type=float, default=120.0)
     parser.add_argument("--tasks-per-batch", type=int, default=32)
-    parser.add_argument("--task-concurrency", type=int, default=4)
+    parser.add_argument("--task-concurrency", type=int, default=3)
     parser.add_argument("--dag-workers", type=int, default=3)
     parser.add_argument("--ipc-messages", type=int, default=1280)
     parser.add_argument("--cgroup-root", type=Path, default=None)

@@ -365,7 +365,18 @@ impl DrfState {
     }
 
     fn get_or_create_agent_locked(&mut self, agent_name: &str) -> &mut AgentControlBlock {
-        self.register_agent_locked(agent_name, 4, 100, 200_000, None)
+        let tid = tenant_from_scoped_key(agent_name);
+        if let Some(tb) = self.tenant_budgets.get(tid).cloned() {
+            self.register_agent_locked(
+                agent_name,
+                8,
+                tb.max_model_calls,
+                tb.max_tokens,
+                Some(tb.resource_limit),
+            )
+        } else {
+            self.register_agent_locked(agent_name, 4, 100, 200_000, None)
+        }
     }
 
     fn admission_capacity(&self, agent: Option<&str>) -> ResourceVector {
@@ -684,6 +695,21 @@ impl DRFAdmissionController {
         guard
             .tenant_budgets
             .insert(tenant_id.to_owned(), budget.clone());
+        for acb in guard.agents.values_mut() {
+            if acb.tenant_id == tenant_id {
+                acb.max_model_calls = acb.max_model_calls.max(max_model_calls);
+                acb.max_tokens = acb.max_tokens.max(max_tokens);
+                acb.max_concurrent = acb.max_concurrent.max(8);
+            }
+        }
+        let mut sum_calls = 0_u64;
+        let mut sum_tokens = 0_u64;
+        for tb in guard.tenant_budgets.values() {
+            sum_calls = sum_calls.saturating_add(tb.max_model_calls);
+            sum_tokens = sum_tokens.saturating_add(tb.max_tokens);
+        }
+        guard.global_max_model_calls = guard.global_max_model_calls.max(sum_calls);
+        guard.global_max_tokens = guard.global_max_tokens.max(sum_tokens);
         budget
     }
 
