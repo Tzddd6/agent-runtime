@@ -48,6 +48,12 @@ pub enum SchedulerError {
     #[error("Agent '{agent}' token budget ({limit}) exceeded")]
     AgentTokensExceeded { agent: String, limit: u64 },
 
+    #[error("Tenant '{tenant}' model call budget ({limit}) exceeded")]
+    TenantModelCallsExceeded { tenant: String, limit: u64 },
+
+    #[error("Tenant '{tenant}' token budget ({limit}) exceeded")]
+    TenantTokensExceeded { tenant: String, limit: u64 },
+
     #[error("Resource reservation exceeds available capacity or Agent concurrency")]
     ReservationExceedsCapacity,
 

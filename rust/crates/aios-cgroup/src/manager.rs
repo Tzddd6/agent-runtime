@@ -172,6 +172,8 @@ pub enum OrphanPolicy {
     FailClosed,
     /// Reap only child subtrees named `agent_<24 lowercase hexadecimal digits>`.
     ReapAiosOrphans,
+    /// Preserve existing live workflow tenant/agent subtrees for post-crash `AttachRunning` recovery.
+    PreserveLive,
 }
 
 /// Unified agent/attempt resource-isolation manager.
@@ -226,6 +228,9 @@ impl CgroupManager {
                             crate::linux::cgroup_v2::reap_aios_orphans(&canonical)?;
                             validate_delegated_root(&canonical, prefix)
                                 .map_err(CgroupError::delegation)
+                        }
+                        OrphanPolicy::PreserveLive => {
+                            validate_root_controls(&root, prefix).map_err(CgroupError::delegation)
                         }
                     };
                     match validation {
@@ -377,13 +382,27 @@ impl CgroupManager {
         attempt: &str,
         limits: ResourceLimits,
     ) -> CgroupResult<AttemptGroup> {
+        self.create_attempt_for_tenant(None, agent, attempt, limits)
+    }
+
+    /// Create a tenant-scoped attempt group (`tenant_<hash>/agent_<hash>/<attempt>`)
+    /// when `tenant` is `Some(t)` (`t != "" && t != "default"`), or the legacy
+    /// two-level `agent_<hash>/<attempt>` group otherwise.
+    pub fn create_attempt_for_tenant(
+        &self,
+        tenant: Option<&str>,
+        agent: &str,
+        attempt: &str,
+        limits: ResourceLimits,
+    ) -> CgroupResult<AttemptGroup> {
         limits
             .validate()
             .map_err(|error| CgroupError::InvalidLimits(error.to_string()))?;
+        let tenant = tenant.map(str::trim).filter(|t| !t.is_empty() && *t != "default");
         match &self.inner {
             #[cfg(target_os = "linux")]
             ManagerInner::Linux(manager) => {
-                let linux = manager.create_attempt(agent, attempt, limits)?;
+                let linux = manager.create_attempt_for_tenant(tenant, agent, attempt, limits)?;
                 let path = linux.path().to_path_buf();
                 let label = path.display().to_string();
                 Ok(AttemptGroup::new(
@@ -395,7 +414,22 @@ impl CgroupManager {
             }
             #[cfg(windows)]
             ManagerInner::Windows(manager) => manager.create_attempt(agent, attempt, limits),
-            ManagerInner::Degraded(degraded) => degraded.create_attempt(agent, attempt),
+            ManagerInner::Degraded(degraded) => {
+                let scoped = match tenant {
+                    Some(t) => format!("{t}::{agent}"),
+                    None => agent.to_owned(),
+                };
+                degraded.create_attempt(&scoped, attempt)
+            }
+        }
+    }
+
+    /// Kills and reaps all cgroups belonging to `tenant` (Linux cgroup v2).
+    pub fn kill_tenant(&self, tenant: &str) -> CgroupResult<()> {
+        match &self.inner {
+            #[cfg(target_os = "linux")]
+            ManagerInner::Linux(manager) => manager.kill_tenant(tenant),
+            _ => Ok(()),
         }
     }
 
@@ -1027,6 +1061,17 @@ pub fn agent_dir_name(agent: &str) -> String {
         let _ = write!(hex, "{byte:02x}");
     }
     format!("agent_{}", &hex[..24])
+}
+
+/// Optional top-level tenant directory name: `tenant_<sha256(tenant)[:16]>`.
+#[must_use]
+pub fn tenant_dir_name(tenant: &str) -> String {
+    let digest = Sha256::digest(tenant.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    format!("tenant_{}", &hex[..16])
 }
 
 /// Sanitise one path component exactly like Python

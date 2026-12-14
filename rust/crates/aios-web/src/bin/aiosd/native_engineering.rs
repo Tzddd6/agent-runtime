@@ -2136,6 +2136,7 @@ impl Inner {
                 deadline: cfg.deadline_duration,
                 submitted_at: cfg.submitted_at,
                 replayable_tasks: &["diagnose", "audit", "review"],
+                ..WorkflowRunOptions::default()
             },
             executor,
         ))

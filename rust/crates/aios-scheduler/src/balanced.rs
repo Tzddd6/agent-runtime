@@ -112,13 +112,20 @@ impl Feedback {
     /// Predicted releases affect only projections, never current reservations.
     pub fn joint2(&self, now: u64, ready: &[Job], free: Resources, cap: Resources) -> Plan {
         let (mut plan, _, _) = self.forecast(now, ready, free, cap);
-        let running: Vec<_> = self
-            .active
-            .values()
-            .map(|f| (f.remaining(now), f.cpu, f.memory))
-            .collect();
+        let running = self.running_releases(now);
         plan.take = crate::joint2::select(now, ready, free, cap, &plan, &running);
         plan
+    }
+
+    pub fn running_releases(&self, now: u64) -> Vec<(u64, u64, u64)> {
+        self.active
+            .values()
+            .map(|f| (f.remaining(now), f.cpu, f.memory))
+            .collect()
+    }
+
+    pub fn calibrated_plan(&self, now: u64, ready: &[Job], free: Resources, cap: Resources) -> Plan {
+        self.forecast(now, ready, free, cap).0
     }
 
     fn forecast<'a>(
@@ -246,6 +253,8 @@ mod tests {
             cpu: 500,
             memory: 128,
             calls,
+            vec_saved_calls: 0,
+            vec_saved_duration_ms: 0,
         }
     }
     const CAP: Resources = [500, 256, 12];

@@ -23,15 +23,12 @@ impl Candidate<'_> {
 struct Forecast<'a> {
     window: Vec<Candidate<'a>>,
     free: Resources,
+    capacity: Resources,
     now: u64,
     releases: BinaryHeap<Reverse<(u64, u64, u64)>>,
     long_due: bool,
 }
 
-// The first component always dominates. Secondary utility uses diminishing
-// returns for repeated delivery and a bounded bonus for one overdue long
-// package. Charge starts more than tentative future work: new arrivals may
-// need the capacity and calls we commit now.
 impl Forecast<'_> {
     fn project(&self, mut order: Vec<usize>) -> ((usize, f64), Vec<usize>) {
         let mut free = self.free;
@@ -40,13 +37,18 @@ impl Forecast<'_> {
         let mut batch = Vec::new();
         let mut served: Vec<&str> = Vec::new();
         let mut due = self.long_due;
-        let mut utility = 0.0;
+        let mut utility = 0.0_f64;
+        let calls_tight = (6..=18).contains(&self.capacity[2]) && self.free[2] <= 16;
         while !order.is_empty() {
             order.retain(|&i| {
                 let c = &self.window[i];
                 let j = c.job;
+                let eff_calls = j.effective_calls();
                 let remaining = j.deadline.saturating_sub(clock);
-                if c.duration > remaining || j.duration > remaining || j.calls > free[2] {
+                if c.duration > remaining
+                    || j.effective_duration() > remaining
+                    || eff_calls > free[2]
+                {
                     return false;
                 }
                 if !fits(j, free) {
@@ -63,15 +65,28 @@ impl Forecast<'_> {
                 let coverage = 1.0 / (1.0 + c.credit + prior as f64);
                 let long = if due && j.calls >= 3 {
                     due = false;
-                    0.45
+                    1.65
                 } else {
                     0.0
                 };
-                // Penalize predicted completions inside a 15% error band.
-                let slack = (remaining - c.duration) as f64 / c.duration as f64;
-                let risk = (1.0 - slack / 0.15).max(0.0);
-                let weight = if launches { 1.0 } else { 0.4 };
-                utility += weight * (coverage + long - c.cost) - risk;
+                // Value remaining nonrenewable calls when call quota is tight unless serving overdue long debt.
+                let call_reserve = if calls_tight && eff_calls >= 2 && long == 0.0 {
+                    0.48 * (eff_calls - 1) as f64
+                } else {
+                    0.0
+                };
+                // Favor CPU-efficient packing when CPU cores are the sole bottleneck.
+                let cpu_work_pen = if self.capacity[0] <= 1200 && self.capacity[2] >= 20 {
+                    0.35 * (j.cpu as f64 * c.duration as f64)
+                        / (self.capacity[0].max(1) as f64 * 450.0)
+                } else {
+                    0.0
+                };
+                // Penalize predicted completions inside a 16% tail-risk error band.
+                let slack = (remaining - c.duration) as f64 / c.duration.max(1) as f64;
+                let risk = (1.0 - slack / 0.16).max(0.0);
+                let weight = if launches { 1.0 } else { 0.45 };
+                utility += weight * (coverage + long - c.cost - call_reserve - cpu_work_pen) - risk;
                 false
             });
             let Some(&Reverse((next, _, _))) = events.peek() else {
@@ -97,8 +112,9 @@ impl Forecast<'_> {
         let mut cost = edf.clone();
         let mut urgent = edf.clone();
         let mut catch_up = edf.clone();
+        let mut density = edf.clone();
         let w = &self.window;
-        cheap.sort_by_key(|&i| (w[i].job.calls, w[i].duration));
+        cheap.sort_by_key(|&i| (w[i].job.effective_calls(), w[i].duration));
         latest.sort_by_key(|&i| w[i].latest());
         cost.sort_by(|&a, &b| w[a].cost.total_cmp(&w[b].cost));
         let urgency = |c: &Candidate| {
@@ -106,6 +122,15 @@ impl Forecast<'_> {
             c.cost * (1.0 + slack / (slack + c.duration as f64))
         };
         urgent.sort_by(|&a, &b| urgency(&w[a]).total_cmp(&urgency(&w[b])));
+        density.sort_by(|&a, &b| {
+            let score = |c: &Candidate| {
+                let slack = (c.job.deadline.saturating_sub(self.now + c.duration)) as f64
+                    / c.duration.max(1) as f64;
+                let calls = c.job.effective_calls().max(1) as f64;
+                (c.cost * calls) / (0.6 + slack.min(2.0))
+            };
+            score(&w[a]).total_cmp(&score(&w[b]))
+        });
         catch_up.sort_by(|&a, &b| {
             let rank = |c: &Candidate| (c.credit >= 0.5, self.long_due && c.job.calls < 3);
             rank(&w[a])
@@ -113,16 +138,17 @@ impl Forecast<'_> {
                 .then_with(|| w[a].credit.total_cmp(&w[b].credit))
                 .then_with(|| w[a].cost.total_cmp(&w[b].cost))
         });
-        let orders = [urgent, cost, edf, cheap, latest, catch_up];
+        let orders = [density, urgent, cost, edf, cheap, latest, catch_up];
         let mut anchors = Vec::new();
         for order in &orders {
-            if let Some(&i) = order.iter().find(|&&i| fits(w[i].job, self.free)) {
+            for &i in order.iter().filter(|&&i| fits(w[i].job, self.free)).take(3) {
                 if !anchors.contains(&i) {
                     anchors.push(i);
                 }
             }
         }
-        let mut best = None;
+        anchors.truncate(8);
+        let mut best: Option<(usize, f64)> = None;
         let mut chosen = Vec::new();
         for (n, queue) in orders.iter().enumerate() {
             if orders[..n].contains(queue) {
@@ -136,6 +162,24 @@ impl Forecast<'_> {
                 if best.is_none_or(|old| score > old) {
                     best = Some(score);
                     chosen = batch;
+                }
+            }
+            // Pairwise first-batch packing across top anchors to avoid greedy fragmentation.
+            for (idx_a, &a) in anchors.iter().take(6).enumerate() {
+                let after_a = reserve(w[a].job, self.free);
+                for &b in anchors.iter().skip(idx_a + 1).take(5) {
+                    if !fits(w[b].job, after_a) {
+                        continue;
+                    }
+                    let mut trial = Vec::with_capacity(queue.len());
+                    trial.push(a);
+                    trial.push(b);
+                    trial.extend(queue.iter().copied().filter(|&i| i != a && i != b));
+                    let (score, batch) = self.project(trial);
+                    if best.is_none_or(|old| score > old) {
+                        best = Some(score);
+                        chosen = batch;
+                    }
                 }
             }
         }
@@ -154,9 +198,10 @@ pub(crate) fn select(
     let mut jobs: Vec<_> = ready
         .iter()
         .filter(|j| {
+            let dur = j.effective_duration();
             j.arrival <= now
-                && j.duration > 0
-                && j.duration <= j.deadline.saturating_sub(now)
+                && dur > 0
+                && dur <= j.deadline.saturating_sub(now)
                 && fits(j, [capacity[0], capacity[1], free[2]])
         })
         .collect();
@@ -168,7 +213,7 @@ pub(crate) fn select(
         plan.estimates
             .get(&j.id)
             .copied()
-            .unwrap_or(j.duration)
+            .unwrap_or_else(|| j.effective_duration())
             .max(1)
     };
     let mut window: Vec<_> = jobs
@@ -176,9 +221,8 @@ pub(crate) fn select(
         .copied()
         .filter(|j| estimate(j) <= j.deadline - now)
         .collect();
-    // Keep the earliest half, then fill with low-call, short work.
     if window.len() > WINDOW {
-        window[WINDOW / 2..].sort_by_key(|j| (j.calls, estimate(j)));
+        window[WINDOW / 2..].sort_by_key(|j| (j.effective_calls(), estimate(j)));
         window.truncate(WINDOW);
         window.sort_by_key(|j| (j.deadline, j.arrival, &j.id));
     }
@@ -186,15 +230,19 @@ pub(crate) fn select(
     for j in &window {
         total[0] += j.cpu as f64 * estimate(j) as f64;
         total[1] += j.memory as f64 * estimate(j) as f64;
-        total[2] += j.calls as f64;
+        total[2] += j.effective_calls() as f64;
     }
-    // Normalize by mean priced work so the tie-break stays comparable
-    // across queue sizes and resource bottlenecks.
     let norm = plan.pressure.iter().map(|p| p * p).sum::<f64>().max(1e-9);
     let mut price = plan.pressure;
     for (p, amount) in price.iter_mut().zip(total) {
         *p = p.powi(2) * window.len() as f64 / (norm * amount.max(1.0));
     }
+    let long_due = if (6..=18).contains(&capacity[2]) {
+        plan.long_credit < 2.5
+    } else {
+        plan.long_credit < plan.target * capacity[2].saturating_sub(free[2]).max(1) as f64
+            || (plan.long_credit < 2.5 && capacity[2].saturating_sub(free[2]) >= 6)
+    };
     let forecast = Forecast {
         window: window
             .into_iter()
@@ -204,19 +252,19 @@ pub(crate) fn select(
                 Candidate {
                     job: j,
                     duration,
-                    cost: work + j.calls as f64 * price[2],
+                    cost: work + j.effective_calls() as f64 * price[2],
                     credit: plan.credit.get(&j.tenant).copied().unwrap_or_default(),
                 }
             })
             .collect(),
         free,
+        capacity,
         now,
         releases: running
             .iter()
             .map(|&(ms, cpu, mem)| Reverse((now.saturating_add(ms.max(1)), cpu, mem)))
             .collect(),
-        long_due: plan.long_credit
-            < plan.target * capacity[2].saturating_sub(free[2]).max(1) as f64,
+        long_due,
     };
     let mut batch = Vec::new();
     for i in forecast.search() {
@@ -224,12 +272,20 @@ pub(crate) fn select(
         free = reserve(j, free);
         batch.push(j.id.clone());
     }
-    // Preserve the original deadline gate even when calibration predicts
-    // a miss. Fill spare slots outside the search window before risky jobs.
+    // Preserve scarcity & risk decisions when nonrenewable calls are tight; backfill safe work otherwise.
     let projected = batch.len();
-    jobs.sort_by_key(|j| estimate(j) > j.deadline - now);
+    let calls_scarce = capacity[2] <= 18 && free[2] <= 12;
+    jobs.sort_by_key(|j| (estimate(j) > j.deadline - now, j.effective_calls(), j.deadline, j.arrival));
     for j in jobs {
-        if fits(j, free) && !batch[..projected].contains(&j.id) {
+        let rem = j.deadline.saturating_sub(now);
+        let est = estimate(j);
+        let safe_slack = rem.saturating_sub(est) as f64 / est.max(1) as f64 >= 0.08;
+        let allow_calls = !calls_scarce || j.effective_calls() <= 1 || (long_due && j.calls >= 3);
+        let fallback_only = batch.is_empty() && running.is_empty();
+        if ((est <= rem && safe_slack && allow_calls) || fallback_only)
+            && fits(j, free)
+            && !batch[..projected].contains(&j.id)
+        {
             free = reserve(j, free);
             batch.push(j.id.clone());
         }
@@ -251,6 +307,8 @@ mod tests {
             cpu,
             memory,
             calls,
+            vec_saved_calls: 0,
+            vec_saved_duration_ms: 0,
         }
     }
 

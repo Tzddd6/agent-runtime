@@ -5,11 +5,16 @@
 #[cfg(target_os = "linux")]
 pub mod unix_fd;
 
+use aios_proto::MemfdContextHandle;
 use bytes::Bytes;
 use dashmap::DashMap;
 use parking_lot::{Condvar, Mutex};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, ThreadId};
@@ -20,6 +25,40 @@ use uuid::Uuid;
 
 const MAX_REQUESTS: usize = 8192;
 const ACK_RETENTION: Duration = Duration::from_secs(300);
+
+fn normalize_tenant(tenant_id: &str) -> &str {
+    let trimmed = tenant_id.trim();
+    if trimmed.is_empty() {
+        "default"
+    } else {
+        trimmed
+    }
+}
+
+fn validate_scoped_part(label: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() || value.contains('\0') {
+        return Err(format!("Invalid IPC {label} identifier"));
+    }
+    Ok(())
+}
+
+fn scoped_agent_key(tenant_id: &str, agent: &str) -> String {
+    let tenant = normalize_tenant(tenant_id);
+    if tenant == "default" {
+        agent.to_owned()
+    } else {
+        format!("{tenant}\0{agent}")
+    }
+}
+
+fn scoped_request_key(tenant_id: &str, request_id: &str) -> String {
+    let tenant = normalize_tenant(tenant_id);
+    if tenant == "default" {
+        request_id.to_owned()
+    } else {
+        format!("{tenant}\0{request_id}")
+    }
+}
 
 pub struct Envelope {
     pub sender: String,
@@ -59,6 +98,7 @@ pub struct Receipt {
     pub recipient: String,
     pub refs: Vec<String>,
     pub payload_layout: Bytes,
+    pub handle: Option<MemfdContextHandle>,
     pub created_at: f64,
     acked: AtomicBool,
     attempts: AtomicUsize,
@@ -210,11 +250,44 @@ impl Ledger {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
+enum WalRecord {
+    Issue {
+        scoped_key: String,
+        hash: [u8; 32],
+    },
+    Revoke {
+        scoped_key: String,
+    },
+    Send {
+        tenant_id: String,
+        message_id: String,
+        request_id: String,
+        scoped_request_id: String,
+        sender: String,
+        recipient: String,
+        scoped_recipient: String,
+        fingerprint: [u8; 32],
+        payload: Vec<u8>,
+        payload_layout: Vec<u8>,
+        refs: Vec<String>,
+        handle: Option<MemfdContextHandle>,
+        created_at: f64,
+    },
+    Ack {
+        scoped_recipient: String,
+        message_id: String,
+    },
+}
+
 #[derive(Default)]
 pub struct Mailboxes {
     credentials: DashMap<String, Credentials>,
     inboxes: DashMap<String, Arc<Mailbox>>,
     ledger: Mutex<Ledger>,
+    wal: Option<Mutex<File>>,
     fail_closed: bool,
 }
 
@@ -226,22 +299,150 @@ impl Mailboxes {
         }
     }
 
+    /// Opens or recovers a durable WAL-backed mailbox store for disconnect/restart recovery.
+    pub fn open_durable(wal_path: impl Into<PathBuf>, fail_closed: bool) -> io::Result<Self> {
+        let path = wal_path.into();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut mailboxes = Self::new(fail_closed);
+        if path.exists() {
+            let file = File::open(&path)?;
+            let mut reader = BufReader::new(file);
+            let mut line = String::new();
+            while reader.read_line(&mut line)? > 0 {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    if let Ok(rec) = serde_json::from_str::<WalRecord>(trimmed) {
+                        mailboxes.replay_wal_record(rec);
+                    }
+                }
+                line.clear();
+            }
+        }
+        let append = OpenOptions::new().create(true).append(true).open(&path)?;
+        mailboxes.wal = Some(Mutex::new(append));
+        Ok(mailboxes)
+    }
+
+    fn replay_wal_record(&mut self, record: WalRecord) {
+        match record {
+            WalRecord::Issue { scoped_key, hash } => {
+                self.credentials
+                    .insert(scoped_key, Credentials::Issued(hash));
+            }
+            WalRecord::Revoke { scoped_key } => {
+                self.credentials.insert(scoped_key, Credentials::Revoked);
+            }
+            WalRecord::Send {
+                tenant_id: _,
+                message_id,
+                request_id,
+                scoped_request_id,
+                sender,
+                recipient,
+                scoped_recipient,
+                fingerprint,
+                payload,
+                payload_layout,
+                refs,
+                handle,
+                created_at,
+            } => {
+                let inbox = self.inboxes.entry(scoped_recipient).or_default().clone();
+                let receipt = Arc::new(Receipt {
+                    fingerprint,
+                    message_id: message_id.clone(),
+                    request_id,
+                    sender,
+                    recipient,
+                    refs,
+                    payload_layout: Bytes::from(payload_layout),
+                    handle,
+                    created_at,
+                    acked: AtomicBool::new(false),
+                    attempts: AtomicUsize::new(0),
+                });
+                let data = Arc::new(Bytes::from(payload));
+                inbox.state.lock().push(receipt.clone(), data);
+                let mut ledger = self.ledger.lock();
+                ledger.receipts.insert(message_id, receipt.clone());
+                let slot = Arc::new(RequestSlot {
+                    state: Mutex::new(State::Sent(receipt)),
+                    ready: Condvar::new(),
+                });
+                ledger.requests.insert(scoped_request_id, slot);
+            }
+            WalRecord::Ack {
+                scoped_recipient,
+                message_id,
+            } => {
+                if let Some(mailbox) = self.inboxes.get(&scoped_recipient) {
+                    if let Some(receipt) = mailbox.state.lock().ack(&message_id) {
+                        self.ledger
+                            .lock()
+                            .touch_acknowledged(&receipt, Instant::now());
+                    }
+                }
+            }
+        }
+    }
+
+    fn append_wal(&self, record: &WalRecord) -> io::Result<()> {
+        let Some(wal) = self.wal.as_ref() else {
+            return Ok(());
+        };
+        let mut guard = wal.lock();
+        let line = serde_json::to_string(record).map_err(io::Error::other)?;
+        writeln!(*guard, "{line}")?;
+        guard.sync_data()
+    }
+
     pub fn issue(&self, agent: &str, token: String) {
-        self.credentials.insert(
-            agent.into(),
-            Credentials::Issued(Sha256::digest(token.as_bytes()).into()),
-        );
+        self.issue_scoped("default", agent, token);
+    }
+
+    pub fn issue_scoped(&self, tenant_id: &str, agent: &str, token: String) {
+        let key = scoped_agent_key(tenant_id, agent);
+        let hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        let _ = self.append_wal(&WalRecord::Issue {
+            scoped_key: key.clone(),
+            hash,
+        });
+        self.credentials.insert(key, Credentials::Issued(hash));
     }
 
     pub fn revoke(&self, agent: &str) {
-        self.credentials.insert(agent.into(), Credentials::Revoked);
-        if let Some(mailbox) = self.inboxes.get(agent) {
+        self.revoke_scoped("default", agent);
+    }
+
+    pub fn revoke_scoped(&self, tenant_id: &str, agent: &str) {
+        let key = scoped_agent_key(tenant_id, agent);
+        let _ = self.append_wal(&WalRecord::Revoke {
+            scoped_key: key.clone(),
+        });
+        self.credentials.insert(key.clone(), Credentials::Revoked);
+        if let Some(mailbox) = self.inboxes.get(&key) {
             mailbox.ready.notify_waiters();
         }
     }
 
     pub fn verify(&self, agent: &str, token: Option<&str>) -> Result<(), String> {
-        let credential = self.credentials.get(agent);
+        self.verify_scoped("default", agent, token)
+    }
+
+    pub fn verify_scoped(
+        &self,
+        tenant_id: &str,
+        agent: &str,
+        token: Option<&str>,
+    ) -> Result<(), String> {
+        if normalize_tenant(tenant_id) != "default" {
+            validate_scoped_part("tenant", tenant_id)?;
+            validate_scoped_part("agent", agent)?;
+        }
+        let key = scoped_agent_key(tenant_id, agent);
+        let credential = self.credentials.get(&key);
         match (credential.as_deref(), token) {
             (Some(Credentials::Revoked), _) => {
                 Err(format!("IPC token revoked for agent '{agent}'"))
@@ -270,15 +471,59 @@ impl Mailboxes {
         capacity: usize,
         delegate: impl FnOnce() -> Result<(), E>,
     ) -> Result<Message, Error<E>> {
+        self.send_inner("default", input, None, token, capacity, delegate)
+    }
+
+    pub fn send_scoped<E>(
+        &self,
+        tenant_id: &str,
+        input: Envelope,
+        token: Option<&str>,
+        capacity: usize,
+        delegate: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Message, Error<E>> {
+        self.send_inner(tenant_id, input, None, token, capacity, delegate)
+    }
+
+    pub fn send_with_handle<E>(
+        &self,
+        tenant_id: &str,
+        input: Envelope,
+        handle: MemfdContextHandle,
+        token: Option<&str>,
+        capacity: usize,
+        delegate: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Message, Error<E>> {
+        self.send_inner(tenant_id, input, Some(handle), token, capacity, delegate)
+    }
+
+    fn send_inner<E>(
+        &self,
+        tenant_id: &str,
+        input: Envelope,
+        handle: Option<MemfdContextHandle>,
+        token: Option<&str>,
+        capacity: usize,
+        delegate: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Message, Error<E>> {
+        if normalize_tenant(tenant_id) != "default" {
+            validate_scoped_part("tenant", tenant_id).map_err(Error::Permission)?;
+            validate_scoped_part("sender", &input.sender).map_err(Error::Permission)?;
+            validate_scoped_part("recipient", &input.recipient).map_err(Error::Permission)?;
+        }
+        let scoped_sender = scoped_agent_key(tenant_id, &input.sender);
+        let scoped_recipient = scoped_agent_key(tenant_id, &input.recipient);
+        let scoped_req = scoped_request_key(tenant_id, &input.request_id);
+        let _ = scoped_sender;
         let fingerprint = input.fingerprint();
         let slot = loop {
-            self.verify(&input.sender, token)
+            self.verify_scoped(tenant_id, &input.sender, token)
                 .map_err(Error::Permission)?;
             let slot = {
                 let mut ledger = self.ledger.lock();
                 let now = Instant::now();
                 ledger.prune(now, false);
-                if let Some(existing) = ledger.requests.get(&input.request_id) {
+                if let Some(existing) = ledger.requests.get(&scoped_req) {
                     existing.clone()
                 } else {
                     ledger.prune(now, true);
@@ -291,7 +536,7 @@ impl Mailboxes {
                     });
                     ledger
                         .requests
-                        .insert(input.request_id.clone(), fresh.clone());
+                        .insert(scoped_req.clone(), fresh.clone());
                     break fresh;
                 }
             };
@@ -307,7 +552,7 @@ impl Mailboxes {
             if let State::Sent(receipt) = &*state {
                 let receipt = receipt.clone();
                 drop(state);
-                self.verify(&input.sender, token)
+                self.verify_scoped(tenant_id, &input.sender, token)
                     .map_err(Error::Permission)?;
                 if receipt.fingerprint != fingerprint {
                     return Err(Error::Conflict(format!(
@@ -326,12 +571,12 @@ impl Mailboxes {
         };
         let inbox = self
             .inboxes
-            .entry(input.recipient.clone())
+            .entry(scoped_recipient.clone())
             .or_default()
             .clone();
         let mut reservation = Reservation {
             manager: self,
-            request_id: input.request_id.clone(),
+            request_id: scoped_req.clone(),
             slot,
             inbox: inbox.clone(),
             has_capacity: false,
@@ -358,6 +603,28 @@ impl Mailboxes {
                 break id;
             }
         };
+        let created_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+        let wal_rec = WalRecord::Send {
+            tenant_id: normalize_tenant(tenant_id).to_owned(),
+            message_id: message_id.clone(),
+            request_id: input.request_id.clone(),
+            scoped_request_id: scoped_req,
+            sender: input.sender.clone(),
+            recipient: input.recipient.clone(),
+            scoped_recipient: scoped_recipient.clone(),
+            fingerprint,
+            payload: input.payload.to_vec(),
+            payload_layout: input.payload_layout.to_vec(),
+            refs: input.refs.clone(),
+            handle: handle.clone(),
+            created_at,
+        };
+        if let Err(err) = self.append_wal(&wal_rec) {
+            return Err(Error::Full(format!("IPC WAL write failed: {err}")));
+        }
         let receipt = Arc::new(Receipt {
             fingerprint,
             message_id,
@@ -366,10 +633,8 @@ impl Mailboxes {
             recipient: input.recipient,
             refs: input.refs,
             payload_layout: input.payload_layout,
-            created_at: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs_f64(),
+            handle,
+            created_at,
             acked: AtomicBool::new(false),
             attempts: AtomicUsize::new(0),
         });
@@ -397,8 +662,20 @@ impl Mailboxes {
         include_unacked: bool,
         token: Option<&str>,
     ) -> Result<Vec<Message>, String> {
-        self.verify(recipient, token)?;
-        let Some(mailbox) = self.inboxes.get(recipient) else {
+        self.receive_scoped("default", recipient, limit, include_unacked, token)
+    }
+
+    pub fn receive_scoped(
+        &self,
+        tenant_id: &str,
+        recipient: &str,
+        limit: usize,
+        include_unacked: bool,
+        token: Option<&str>,
+    ) -> Result<Vec<Message>, String> {
+        self.verify_scoped(tenant_id, recipient, token)?;
+        let scoped_recipient = scoped_agent_key(tenant_id, recipient);
+        let Some(mailbox) = self.inboxes.get(&scoped_recipient) else {
             return Ok(Vec::new());
         };
         let queue = mailbox.state.lock();
@@ -424,8 +701,19 @@ impl Mailboxes {
         reference: &str,
         token: Option<&str>,
     ) -> Result<Option<Message>, String> {
-        self.verify(recipient, token)?;
-        let Some(mailbox) = self.inboxes.get(recipient) else {
+        self.receive_reference_scoped("default", recipient, reference, token)
+    }
+
+    pub fn receive_reference_scoped(
+        &self,
+        tenant_id: &str,
+        recipient: &str,
+        reference: &str,
+        token: Option<&str>,
+    ) -> Result<Option<Message>, String> {
+        self.verify_scoped(tenant_id, recipient, token)?;
+        let scoped_recipient = scoped_agent_key(tenant_id, recipient);
+        let Some(mailbox) = self.inboxes.get(&scoped_recipient) else {
             return Ok(None);
         };
         let queue = mailbox.state.lock();
@@ -448,10 +736,24 @@ impl Mailboxes {
         token: Option<&str>,
         timeout: Duration,
     ) -> Result<Vec<Message>, String> {
-        self.verify(recipient, token)?;
+        self.receive_wait_scoped("default", recipient, limit, include_unacked, token, timeout)
+            .await
+    }
+
+    pub async fn receive_wait_scoped(
+        &self,
+        tenant_id: &str,
+        recipient: &str,
+        limit: usize,
+        include_unacked: bool,
+        token: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Vec<Message>, String> {
+        self.verify_scoped(tenant_id, recipient, token)?;
+        let scoped_recipient = scoped_agent_key(tenant_id, recipient);
         let mailbox = self
             .inboxes
-            .entry(recipient.to_owned())
+            .entry(scoped_recipient)
             .or_default()
             .clone();
         let deadline = tokio::time::Instant::now()
@@ -461,7 +763,8 @@ impl Mailboxes {
             let notified = mailbox.ready.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let messages = self.receive(recipient, limit, include_unacked, token)?;
+            let messages =
+                self.receive_scoped(tenant_id, recipient, limit, include_unacked, token)?;
             if !messages.is_empty() {
                 return Ok(messages);
             }
@@ -472,14 +775,26 @@ impl Mailboxes {
     }
 
     pub fn ack(&self, recipient: &str, id: &str, token: Option<&str>) -> Result<bool, String> {
-        self.verify(recipient, token)?;
+        self.ack_scoped("default", recipient, id, token)
+    }
+
+    pub fn ack_scoped(
+        &self,
+        tenant_id: &str,
+        recipient: &str,
+        id: &str,
+        token: Option<&str>,
+    ) -> Result<bool, String> {
+        self.verify_scoped(tenant_id, recipient, token)?;
+        let scoped_recipient = scoped_agent_key(tenant_id, recipient);
         let acknowledged = self
             .inboxes
-            .get(recipient)
+            .get(&scoped_recipient)
             .and_then(|mailbox| mailbox.state.lock().ack(id));
         let now = Instant::now();
         let mut ledger = self.ledger.lock();
         ledger.prune(now, false);
+        let newly_acked = acknowledged.is_some();
         let receipt = acknowledged.or_else(|| {
             ledger
                 .receipts
@@ -491,6 +806,13 @@ impl Mailboxes {
         });
         if let Some(receipt) = receipt {
             ledger.touch_acknowledged(&receipt, now);
+            if newly_acked {
+                self.append_wal(&WalRecord::Ack {
+                    scoped_recipient,
+                    message_id: id.to_owned(),
+                })
+                .map_err(|e| format!("IPC WAL ack failed: {e}"))?;
+            }
             return Ok(true);
         }
         Ok(false)
@@ -638,5 +960,123 @@ mod tests {
         for token in [None, Some("old"), Some("unknown")] {
             assert!(broker.verify("source", token).is_err());
         }
+    }
+
+    #[test]
+    fn tenant_isolation_durable_wal_recovery_and_thousand_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = dir.path().join("ipc.wal");
+        let broker = Mailboxes::open_durable(&wal, true).unwrap();
+        broker.issue_scoped("tenant_a", "source", "tok_a".into());
+        broker.issue_scoped("tenant_a", "dest", "tok_dest_a".into());
+        broker.issue_scoped("tenant_b", "dest", "tok_dest_b".into());
+
+        // Cross-tenant token use or read is rejected.
+        assert!(matches!(
+            broker.send_scoped("tenant_b", envelope("r1"), Some("tok_a"), 16, || Ok::<_, ()>(())),
+            Err(Error::Permission(_))
+        ));
+        let handle = MemfdContextHandle {
+            ctx_id: "ctx_123".into(),
+            sha256: "abc".into(),
+            byte_len: 4096,
+            sealed: true,
+            owner_agent: "source".into(),
+            fd_passing_supported: true,
+            created_at: 1.0,
+        };
+        let sent = broker
+            .send_with_handle(
+                "tenant_a",
+                envelope("r-handle"),
+                handle,
+                Some("tok_a"),
+                16,
+                || Ok::<_, ()>(()),
+            )
+            .unwrap();
+        assert_eq!(sent.receipt.handle.as_ref().unwrap().ctx_id, "ctx_123");
+
+        // Receive without ack (simulating client disconnect), then reopen durable broker.
+        let before_crash = broker
+            .receive_scoped("tenant_a", "dest", 4, true, Some("tok_dest_a"))
+            .unwrap();
+        assert_eq!(before_crash.len(), 1);
+        drop(broker);
+
+        let reopened = Mailboxes::open_durable(&wal, true).unwrap();
+        // Issued credentials survive reopen without needing manual re-issue, and revocations persist.
+        reopened.issue_scoped("tenant_a", "revoked_src", "tok_rev".into());
+        reopened.revoke_scoped("tenant_a", "revoked_src");
+        drop(reopened);
+
+        let reopened = Mailboxes::open_durable(&wal, true).unwrap();
+        assert!(reopened
+            .verify_scoped("tenant_a", "revoked_src", Some("tok_rev"))
+            .is_err());
+        assert!(reopened
+            .verify_scoped("tenant_a", "source", Some("tok_a"))
+            .is_ok());
+        assert!(reopened
+            .verify_scoped("tenant_a", "dest", Some("tok_dest_a"))
+            .is_ok());
+        reopened.issue_scoped("tenant_b", "dest", "tok_dest_b".into());
+        // Tenant B cannot see tenant A's recovered message.
+        assert!(reopened
+            .receive_scoped("tenant_b", "dest", 4, true, Some("tok_dest_b"))
+            .unwrap()
+            .is_empty());
+        // Tenant A recovers unacked message and deduplicates re-sent request_id.
+        let redelivered = reopened
+            .receive_scoped("tenant_a", "dest", 4, false, Some("tok_dest_a"))
+            .unwrap();
+        assert_eq!(redelivered.len(), 1);
+        assert_eq!(
+            redelivered[0].receipt.message_id,
+            sent.receipt.message_id
+        );
+        let dedup = reopened
+            .send_scoped(
+                "tenant_a",
+                envelope("r-handle"),
+                Some("tok_a"),
+                16,
+                || Err("must not re-delegate"),
+            )
+            .unwrap();
+        assert_eq!(dedup.receipt.message_id, sent.receipt.message_id);
+        assert!(reopened
+            .ack_scoped(
+                "tenant_a",
+                "dest",
+                &sent.receipt.message_id,
+                Some("tok_dest_a")
+            )
+            .unwrap());
+
+        // 1,200 high-throughput messages in-memory.
+        let fast = Mailboxes::new(true);
+        fast.issue_scoped("t1", "source", "s".into());
+        fast.issue_scoped("t1", "dest", "d".into());
+        let start = Instant::now();
+        for i in 0..1200 {
+            let m = fast
+                .send_scoped(
+                    "t1",
+                    envelope(&format!("bulk-{i}")),
+                    Some("s"),
+                    1500,
+                    || Ok::<_, ()>(()),
+                )
+                .unwrap();
+            let got = fast
+                .receive_scoped("t1", "dest", 1, false, Some("d"))
+                .unwrap();
+            assert_eq!(got.len(), 1);
+            assert!(fast
+                .ack_scoped("t1", "dest", &m.receipt.message_id, Some("d"))
+                .unwrap());
+        }
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 }

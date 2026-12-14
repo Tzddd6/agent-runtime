@@ -201,7 +201,9 @@ impl Engine {
                 .broker
                 .routing_candidates(requested_model, allowed_profiles);
             if candidates.is_empty() {
-                if allowed_profiles.is_some() {
+                let fail_closed = std::env::var("AIOS_MODEL_FAIL_CLOSED").as_deref() == Ok("1")
+                    || requested_model.is_some_and(|m| !m.is_empty() && m != "mock-aios-core");
+                if allowed_profiles.is_some() || fail_closed {
                     return Err(ServerFrame::error(
                         frame.id,
                         "MODEL_ROUTE_NOT_CONFIGURED",
@@ -317,6 +319,11 @@ impl Engine {
                     match upstream {
                         Ok(outcome) => {
                             route.observe(timing.first_token, 200, None);
+                            let meta = outcome
+                                .receipt
+                                .as_ref()
+                                .map(|r| json!({ "receipt": r }))
+                                .unwrap_or_else(|| json!({}));
                             if outcome.finish_reason != "stop"
                                 && outcome.finish_reason != "tool_calls"
                             {
@@ -332,6 +339,7 @@ impl Engine {
                                         "model": outcome.model,
                                         "usage": outcome.usage,
                                         "first_token_ms": first_token_ms,
+                                        "metadata": meta,
                                     }),
                                 )
                             } else {
@@ -347,6 +355,7 @@ impl Engine {
                                         "model": outcome.model,
                                         "usage": outcome.usage,
                                         "first_token_ms": first_token_ms,
+                                        "metadata": meta,
                                     }),
                                 )
                             }

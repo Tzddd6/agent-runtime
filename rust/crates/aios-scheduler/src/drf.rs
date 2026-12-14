@@ -59,9 +59,30 @@ impl fmt::Display for AgentState {
     }
 }
 
+fn default_tenant() -> String {
+    "default".to_owned()
+}
+
+/// Composite key isolating ACBs per tenant while preserving legacy `"default"` names.
+#[must_use]
+pub fn scoped_agent_key(tenant_id: &str, agent_name: &str) -> String {
+    let tenant = tenant_id.trim();
+    if tenant.is_empty() || tenant == "default" {
+        agent_name.to_owned()
+    } else {
+        format!("{tenant}::{agent_name}")
+    }
+}
+
+fn tenant_from_scoped_key(key: &str) -> &str {
+    key.split_once("::").map_or("default", |(t, _)| t)
+}
+
 /// OS-level Agent Control Block (ACB).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentControlBlock {
+    #[serde(default = "default_tenant")]
+    pub tenant_id: String,
     pub agent_name: String,
     pub state: AgentState,
     pub allocated: ResourceVector,
@@ -272,6 +293,17 @@ impl PriorityAccount {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct TenantBudget {
+    pub tenant_id: String,
+    pub max_model_calls: u64,
+    pub model_calls_used: u64,
+    pub max_tokens: u64,
+    pub tokens_used: u64,
+    pub resource_limit: ResourceVector,
+    pub allocated: ResourceVector,
+}
+
 struct DrfState {
     retained: HashMap<String, (ResourceVector, usize)>,
     capacity: ResourceVector,
@@ -282,6 +314,7 @@ struct DrfState {
     global_max_tokens: u64,
     global_tokens_used: u64,
     agents: HashMap<String, AgentControlBlock>,
+    tenant_budgets: HashMap<String, TenantBudget>,
     priorities: HashMap<String, PriorityAccount>,
     pressure: PressureLevel,
     nominal_streak: u8,
@@ -306,9 +339,11 @@ impl DrfState {
         resource_limit: Option<ResourceVector>,
     ) -> &mut AgentControlBlock {
         let capacity = self.capacity;
+        let tenant_id = tenant_from_scoped_key(agent_name).to_owned();
         self.agents
             .entry(agent_name.to_string())
             .or_insert_with(|| AgentControlBlock {
+                tenant_id,
                 agent_name: agent_name.to_string(),
                 state: AgentState::Ready,
                 allocated: ResourceVector::zero(),
@@ -369,18 +404,30 @@ impl DrfState {
             return false;
         }
         if let Some(name) = agent_name {
-            let acb = self.get_or_create_agent_locked(name);
-            if matches!(acb.state, AgentState::Paused | AgentState::Terminated) {
-                return false;
-            }
-            if acb.active_tasks >= acb.max_concurrent {
-                return false;
-            }
-            let Some(next_alloc) = acb.allocated.checked_add(r) else {
-                return false;
+            let tenant_id = {
+                let acb = self.get_or_create_agent_locked(name);
+                if matches!(acb.state, AgentState::Paused | AgentState::Terminated) {
+                    return false;
+                }
+                if acb.active_tasks >= acb.max_concurrent {
+                    return false;
+                }
+                let Some(next_alloc) = acb.allocated.checked_add(r) else {
+                    return false;
+                };
+                if !next_alloc.fits_within(&acb.resource_limit) {
+                    return false;
+                }
+                acb.tenant_id.clone()
             };
-            if !next_alloc.fits_within(&acb.resource_limit) {
-                return false;
+            if let Some(tb) = self.tenant_budgets.get(&tenant_id) {
+                if !tb
+                    .allocated
+                    .checked_add(r)
+                    .is_some_and(|next| next.fits_within(&tb.resource_limit))
+                {
+                    return false;
+                }
             }
         }
         self.used
@@ -391,13 +438,19 @@ impl DrfState {
     fn apply_acquire_locked(&mut self, agent_name: &str, r: ResourceVector) {
         let capacity = self.capacity;
         let used_next = self.used.checked_add(&r);
-        let acb = self.get_or_create_agent_locked(agent_name);
-        let _ = acb.transition_to(AgentState::Running);
-        acb.active_tasks += 1;
-        acb.allocated = acb.allocated.checked_add(&r).unwrap_or(acb.allocated);
-        acb.total_syscalls += 1;
-        acb.last_scheduled_at = monotonic_now_secs();
-        Self::update_dominant_share(acb, &capacity);
+        let tenant_id = {
+            let acb = self.get_or_create_agent_locked(agent_name);
+            let _ = acb.transition_to(AgentState::Running);
+            acb.active_tasks += 1;
+            acb.allocated = acb.allocated.checked_add(&r).unwrap_or(acb.allocated);
+            acb.total_syscalls += 1;
+            acb.last_scheduled_at = monotonic_now_secs();
+            Self::update_dominant_share(acb, &capacity);
+            acb.tenant_id.clone()
+        };
+        if let Some(tb) = self.tenant_budgets.get_mut(&tenant_id) {
+            tb.allocated = tb.allocated.checked_add(&r).unwrap_or(tb.allocated);
+        }
         if let Some(next_used) = used_next {
             self.used = next_used;
         }
@@ -413,13 +466,19 @@ impl DrfState {
     fn release_locked(&mut self, agent: &str, resources: ResourceVector, slots: usize) {
         let capacity = self.capacity;
         self.used = self.used.saturating_sub(&resources);
-        let acb = self.get_or_create_agent_locked(agent);
-        acb.active_tasks = acb.active_tasks.saturating_sub(slots);
-        if acb.active_tasks == 0 && acb.state == AgentState::Running {
-            let _ = acb.transition_to(AgentState::Ready);
+        let tenant_id = {
+            let acb = self.get_or_create_agent_locked(agent);
+            acb.active_tasks = acb.active_tasks.saturating_sub(slots);
+            if acb.active_tasks == 0 && acb.state == AgentState::Running {
+                let _ = acb.transition_to(AgentState::Ready);
+            }
+            acb.allocated = acb.allocated.saturating_sub(&resources);
+            Self::update_dominant_share(acb, &capacity);
+            acb.tenant_id.clone()
+        };
+        if let Some(tb) = self.tenant_budgets.get_mut(&tenant_id) {
+            tb.allocated = tb.allocated.saturating_sub(&resources);
         }
-        acb.allocated = acb.allocated.saturating_sub(&resources);
-        Self::update_dominant_share(acb, &capacity);
     }
 
     fn admission_status_locked(
@@ -429,28 +488,43 @@ impl DrfState {
     ) -> AdmitOutcome {
         let r = req.unwrap_or_default();
         let capacity = self.capacity;
-        let acb = self.get_or_create_agent_locked(agent_name);
+        let tenant_id = {
+            let acb = self.get_or_create_agent_locked(agent_name);
 
-        if acb.state == AgentState::Terminated {
-            return AdmitOutcome::RejectedTerminated;
-        }
-        if !r.fits_within(&capacity)
-            || !r.fits_within(&acb.resource_limit)
-            || acb.max_concurrent == 0
-        {
-            return AdmitOutcome::RejectedExceedsCapacity;
-        }
-        if acb.state == AgentState::Paused {
-            return AdmitOutcome::WaitPaused;
-        }
-        if acb.active_tasks >= acb.max_concurrent {
-            return AdmitOutcome::WaitCapacity;
-        }
-        let Some(next_alloc) = acb.allocated.checked_add(&r) else {
-            return AdmitOutcome::WaitCapacity;
+            if acb.state == AgentState::Terminated {
+                return AdmitOutcome::RejectedTerminated;
+            }
+            if !r.fits_within(&capacity)
+                || !r.fits_within(&acb.resource_limit)
+                || acb.max_concurrent == 0
+            {
+                return AdmitOutcome::RejectedExceedsCapacity;
+            }
+            if acb.state == AgentState::Paused {
+                return AdmitOutcome::WaitPaused;
+            }
+            if acb.active_tasks >= acb.max_concurrent {
+                return AdmitOutcome::WaitCapacity;
+            }
+            let Some(next_alloc) = acb.allocated.checked_add(&r) else {
+                return AdmitOutcome::WaitCapacity;
+            };
+            if !next_alloc.fits_within(&acb.resource_limit) {
+                return AdmitOutcome::WaitCapacity;
+            }
+            acb.tenant_id.clone()
         };
-        if !next_alloc.fits_within(&acb.resource_limit) {
-            return AdmitOutcome::WaitCapacity;
+        if let Some(tb) = self.tenant_budgets.get(&tenant_id) {
+            if !r.fits_within(&tb.resource_limit) {
+                return AdmitOutcome::RejectedExceedsCapacity;
+            }
+            if !tb
+                .allocated
+                .checked_add(&r)
+                .is_some_and(|next| next.fits_within(&tb.resource_limit))
+            {
+                return AdmitOutcome::WaitCapacity;
+            }
         }
         let Some(next_used) = self.used.checked_add(&r) else {
             return AdmitOutcome::WaitCapacity;
@@ -568,6 +642,7 @@ impl DRFAdmissionController {
                     global_max_tokens,
                     global_tokens_used: 0,
                     agents: HashMap::new(),
+                    tenant_budgets: HashMap::new(),
                     priorities: HashMap::new(),
                     pressure: PressureLevel::Nominal,
                     nominal_streak: 0,
@@ -584,6 +659,115 @@ impl DRFAdmissionController {
                 mutation_seq: AtomicU64::new(0),
             }),
         }
+    }
+
+    /// Configures an aggregate resource, call, and token budget for `tenant_id`.
+    pub fn set_tenant_budget(
+        &self,
+        tenant_id: &str,
+        max_model_calls: u64,
+        max_tokens: u64,
+        resource_limit: Option<ResourceVector>,
+    ) -> TenantBudget {
+        let mut guard = self.inner.state.lock();
+        let cap = resource_limit.unwrap_or(guard.capacity);
+        let existing = guard.tenant_budgets.get(tenant_id).cloned();
+        let budget = TenantBudget {
+            tenant_id: tenant_id.to_owned(),
+            max_model_calls,
+            model_calls_used: existing.as_ref().map_or(0, |b| b.model_calls_used),
+            max_tokens,
+            tokens_used: existing.as_ref().map_or(0, |b| b.tokens_used),
+            resource_limit: cap,
+            allocated: existing.map_or_else(ResourceVector::zero, |b| b.allocated),
+        };
+        guard
+            .tenant_budgets
+            .insert(tenant_id.to_owned(), budget.clone());
+        budget
+    }
+
+    pub fn get_tenant_budget(&self, tenant_id: &str) -> Option<TenantBudget> {
+        self.inner.state.lock().tenant_budgets.get(tenant_id).cloned()
+    }
+
+    pub fn register_agent_scoped(
+        &self,
+        tenant_id: &str,
+        agent_name: &str,
+        max_concurrent: usize,
+        max_model_calls: u64,
+        max_tokens: u64,
+        resource_limit: Option<ResourceVector>,
+    ) -> AgentControlBlock {
+        let key = scoped_agent_key(tenant_id, agent_name);
+        self.register_agent(
+            &key,
+            max_concurrent,
+            max_model_calls,
+            max_tokens,
+            resource_limit,
+        )
+    }
+
+    pub fn get_agent_scoped(&self, tenant_id: &str, agent_name: &str) -> Option<AgentControlBlock> {
+        self.get_agent(&scoped_agent_key(tenant_id, agent_name))
+    }
+
+    pub fn try_admit_and_acquire_scoped(
+        &self,
+        tenant_id: &str,
+        agent_name: &str,
+        req: Option<ResourceVector>,
+    ) -> AdmitOutcome {
+        self.try_admit_and_acquire(&scoped_agent_key(tenant_id, agent_name), req)
+    }
+
+    pub fn release_scoped(&self, tenant_id: &str, agent_name: &str, req: ResourceVector) {
+        self.release(&scoped_agent_key(tenant_id, agent_name), req);
+    }
+
+    pub fn pause_agent_scoped(
+        &self,
+        tenant_id: &str,
+        agent_name: &str,
+    ) -> Result<AgentControlBlock, SchedulerError> {
+        self.pause_agent(&scoped_agent_key(tenant_id, agent_name))
+    }
+
+    pub fn resume_agent_scoped(
+        &self,
+        tenant_id: &str,
+        agent_name: &str,
+    ) -> Result<AgentControlBlock, SchedulerError> {
+        self.resume_agent(&scoped_agent_key(tenant_id, agent_name))
+    }
+
+    pub fn terminate_agent_scoped(
+        &self,
+        tenant_id: &str,
+        agent_name: &str,
+    ) -> Result<(AgentControlBlock, Vec<serde_json::Value>), SchedulerError> {
+        self.terminate_agent(&scoped_agent_key(tenant_id, agent_name))
+    }
+
+    pub fn consume_model_budget_scoped(
+        &self,
+        tenant_id: &str,
+        agent_name: &str,
+        calls: u64,
+        tokens: u64,
+    ) -> Result<(), SchedulerError> {
+        self.consume_model_budget(&scoped_agent_key(tenant_id, agent_name), calls, tokens)
+    }
+
+    pub fn reserve_model_call_scoped(
+        &self,
+        tenant_id: &str,
+        agent_name: &str,
+        tokens: u64,
+    ) -> Result<ModelReservation, SchedulerError> {
+        self.reserve_model_call(&scoped_agent_key(tenant_id, agent_name), tokens)
     }
 
     /// Registers an agent idempotently, returning its [`AgentControlBlock`].
@@ -995,12 +1179,13 @@ impl DRFAdmissionController {
         let mut guard = self.inner.state.lock();
         let _ = guard.get_or_create_agent_locked(agent_name);
 
-        let (state, agent_calls_used, max_calls, agent_tokens_used, max_tokens) = {
+        let (tenant_id, state, agent_calls_used, max_calls, agent_tokens_used, max_tokens) = {
             let acb = guard
                 .agents
                 .get(agent_name)
                 .expect("agent was just created");
             (
+                acb.tenant_id.clone(),
                 acb.state,
                 acb.model_calls_used,
                 acb.max_model_calls,
@@ -1025,6 +1210,28 @@ impl DRFAdmissionController {
             .filter(|&v| v <= guard.global_max_tokens)
             .ok_or(SchedulerError::GlobalTokensExceeded)?;
 
+        let next_tenant_budget = if let Some(tb) = guard.tenant_budgets.get(&tenant_id) {
+            let next_calls = tb
+                .model_calls_used
+                .checked_add(calls)
+                .filter(|&v| v <= tb.max_model_calls)
+                .ok_or_else(|| SchedulerError::TenantModelCallsExceeded {
+                    tenant: tenant_id.clone(),
+                    limit: tb.max_model_calls,
+                })?;
+            let next_tokens = tb
+                .tokens_used
+                .checked_add(tokens)
+                .filter(|&v| v <= tb.max_tokens)
+                .ok_or_else(|| SchedulerError::TenantTokensExceeded {
+                    tenant: tenant_id.clone(),
+                    limit: tb.max_tokens,
+                })?;
+            Some((next_calls, next_tokens))
+        } else {
+            None
+        };
+
         let next_agent_calls = agent_calls_used
             .checked_add(calls)
             .filter(|&v| v <= max_calls)
@@ -1043,6 +1250,10 @@ impl DRFAdmissionController {
 
         guard.global_model_calls_used = next_global_calls;
         guard.global_tokens_used = next_global_tokens;
+        if let (Some((tc, tt)), Some(tb)) = (next_tenant_budget, guard.tenant_budgets.get_mut(&tenant_id)) {
+            tb.model_calls_used = tc;
+            tb.tokens_used = tt;
+        }
         let acb = guard
             .agents
             .get_mut(agent_name)
@@ -1544,6 +1755,7 @@ impl ModelReservation {
             .global_tokens_used
             .saturating_sub(self.tokens)
             .saturating_add(actual);
+        let mut tenant_id = None;
         if let Some(agent) = state.agents.get_mut(&self.agent) {
             agent.tokens_used = agent
                 .tokens_used
@@ -1551,6 +1763,15 @@ impl ModelReservation {
                 .saturating_add(actual);
             agent.input_tokens_used = agent.input_tokens_used.saturating_add(input);
             agent.output_tokens_used = agent.output_tokens_used.saturating_add(output);
+            tenant_id = Some(agent.tenant_id.clone());
+        }
+        if let Some(tid) = tenant_id {
+            if let Some(tb) = state.tenant_budgets.get_mut(&tid) {
+                tb.tokens_used = tb
+                    .tokens_used
+                    .saturating_sub(self.tokens)
+                    .saturating_add(actual);
+            }
         }
     }
 }
@@ -1565,4 +1786,32 @@ fn observed_budget_reconciliation_keeps_uncertain_reservations() {
     drop(b);
     a.settle(20, 30);
     assert_eq!(controller.global_tokens_used(), 230);
+}
+
+#[cfg(test)]
+#[test]
+fn tenant_scoped_acbs_isolate_same_agent_name_and_enforce_tenant_budgets() {
+    let controller = DRFAdmissionController::new(4000, 1 << 30, 32, 1.0, 100, 100_000);
+    controller.set_tenant_budget("tenant_a", 2, 500, Some(ResourceVector::new(1000, 1 << 28, 4)));
+    controller.set_tenant_budget("tenant_b", 5, 5000, Some(ResourceVector::new(2000, 1 << 28, 8)));
+
+    // Same agent name across two tenants must not share ACB or pause/budget state.
+    controller.pause_agent_scoped("tenant_a", "worker").unwrap();
+    assert_eq!(
+        controller.try_admit_and_acquire_scoped("tenant_a", "worker", None),
+        AdmitOutcome::WaitPaused
+    );
+    let held_b = controller.try_admit_and_acquire_scoped("tenant_b", "worker", None);
+    assert!(matches!(held_b, AdmitOutcome::Admitted(_)));
+
+    // Tenant A call budget stops at 2 without affecting Tenant B.
+    controller.resume_agent_scoped("tenant_a", "worker").unwrap();
+    controller.consume_model_budget_scoped("tenant_a", "worker", 2, 100).unwrap();
+    assert!(matches!(
+        controller.consume_model_budget_scoped("tenant_a", "worker", 1, 50),
+        Err(SchedulerError::TenantModelCallsExceeded { .. })
+    ));
+    assert!(controller
+        .consume_model_budget_scoped("tenant_b", "worker", 3, 200)
+        .is_ok());
 }

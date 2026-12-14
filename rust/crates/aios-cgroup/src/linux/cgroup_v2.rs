@@ -25,8 +25,8 @@ use crate::error::{CgroupError, CgroupResult};
 use crate::linux::inotify;
 use crate::linux::psi_trigger::{self, FreezeOutcome, FreezePulse};
 use crate::manager::{
-    agent_dir_name, apply_limits, child_cgroups, sanitize_component, verify_member, write_control,
-    SpawnSpec, SpawnedProcess,
+    agent_dir_name, apply_limits, child_cgroups, sanitize_component, tenant_dir_name,
+    verify_member, write_control, SpawnSpec, SpawnedProcess,
 };
 
 /// How long [`LinuxAttempt::remove`] waits for `populated 0` before failing.
@@ -122,7 +122,7 @@ impl LinuxManager {
     pub fn ensure_agent(&self, agent: &str, limits: ResourceLimits) -> CgroupResult<PathBuf> {
         let mut agents = self.agents.lock();
         self.ensure_open()?;
-        let slot = self.ensure_agent_slot(&mut agents, agent_dir_name(agent))?;
+        let slot = self.ensure_agent_slot(&mut agents, agent_dir_name(agent), self.root.clone())?;
         if slot.explicit_quota != Some(limits) {
             slot.explicit_quota = None;
             apply_limits(&slot.path, &limits, false)?;
@@ -131,24 +131,50 @@ impl LinuxManager {
         Ok(slot.path.clone())
     }
 
+    fn ensure_tenant_root(&self, tenant: &str) -> CgroupResult<PathBuf> {
+        let t_path = self.root.join(tenant_dir_name(tenant));
+        if !t_path.exists() {
+            std::fs::create_dir(&t_path).map_err(|error| CgroupError::io(&t_path, error))?;
+            if let Err(error) = write_control(
+                &t_path.join("cgroup.subtree_control"),
+                "+cpu +memory +pids\n",
+            ) {
+                let _ = std::fs::remove_dir(&t_path);
+                return Err(error);
+            }
+        }
+        Ok(t_path)
+    }
+
     fn ensure_agent_slot<'a>(
         &self,
         agents: &'a mut BTreeMap<String, AgentCgroupSlot>,
-        name: String,
+        key: String,
+        parent_dir: PathBuf,
     ) -> CgroupResult<&'a mut AgentCgroupSlot> {
         use std::collections::btree_map::Entry;
-        match agents.entry(name) {
+        match agents.entry(key) {
             Entry::Occupied(entry) => Ok(entry.into_mut()),
             Entry::Vacant(entry) => {
-                let path = self.root.join(entry.key());
-                std::fs::create_dir(&path).map_err(|error| CgroupError::io(&path, error))?;
-                // Agent groups hold only child groups. Enable controllers once
-                // and leave aggregate limits at the inherited defaults.
-                if let Err(error) =
-                    write_control(&path.join("cgroup.subtree_control"), "+cpu +memory +pids\n")
-                {
-                    let _ = std::fs::remove_dir(&path);
-                    return Err(error);
+                let dir_name = entry
+                    .key()
+                    .rsplit_once('/')
+                    .map_or(entry.key().as_str(), |(_, a)| a);
+                let path = parent_dir.join(dir_name);
+                let created = match std::fs::create_dir(&path) {
+                    Ok(()) => true,
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+                    Err(error) => return Err(CgroupError::io(&path, error)),
+                };
+                if created {
+                    // Agent groups hold only child groups. Enable controllers once
+                    // and leave aggregate limits at the inherited defaults.
+                    if let Err(error) =
+                        write_control(&path.join("cgroup.subtree_control"), "+cpu +memory +pids\n")
+                    {
+                        let _ = std::fs::remove_dir(&path);
+                        return Err(error);
+                    }
                 }
                 Ok(entry.insert(AgentCgroupSlot {
                     path,
@@ -171,8 +197,9 @@ impl LinuxManager {
     }
 
     /// Create the second-level attempt group `<attempt>-attempt-<n>`.
-    pub fn create_attempt(
+    pub fn create_attempt_for_tenant(
         &self,
+        tenant: Option<&str>,
         agent: &str,
         attempt: &str,
         limits: ResourceLimits,
@@ -180,7 +207,16 @@ impl LinuxManager {
         let (agent_path, sequence) = {
             let mut agents = self.agents.lock();
             self.ensure_open()?;
-            let slot = self.ensure_agent_slot(&mut agents, agent_dir_name(agent))?;
+            let (parent_dir, key) = match tenant {
+                Some(t) => {
+                    let t_dir = self.ensure_tenant_root(t)?;
+                    let a_dir = agent_dir_name(agent);
+                    let composite = format!("{}/{a_dir}", tenant_dir_name(t));
+                    (t_dir, composite)
+                }
+                None => (self.root.clone(), agent_dir_name(agent)),
+            };
+            let slot = self.ensure_agent_slot(&mut agents, key, parent_dir)?;
             // Never recycle a suffix, even after reclaim or failed creation.
             // This also handles different IDs with the same sanitized name.
             slot.last_attempt = slot.last_attempt.checked_add(1).ok_or_else(|| {
@@ -200,6 +236,19 @@ impl LinuxManager {
         Ok(LinuxAttempt { path })
     }
 
+    pub fn kill_tenant(&self, tenant: &str) -> CgroupResult<()> {
+        let mut agents = self.agents.lock();
+        let prefix = format!("{}/", tenant_dir_name(tenant));
+        let tenant_path = self.root.join(tenant_dir_name(tenant));
+        if tenant_path.exists() {
+            let _ = write_control(&tenant_path.join("cgroup.kill"), "1");
+            let _ = inotify::wait_populated_zero(&tenant_path, DEFAULT_RECLAIM_TIMEOUT);
+            remove_empty_subtree(&tenant_path)?;
+        }
+        agents.retain(|k, _| !k.starts_with(&prefix));
+        Ok(())
+    }
+
     pub fn set_frozen(
         &self,
         agent: &str,
@@ -209,7 +258,8 @@ impl LinuxManager {
         let (path, freeze) = {
             let mut agents = self.agents.lock();
             self.ensure_open()?;
-            let slot = self.ensure_agent_slot(&mut agents, agent_dir_name(agent))?;
+            let slot =
+                self.ensure_agent_slot(&mut agents, agent_dir_name(agent), self.root.clone())?;
             (slot.path.clone(), Arc::clone(&slot.freeze))
         };
         let mut owners = freeze.lock();
@@ -258,7 +308,8 @@ impl LinuxManager {
     pub fn set_cpu_weight(&self, agent: &str, weight: u32) -> CgroupResult<()> {
         let mut agents = self.agents.lock();
         self.ensure_open()?;
-        let slot = self.ensure_agent_slot(&mut agents, agent_dir_name(agent))?;
+        let slot =
+            self.ensure_agent_slot(&mut agents, agent_dir_name(agent), self.root.clone())?;
         let mut owners = slot.freeze.lock();
         if weight != aios_proto::CpuWeightPolicy::default().background_weight {
             if owners.manual {
@@ -370,6 +421,17 @@ impl LinuxManager {
             }
             let _ = std::fs::remove_dir(agent_path);
         }
+        if let Ok(entries) = std::fs::read_dir(&self.root) {
+            for entry in entries.flatten() {
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("tenant_"))
+                {
+                    let _ = remove_empty_subtree(&entry.path());
+                }
+            }
+        }
 
         let mut leftovers = Vec::new();
         let entries =
@@ -424,15 +486,18 @@ pub(super) fn read_freeze_request(path: &Path) -> CgroupResult<bool> {
 pub(crate) fn reap_aios_orphans(root: &Path) -> CgroupResult<()> {
     let groups = child_cgroups(root)?;
     for group in &groups {
+        let is_hex = |id: &str, expected_len: usize| {
+            id.len() == expected_len
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        };
         let owned = group
             .file_name()
             .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_prefix("agent_"))
-            .is_some_and(|id| {
-                id.len() == 24
-                    && id
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            .is_some_and(|name| {
+                name.strip_prefix("agent_").is_some_and(|id| is_hex(id, 24))
+                    || name.strip_prefix("tenant_").is_some_and(|id| is_hex(id, 16))
             });
         if !owned {
             return Err(CgroupError::delegation(format!(

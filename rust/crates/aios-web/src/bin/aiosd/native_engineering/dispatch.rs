@@ -202,6 +202,8 @@ impl Snapshot<'_> {
                         cpu,
                         memory,
                         calls,
+                        vec_saved_calls: 0,
+                        vec_saved_duration_ms: 0,
                     },
                 )
             })

@@ -90,6 +90,8 @@ pub struct StreamOutcome {
     pub usage: Value,
     pub finish_reason: String,
     pub stream_deltas: u32,
+    pub upstream_id: Option<String>,
+    pub receipt: Option<Value>,
 }
 
 fn is_truthy(v: &Value) -> bool {
@@ -458,6 +460,7 @@ pub fn decode_responses_output(
         .unwrap_or(default_model)
         .to_string();
 
+    let upstream_id = obj.get("id").and_then(|v| v.as_str()).map(str::to_owned);
     Ok(StreamOutcome {
         content: body,
         tool_calls: if calls.is_empty() {
@@ -469,6 +472,8 @@ pub fn decode_responses_output(
         usage: Value::Object(norm_usage),
         finish_reason: finish_reason.to_string(),
         stream_deltas: 0,
+        upstream_id,
+        receipt: None,
     })
 }
 
@@ -526,6 +531,10 @@ pub fn parse_chat_json_body(
             other => Some(other.clone()),
         });
 
+    let upstream_id = body_obj
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
     match finish_reason {
         Some("stop") | Some("tool_calls") | Some("length") => Ok(StreamOutcome {
             content,
@@ -534,6 +543,8 @@ pub fn parse_chat_json_body(
             usage,
             finish_reason: finish_reason.unwrap_or_default().to_string(),
             stream_deltas: 0,
+            upstream_id,
+            receipt: None,
         }),
         _ => Err(StreamError::new(
             "MODEL_STREAM_INCOMPLETE",
@@ -821,6 +832,8 @@ impl ChatStreamParser {
             usage: state.usage,
             finish_reason,
             stream_deltas: state.stream_deltas,
+            upstream_id: None,
+            receipt: None,
         })
     }
 }

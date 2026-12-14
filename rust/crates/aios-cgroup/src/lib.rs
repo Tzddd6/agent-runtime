@@ -48,9 +48,9 @@ pub use windows::job::JobObject;
 pub use linux::spawn::{wait_pidfd, Pidfd};
 pub use manager::{
     agent_dir_name, classic_create_syscall_slice, classic_create_syscall_slice_checked,
-    classic_destroy_syscall_slice, kill_pid, sanitize_component, validate_delegated_root, wait_pid,
-    wait_pid_or_timeout, AttemptGroup, CgroupManager, OrphanPolicy, SpawnMethod, SpawnSpec,
-    SpawnedProcess, SpawnedStdin,
+    classic_destroy_syscall_slice, kill_pid, sanitize_component, tenant_dir_name,
+    validate_delegated_root, wait_pid, wait_pid_or_timeout, AttemptGroup, CgroupManager,
+    OrphanPolicy, SpawnMethod, SpawnSpec, SpawnedProcess, SpawnedStdin,
 };
 
 pub use telemetry::{

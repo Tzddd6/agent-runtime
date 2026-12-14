@@ -2,7 +2,7 @@
 //! The harness reaps client cgroups. This ledger owns all reservations,
 //! independently of the model service's per-identity hard limit.
 use aios_scheduler::balanced::Feedback;
-use aios_scheduler::dispatch::{choose, Job, Resources, Usage, POLICIES};
+use aios_scheduler::dispatch::{choose, choose_same_info, Job, Resources, Usage, POLICIES};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -43,7 +43,7 @@ impl Ledger {
                 || j.memory == 0
                 || j.memory > cap[1]
                 || j.calls == 0
-                || j.calls > cap[2]
+                || j.effective_calls() > cap[2]
                 || !seen.insert(&j.id)
                 || self.booked.contains(&j.id)
                 || self.known.get(&j.id).is_some_and(|old| old != j)
@@ -68,17 +68,18 @@ impl Ledger {
                 free[0] -= job.cpu;
                 free[1] -= job.memory;
             }
-            used[2] += job.calls;
-            free[2] -= job.calls;
+            used[2] += job.effective_calls();
+            free[2] -= job.effective_calls();
             if job.calls >= 3 {
                 long_calls += job.calls;
             }
         }
         usage.insert("\0long".into(), [0, 0, long_calls]);
+        let same_info = input["same_info"].as_bool().unwrap_or(false);
         let start = Instant::now();
         let mut feedback = self.feedback.clone();
         let mut trace = None;
-        let take = if matches!(policy, "balanced" | "joint2") {
+        let take = if same_info || matches!(policy, "balanced" | "joint2") {
             let reports = input["reports"]
                 .as_object()
                 .ok_or(io::ErrorKind::InvalidInput)?;
@@ -95,20 +96,28 @@ impl Ledger {
                     return Err(io::ErrorKind::InvalidInput.into());
                 }
             }
-            let plan = if policy == "joint2" {
-                feedback.joint2(now, &ready, free, cap)
+            let (ids, plan) = if same_info {
+                choose_same_info(policy, now, &ready, free, cap, &usage, &feedback)
+            } else if policy == "joint2" {
+                let p = feedback.joint2(now, &ready, free, cap);
+                (p.take.clone(), p)
             } else {
-                feedback.plan(now, &ready, free, cap)
+                let p = feedback.plan(now, &ready, free, cap);
+                (p.take.clone(), p)
             };
-            for id in &plan.take {
+            for id in &ids {
+                let est = plan
+                    .estimates
+                    .get(id)
+                    .copied()
+                    .unwrap_or_else(|| self.known[id].effective_duration());
                 feedback.started(
                     &self.known[id],
                     now,
-                    plan.estimates[id],
-                    running.len() + plan.take.len() > 1,
+                    est,
+                    running.len() + ids.len() > 1,
                 );
             }
-            let ids = plan.take.clone();
             trace = Some(plan);
             ids
         } else {
@@ -122,7 +131,10 @@ impl Ledger {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             let job = &self.known[id];
-            for (slot, demand) in remaining.iter_mut().zip([job.cpu, job.memory, job.calls]) {
+            for (slot, demand) in remaining
+                .iter_mut()
+                .zip([job.cpu, job.memory, job.effective_calls()])
+            {
                 *slot = slot.checked_sub(demand).ok_or(io::ErrorKind::InvalidData)?;
             }
         }

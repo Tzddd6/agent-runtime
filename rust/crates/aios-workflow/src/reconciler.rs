@@ -2,12 +2,31 @@
 
 use std::io;
 use std::path::{Component, Path};
+use std::time::Duration;
 
-use aios_proto::{FailureClass, LeaseRecord, ReconcileDecision};
+use aios_proto::{FailureClass, LeaseRecord, ReconcileDecision, SideEffectStatus};
+use aios_storage::side_effect_ledger::SideEffectLedger;
+
+/// Result of attaching to an active recorded worker process via pidfd/cgroup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachOutcome {
+    ExitedClean { oom_killed: bool },
+    TimedOut,
+    WaitFailed(String),
+}
 
 /// Inspect a recorded Linux pid/cgroup pair before allowing a replay. An
 /// unverified pid or unreadable ownership record never justifies a second run.
 pub fn decide(lease: &LeaseRecord, replayable: bool) -> ReconcileDecision {
+    decide_with_ledger(lease, replayable, None)
+}
+
+/// Inspects a lease together with an optional durable `SideEffectLedger`.
+pub fn decide_with_ledger(
+    lease: &LeaseRecord,
+    replayable: bool,
+    ledger: Option<&SideEffectLedger>,
+) -> ReconcileDecision {
     match observe(lease) {
         Ok(Observation::Live(pid)) => ReconcileDecision::AttachRunning { pid },
         Ok(Observation::Unknown) => ReconcileDecision::RequireManual {
@@ -16,13 +35,75 @@ pub fn decide(lease: &LeaseRecord, replayable: bool) -> ReconcileDecision {
         Err(error) => ReconcileDecision::RequireManual {
             reason: format!("could not verify the recorded worker lease: {error}"),
         },
-        Ok(Observation::Gone) if lease.idempotent && replayable => ReconcileDecision::Replay {
-            reason: "the last attempt is gone and the task is declared replayable".to_owned(),
-        },
-        Ok(Observation::Gone) => ReconcileDecision::FailTerminal {
-            reason: "the previous attempt stopped without a confirmed terminal result".to_owned(),
-            class: FailureClass::Unknown,
-        },
+        Ok(Observation::Gone) => {
+            if let (Some(key), Some(ledger)) = (lease.side_effect_key.as_deref(), ledger) {
+                match ledger.get(key) {
+                    Ok(Some(rec)) => match rec.status {
+                        SideEffectStatus::Committed => {
+                            return ReconcileDecision::Replay {
+                                reason: "external side-effect already committed; adopt receipt"
+                                    .to_owned(),
+                            };
+                        }
+                        SideEffectStatus::Prepared | SideEffectStatus::Uncertain => {
+                            let _ = ledger.mark_uncertain(key);
+                            return ReconcileDecision::RequireManual {
+                                reason: "external side-effect status uncertain after crash"
+                                    .to_owned(),
+                            };
+                        }
+                        SideEffectStatus::Aborted => {}
+                    },
+                    Err(error) => {
+                        return ReconcileDecision::RequireManual {
+                            reason: format!("failed to inspect side-effect ledger: {error:?}"),
+                        };
+                    }
+                    Ok(None) => {}
+                }
+            }
+            if lease.idempotent && replayable {
+                ReconcileDecision::Replay {
+                    reason: "the last attempt is gone and the task is declared replayable"
+                        .to_owned(),
+                }
+            } else {
+                ReconcileDecision::FailTerminal {
+                    reason: "the previous attempt stopped without a confirmed terminal result"
+                        .to_owned(),
+                    class: FailureClass::Unknown,
+                }
+            }
+        }
+    }
+}
+
+/// Attaches to a recorded live worker PID using `pidfd_open` + `poll` without
+/// duplicating execution, and inspects cgroup `memory.events` for OOM.
+pub fn attach_running(pid: u32, cgroup_path: Option<&str>, timeout: Duration) -> AttachOutcome {
+    match aios_cgroup::wait_pidfd(pid, Some(timeout)) {
+        Ok(true) => {
+            let oom_killed = cgroup_path
+                .and_then(|cg| std::fs::read_to_string(Path::new(cg).join("memory.events")).ok())
+                .is_some_and(|events| {
+                    events.lines().any(|line| {
+                        let Some((k, v)) = line.split_once(' ') else {
+                            return false;
+                        };
+                        k == "oom_kill" && v.trim().parse::<u64>().unwrap_or(0) > 0
+                    })
+                });
+            AttachOutcome::ExitedClean { oom_killed }
+        }
+        Ok(false) => AttachOutcome::TimedOut,
+        Err(err) => {
+            // If the process already disappeared right as we opened pidfd, verify procfs.
+            if matches!(proc_exists(pid), Ok(false)) {
+                AttachOutcome::ExitedClean { oom_killed: false }
+            } else {
+                AttachOutcome::WaitFailed(err.to_string())
+            }
+        }
     }
 }
 

@@ -7,6 +7,7 @@ use crate::streaming::{
 };
 use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
@@ -114,6 +115,60 @@ impl UpstreamError {
         result.metadata = err.metadata;
         result
     }
+}
+
+fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn chat_request_payload(
+    cfg: &ResolvedModelConfig,
+    query: &Value,
+    thinking: Option<Value>,
+) -> Value {
+    let query_stream = query
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let mut payload = json!({
+        "model": cfg.name,
+        "messages": query.get("messages").cloned().unwrap_or_else(|| json!([])),
+        "temperature": query.get("temperature").and_then(Value::as_f64).unwrap_or(0.7),
+        "max_tokens": query.get("max_new_tokens").and_then(Value::as_u64).unwrap_or(1024),
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(key) = prompt_cache_key(query) {
+            obj.insert("prompt_cache_key".to_owned(), json!(key));
+        }
+        if let Some(effort) = query
+            .get("reasoning_effort")
+            .and_then(Value::as_str)
+            .filter(|e| matches!(*e, "low" | "medium" | "high" | "minimal" | "none"))
+        {
+            obj.insert("reasoning_effort".to_owned(), json!(effort));
+        }
+        if let Some(thinking) = thinking {
+            obj.insert("thinking".to_owned(), thinking);
+        }
+        if let Some(tools) = query
+            .get("tools")
+            .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+        {
+            obj.insert("tools".to_string(), tools.clone());
+        }
+        if let Some(seed) = query.get("seed").filter(|v| !v.is_null()) {
+            obj.insert("seed".to_string(), seed.clone());
+        }
+        if let Some(tc) = query.get("tool_choice").filter(|v| !v.is_null()) {
+            obj.insert("tool_choice".to_string(), tc.clone());
+        }
+        if query_stream {
+            obj.insert("stream".to_string(), Value::Bool(true));
+            obj.insert("stream_options".to_string(), json!({"include_usage": true}));
+        }
+    }
+    payload
 }
 
 impl UpstreamClient {
@@ -298,38 +353,18 @@ impl UpstreamClient {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        let mut payload = json!({
-            "model": cfg.name,
-            "messages": query.get("messages").cloned().unwrap_or_else(|| json!([])),
-            "temperature": query.get("temperature").and_then(Value::as_f64).unwrap_or(0.7),
-            "max_tokens": query.get("max_new_tokens").and_then(Value::as_u64).unwrap_or(1024),
-        });
-        if let Some(obj) = payload.as_object_mut() {
-            if let Some(key) = prompt_cache_key(query) {
-                obj.insert("prompt_cache_key".to_owned(), json!(key));
-            }
-            if let Some(thinking) = thinking {
-                obj.insert("thinking".to_owned(), thinking);
-            }
-            if let Some(tools) = query
-                .get("tools")
-                .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
-            {
-                obj.insert("tools".to_string(), tools.clone());
-            }
-            if let Some(seed) = query.get("seed").filter(|v| !v.is_null()) {
-                obj.insert("seed".to_string(), seed.clone());
-            }
-            if let Some(tc) = query.get("tool_choice").filter(|v| !v.is_null()) {
-                obj.insert("tool_choice".to_string(), tc.clone());
-            }
-            if query_stream {
-                obj.insert("stream".to_string(), Value::Bool(true));
-                obj.insert("stream_options".to_string(), json!({"include_usage": true}));
-            }
-        }
+        let payload = chat_request_payload(cfg, query, thinking);
+        let prompt_sha256 = sha256_hex_bytes(
+            &serde_json::to_vec(&payload).map_err(|_| UpstreamError::internal())?,
+        );
 
-        let mut resp = Self::send(self.request(cfg, "chat/completions", &payload)?).await?;
+        let resp = Self::send(self.request(cfg, "chat/completions", &payload)?).await?;
+        let http_status = resp.status().as_u16();
+        let request_id = resp
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
 
         let is_sse = query_stream
             || resp
@@ -338,7 +373,8 @@ impl UpstreamClient {
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
 
-        if is_sse {
+        let mut resp = resp;
+        let mut outcome = if is_sse {
             let mut parser = ChatStreamParser::new(&cfg.name, MAX_BYTES);
             while let Some(chunk) = resp.chunk().await.map_err(|_| UpstreamError::internal())? {
                 let mut pending = Vec::new();
@@ -352,19 +388,34 @@ impl UpstreamClient {
                     break;
                 }
             }
-            return parser.finish().map_err(UpstreamError::from_stream_error);
-        }
-
-        let mut body_bytes = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(|_| UpstreamError::internal())? {
-            if body_bytes.len().saturating_add(chunk.len()) > MAX_JSON_BODY_BYTES {
-                return Err(UpstreamError::internal());
+            parser.finish().map_err(UpstreamError::from_stream_error)?
+        } else {
+            let mut body_bytes = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(|_| UpstreamError::internal())? {
+                if body_bytes.len().saturating_add(chunk.len()) > MAX_JSON_BODY_BYTES {
+                    return Err(UpstreamError::internal());
+                }
+                body_bytes.extend_from_slice(&chunk);
             }
-            body_bytes.extend_from_slice(&chunk);
-        }
-        let body: Value =
-            serde_json::from_slice(&body_bytes).map_err(|_| UpstreamError::internal())?;
-        parse_chat_json_body(&body, &cfg.name).map_err(UpstreamError::from_stream_error)
+            let body: Value =
+                serde_json::from_slice(&body_bytes).map_err(|_| UpstreamError::internal())?;
+            parse_chat_json_body(&body, &cfg.name).map_err(UpstreamError::from_stream_error)?
+        };
+        let latency_ms = (timing.started.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
+        let response_sha256 = sha256_hex_bytes(outcome.content.as_bytes());
+        outcome.receipt = Some(json!({
+            "provider": cfg.backend,
+            "model": outcome.model,
+            "upstream_id": outcome.upstream_id,
+            "request_id": request_id,
+            "http_status": http_status,
+            "prompt_sha256": prompt_sha256,
+            "response_sha256": response_sha256,
+            "latency_ms": latency_ms,
+            "finish_reason": outcome.finish_reason,
+            "usage": outcome.usage,
+        }));
+        Ok(outcome)
     }
 }
 
@@ -400,5 +451,31 @@ mod tests {
         profile.backend = "deepseek".to_owned();
         profile.protocol = "responses".to_owned();
         assert!(thinking_parameter(&profile, &off).is_err());
+    }
+
+    #[test]
+    fn chat_payload_forwards_reasoning_effort_for_step() {
+        let profile = ResolvedModelConfig {
+            name: "step-5".to_owned(),
+            backend: "step".to_owned(),
+            hostname: "https://co.air-outer.com/v1".to_owned(),
+            api_key: None,
+            protocol: "chat_completions".to_owned(),
+        };
+        let payload = chat_request_payload(
+            &profile,
+            &json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "temperature": 0.0,
+                "max_new_tokens": 768,
+                "reasoning_effort": "low",
+                "prompt_cache_key": "k1"
+            }),
+            None,
+        );
+        assert_eq!(payload["model"], "step-5");
+        assert_eq!(payload["reasoning_effort"], "low");
+        assert_eq!(payload["max_tokens"], 768);
+        assert_eq!(payload["prompt_cache_key"], "k1");
     }
 }

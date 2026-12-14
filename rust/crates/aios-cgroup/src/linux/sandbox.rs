@@ -121,11 +121,24 @@ fn apply_inner(policy: &SandboxPolicy, zip: Option<(&Path, &Path)>) -> CgroupRes
                         .map_err(|error| CgroupError::io("ZIP namespace sandbox", error))?;
                 }
             }
+            Err(error) if error.raw_os_error() == Some(libc::ENOSYS) => {
+                let allow_net = !policy.landlock.allow_net_connect_ports.is_empty();
+                zip_namespace::apply_worker_seccomp_and_caps(allow_net, true, &mut report)
+                    .map_err(|err| CgroupError::io("worker seccomp sandbox", err))?;
+                report.landlock_degradation = Some(
+                    "ENOSYS: enforced seccomp-BPF + namespace/capability fallback".to_owned(),
+                );
+            }
             Err(error) if policy.landlock.strict => {
                 return Err(CgroupError::io("Landlock ABI", error));
             }
             Err(error) => report.landlock_degradation = Some(error.to_string()),
         }
+    }
+    if policy.namespaces.strict && !report.seccomp_enforced {
+        let allow_net = !policy.landlock.allow_net_connect_ports.is_empty();
+        zip_namespace::apply_worker_seccomp_and_caps(allow_net, false, &mut report)
+            .map_err(|err| CgroupError::io("worker strict seccomp", err))?;
     }
     Ok(report)
 }
@@ -346,5 +359,35 @@ fn unshare(flags: libc::c_int) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_seccomp_enforces_no_new_privs_and_denies_ptrace_and_unshare() {
+        // Run inside a forked child so seccomp does not taint the test runner process.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            let mut policy = SandboxPolicy::default();
+            policy.namespaces.strict = true;
+            let report = apply(&policy).expect("apply sandbox");
+            assert!(report.no_new_privs_applied);
+            assert!(report.seccomp_enforced);
+            let ptrace_rc = unsafe { libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) };
+            assert_eq!(ptrace_rc, -1);
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EACCES));
+            let unshare_rc = unsafe { libc::unshare(libc::CLONE_NEWUSER) };
+            assert_eq!(unshare_rc, -1);
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EACCES));
+            unsafe { libc::_exit(0) };
+        }
+        let mut status: libc::c_int = 0;
+        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert_eq!(waited, pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
     }
 }

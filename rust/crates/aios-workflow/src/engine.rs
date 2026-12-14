@@ -1,17 +1,25 @@
 //! Async DAG workflow engine backed by DRF admission, incremental WAL checkpoints, and JoinSet.
 
+use crate::aeo::CapabilityRegistry;
 use crate::checkpoint::{
     now_unix_secs, transition_record, CheckpointRecord, CheckpointSnapshot, CheckpointStore,
 };
 use crate::contract::validate_contract;
 use crate::dag::{
-    validate_workflow_id, DagNodeSpec, TaskState, WorkflowDag, WorkflowGraphSnapshot,
+    canonical_node_spec_digest, validate_workflow_id, DagNodeSpec, TaskState, WorkflowDag,
+    WorkflowGraphSnapshot,
 };
 use crate::frontier::Frontier;
-use aios_proto::{LeaseRecord, ReconcileDecision};
+use crate::reconciler::AttachOutcome;
+use aios_proto::{
+    sha256_hex, CapabilityHandle, ExecutionKey, FailureClass, LeaseRecord,
+    ReconcileDecision, ReconcileReport, SideEffectStatus, VecCommitRecord,
+};
 use aios_scheduler::drf::{AdmitOutcome, DRFAdmissionController};
 use aios_scheduler::error::SchedulerError;
 use aios_scheduler::resource::ResourceVector;
+use aios_storage::side_effect_ledger::{PrepareOutcome, SideEffectLedger};
+use aios_storage::vec_store::{canonical_value_digest, VecStore};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -34,12 +42,71 @@ const RETRY_MAX_DELAY: Duration = Duration::from_secs(2);
 /// Boxed future returned by task executors.
 pub type TaskFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
 
+/// Durable lease binder allowing an executor to persist live OS worker PID and cgroup
+/// path into the WAL before executing work.
+#[derive(Clone)]
+pub struct LeaseBinder {
+    checkpoint_store: CheckpointStore,
+    capability_registry: Option<CapabilityRegistry>,
+    workflow_id: String,
+    plan_sig: String,
+    base_lease: LeaseRecord,
+}
+
+impl LeaseBinder {
+    pub fn record_live(&self, pid: u32, cgroup_path: Option<String>) -> Result<(), String> {
+        let mut live = self.base_lease.clone();
+        live.worker_pid = Some(pid);
+        live.cgroup_path = cgroup_path.clone();
+        if let (Some(reg), Some(cap_id)) = (
+            self.capability_registry.as_ref(),
+            live.capability_id.as_deref(),
+        ) {
+            reg.update_binding(cap_id, Some(pid), cgroup_path.clone());
+        }
+        let ev = json!({
+            "workflow_id": self.workflow_id,
+            "task_id": live.task_id,
+            "agent": live.agent,
+            "attempt": live.attempt,
+            "state": "running",
+            "worker_pid": pid,
+            "cgroup_path": cgroup_path,
+            "time": now_unix_secs(),
+        });
+        self.checkpoint_store.append_transition(
+            &self.workflow_id,
+            Some(&self.plan_sig),
+            &live.task_id,
+            TaskState::Running,
+            None,
+            None,
+            &ev,
+            &[],
+            &[],
+            Some(&live),
+        )
+    }
+}
+
+/// Independent verifier invoked on both fresh execution and every VEC cache hit.
+pub trait NodeVerifier: Send + Sync {
+    fn version(&self) -> &str {
+        "v1"
+    }
+
+    fn verify(&self, spec: &DagNodeSpec, output: &Value) -> Result<String, String>;
+}
+
 /// Abstraction for executing an individual DAG task node.
 pub trait WorkflowTaskExecutor: Send + Sync {
     /// A nested kernel syscall owns its own reservation, including process cleanup.
     fn delegates_admission(&self, _task: &DagNodeSpec) -> Result<bool, String> {
         Ok(false)
     }
+
+    /// Optional hook allowing executors to bind a live OS PID/cgroup into the durable WAL lease.
+    fn bind_lease(&self, _workflow_id: &str, _task_id: &str, _binder: LeaseBinder) {}
 
     fn execute(
         &self,
@@ -216,6 +283,18 @@ pub struct WorkflowRunOptions {
     /// Only static, deterministic nodes without external side effects may be listed.
     /// Their terminal results are still durable. An interrupted node can be recomputed.
     pub replayable_tasks: &'static [&'static str],
+    /// Tenant identifier bound to every node, capability handle, VEC entry, and lease.
+    pub tenant_id: String,
+    /// Current revision epoch for incremental execution.
+    pub epoch: u64,
+    /// Minimum epoch accepted when reusing committed VEC nodes.
+    pub min_valid_epoch: u64,
+    /// Enables incremental VEC reuse across requirement revisions even when plan_signature changes.
+    pub incremental_revision: bool,
+    /// Enables live `AttachRunning` pidfd adoption and `RequireManual` state transitions during resume.
+    pub reconcile_live: bool,
+    /// Maximum wait duration when attaching to an already running worker PID.
+    pub attach_timeout: Duration,
 }
 
 impl Default for WorkflowRunOptions {
@@ -230,6 +309,12 @@ impl Default for WorkflowRunOptions {
             deadline: None,
             submitted_at: None,
             replayable_tasks: &[],
+            tenant_id: "default".to_owned(),
+            epoch: 0,
+            min_valid_epoch: 0,
+            incremental_revision: false,
+            reconcile_live: false,
+            attach_timeout: Duration::from_secs(5),
         }
     }
 }
@@ -252,6 +337,14 @@ pub struct WorkflowReport {
     pub submission_delay_ms: f64,
     #[serde(default)]
     pub deadline_met: Option<bool>,
+    #[serde(default)]
+    pub vec_hits: Vec<String>,
+    #[serde(default)]
+    pub execution_keys: BTreeMap<String, String>,
+    #[serde(default)]
+    pub reconcile_decisions: Vec<(String, ReconcileDecision)>,
+    #[serde(default)]
+    pub capability_handles: Vec<CapabilityHandle>,
 }
 
 /// Computes a deterministic SHA-256 plan signature for a list of task specs.
@@ -284,6 +377,10 @@ pub struct NativeWorkflowEngine {
     checkpoint_store: CheckpointStore,
     graph_store: GraphStore,
     context_hook: Option<Arc<dyn WorkflowContextHook>>,
+    vec_store: Option<Arc<VecStore>>,
+    side_effect_ledger: Option<Arc<SideEffectLedger>>,
+    capability_registry: Option<CapabilityRegistry>,
+    verifier: Option<Arc<dyn NodeVerifier>>,
     fifo: bool,
     indexed: bool,
     batch_completions: bool,
@@ -303,6 +400,10 @@ impl NativeWorkflowEngine {
             checkpoint_store: CheckpointStore::new(checkpoint_dir)?,
             graph_store: GraphStore::new(),
             context_hook: None,
+            vec_store: None,
+            side_effect_ledger: None,
+            capability_registry: None,
+            verifier: None,
             indexed: enabled("A3"),
             batch_completions: enabled("A4"),
             remaining_budget: enabled("A1"),
@@ -314,6 +415,42 @@ impl NativeWorkflowEngine {
     pub fn with_context_hook(mut self, hook: Arc<dyn WorkflowContextHook>) -> Self {
         self.context_hook = Some(hook);
         self
+    }
+
+    /// Attaches a durable `VecStore` for verifiable incremental execution reuse.
+    pub fn with_vec_store(mut self, store: Arc<VecStore>) -> Self {
+        self.vec_store = Some(store);
+        self
+    }
+
+    /// Attaches a durable `SideEffectLedger` for at-most-once external side effects.
+    pub fn with_side_effect_ledger(mut self, ledger: Arc<SideEffectLedger>) -> Self {
+        self.side_effect_ledger = Some(ledger);
+        self
+    }
+
+    /// Attaches a `CapabilityRegistry` for OS/IPC/Context capability handles and revocation.
+    pub fn with_capability_registry(mut self, registry: CapabilityRegistry) -> Self {
+        self.capability_registry = Some(registry);
+        self
+    }
+
+    /// Attaches an independent `NodeVerifier` executed on fresh runs and every VEC hit.
+    pub fn with_verifier(mut self, verifier: Arc<dyn NodeVerifier>) -> Self {
+        self.verifier = Some(verifier);
+        self
+    }
+
+    pub fn vec_store(&self) -> Option<&Arc<VecStore>> {
+        self.vec_store.as_ref()
+    }
+
+    pub fn side_effect_ledger(&self) -> Option<&Arc<SideEffectLedger>> {
+        self.side_effect_ledger.as_ref()
+    }
+
+    pub fn capability_registry(&self) -> Option<&CapabilityRegistry> {
+        self.capability_registry.as_ref()
     }
 
     /// Returns a reference to the underlying `CheckpointStore`.
@@ -405,38 +542,71 @@ impl NativeWorkflowEngine {
         };
         let mut dag = WorkflowDag::new(workflow_id, tasks)?;
         let mut events: Vec<Value> = Vec::new();
+        let mut reconcile_decisions: Vec<(String, ReconcileDecision)> = Vec::new();
+        let mut vec_hits: Vec<String> = Vec::new();
 
         if options.resume {
             if let Some(mut saved) = self.checkpoint_store.load_async(workflow_id).await? {
-                recover_spawn_tasks(&mut dag, &saved)?;
-                let known_ids: HashSet<String> = dag.node_ids().iter().cloned().collect();
-                self.reconcile_saved_leases(
-                    workflow_id,
-                    &plan_sig,
-                    &dag,
-                    &known_ids,
-                    &replayable_tasks,
-                    &mut saved,
-                )
-                .await?;
-                CheckpointStore::validate_resume(&saved, &plan_sig, &known_ids)?;
-                for (tid, state) in &saved.states {
-                    if let Some(node) = dag.get_mut(tid) {
-                        let state = TaskState::from_str(state)?;
-                        if state != TaskState::Interrupted {
-                            node.state = state;
-                        }
-                        node.attempts = saved.attempts.get(tid).copied().unwrap_or_default();
-                        node.result = saved.results.get(tid).cloned();
-                        node.context_ref = saved.context_refs.get(tid).cloned();
-                    }
+                if !options.incremental_revision {
+                    recover_spawn_tasks(&mut dag, &saved)?;
                 }
-                events.extend(saved.events);
+                let known_ids: HashSet<String> = dag.node_ids().iter().cloned().collect();
+                reconcile_decisions = self
+                    .reconcile_saved_leases(
+                        workflow_id,
+                        &plan_sig,
+                        &dag,
+                        &known_ids,
+                        &replayable_tasks,
+                        &mut saved,
+                        options.reconcile_live,
+                        options.attach_timeout,
+                        options.incremental_revision,
+                    )
+                    .await?;
+                if !options.incremental_revision {
+                    CheckpointStore::validate_resume(&saved, &plan_sig, &known_ids)?;
+                    for (tid, state) in &saved.states {
+                        if let Some(node) = dag.get_mut(tid) {
+                            let state = TaskState::from_str(state)?;
+                            if state != TaskState::Interrupted {
+                                node.state = state;
+                            }
+                            node.attempts = saved.attempts.get(tid).copied().unwrap_or_default();
+                            node.result = saved.results.get(tid).cloned();
+                            node.context_ref = saved.context_refs.get(tid).cloned();
+                        }
+                    }
+                    events.extend(saved.events);
+                } else {
+                    // Incremental revision starts a fresh WAL epoch while selectively reusing
+                    // verified immutable VEC hits for unaffected nodes.
+                    self.checkpoint_store
+                        .start_run_async(workflow_id, &plan_sig)
+                        .await?;
+                    events.extend(saved.events);
+                }
+            } else if options.incremental_revision {
+                self.checkpoint_store
+                    .start_run_async(workflow_id, &plan_sig)
+                    .await?;
             }
         } else {
             self.checkpoint_store
                 .start_run_async(workflow_id, &plan_sig)
                 .await?;
+        }
+
+        if options.incremental_revision {
+            self.apply_vec_incremental_pass(
+                workflow_id,
+                &plan_sig,
+                &options,
+                &mut dag,
+                &mut events,
+                &mut vec_hits,
+            )
+            .await?;
         }
 
         self.graph_store.publish(dag.graph_snapshot());
@@ -452,6 +622,7 @@ impl NativeWorkflowEngine {
                 &mut events,
                 &mut join_set,
                 &replayable_tasks,
+                &mut vec_hits,
             )
             .await
         {
@@ -466,6 +637,19 @@ impl NativeWorkflowEngine {
         let attempts = dag.attempts_map();
         let results = dag.results_map();
         let context_refs = dag.context_refs_map();
+        let execution_keys: BTreeMap<String, String> = dag
+            .node_ids()
+            .iter()
+            .filter_map(|tid| {
+                dag.get(tid)
+                    .and_then(|n| n.execution_key.as_ref().map(|k| (tid.clone(), k.clone())))
+            })
+            .collect();
+        let capability_handles = self
+            .capability_registry
+            .as_ref()
+            .map(|reg| reg.list_for_tenant(&options.tenant_id))
+            .unwrap_or_default();
 
         let final_snapshot = CheckpointSnapshot {
             workflow_id: workflow_id.to_string(),
@@ -490,9 +674,12 @@ impl NativeWorkflowEngine {
             .unwrap_or(exec_elapsed);
         let latency_ms = (exec_elapsed.as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
         let submission_delay_ms = (submission_delay_ms * 1000.0).round() / 1000.0;
-        let all_terminal_ok = !states
-            .values()
-            .any(|st| matches!(st.as_str(), "failed" | "isolated_skipped" | "unschedulable"));
+        let all_terminal_ok = !states.values().any(|st| {
+            matches!(
+                st.as_str(),
+                "failed" | "isolated_skipped" | "unschedulable" | "manual_review"
+            )
+        });
         let deadline_met = options
             .deadline
             .map(|limit| all_terminal_ok && total_elapsed <= limit);
@@ -509,9 +696,118 @@ impl NativeWorkflowEngine {
             latency_ms,
             submission_delay_ms,
             deadline_met,
+            vec_hits,
+            execution_keys,
+            reconcile_decisions,
+            capability_handles,
         })
     }
 
+    /// Reconciles saved active leases of an interrupted workflow without re-running it,
+    /// persisting `AttachRunning`, `RequireManual`, `Replay`, or `FailTerminal` transitions.
+    pub async fn reconcile_workflow(
+        &self,
+        workflow_id: &str,
+        tasks: &[DagNodeSpec],
+        replayable_tasks: &HashSet<String>,
+        attach_timeout: Duration,
+    ) -> Result<ReconcileReport, String> {
+        validate_workflow_id(workflow_id)?;
+        let Some(mut saved) = self.checkpoint_store.load_async(workflow_id).await? else {
+            return Ok(ReconcileReport {
+                workflow_id: workflow_id.to_owned(),
+                reconciled: Vec::new(),
+            });
+        };
+        let mut dag = WorkflowDag::new(workflow_id, tasks.to_vec())?;
+        recover_spawn_tasks(&mut dag, &saved)?;
+        let known_ids: HashSet<String> = dag.node_ids().iter().cloned().collect();
+        let plan_sig = saved
+            .plan_signature
+            .clone()
+            .unwrap_or_else(|| compute_plan_signature(tasks).unwrap_or_default());
+        let reconciled = self
+            .reconcile_saved_leases(
+                workflow_id,
+                &plan_sig,
+                &dag,
+                &known_ids,
+                replayable_tasks,
+                &mut saved,
+                true,
+                attach_timeout,
+                false,
+            )
+            .await?;
+        self.checkpoint_store.compact_async(saved).await?;
+        Ok(ReconcileReport {
+            workflow_id: workflow_id.to_owned(),
+            reconciled,
+        })
+    }
+
+    /// Explicitly resolves a task in `manual_review` state to `waiting`, `succeeded`, or `failed`.
+    pub async fn resolve_manual_task(
+        &self,
+        workflow_id: &str,
+        task_id: &str,
+        target_state: TaskState,
+        result_override: Option<Value>,
+        side_effect_key: Option<&str>,
+    ) -> Result<CheckpointSnapshot, String> {
+        validate_workflow_id(workflow_id)?;
+        if !matches!(
+            target_state,
+            TaskState::Waiting | TaskState::Succeeded | TaskState::Failed
+        ) {
+            return Err("Manual resolution target must be waiting, succeeded, or failed".into());
+        }
+        let Some(mut saved) = self.checkpoint_store.load_async(workflow_id).await? else {
+            return Err(format!("Workflow checkpoint '{workflow_id}' not found"));
+        };
+        if saved.states.get(task_id).map(String::as_str) != Some("manual_review") {
+            return Err(format!("Task '{task_id}' is not in manual_review state"));
+        }
+        if let (Some(ledger), Some(key)) = (self.side_effect_ledger.as_ref(), side_effect_key) {
+            match target_state {
+                TaskState::Succeeded => {
+                    let digest = result_override
+                        .as_ref()
+                        .map(canonical_value_digest)
+                        .unwrap_or_else(|| "manual-committed".to_owned());
+                    ledger
+                        .resolve_manual(key, SideEffectStatus::Committed, Some(&digest))
+                        .map_err(|e| format!("Failed to resolve side-effect '{key}': {e:?}"))?;
+                }
+                TaskState::Waiting | TaskState::Failed => {
+                    ledger
+                        .resolve_manual(key, SideEffectStatus::Aborted, None)
+                        .map_err(|e| format!("Failed to abort side-effect '{key}': {e:?}"))?;
+                }
+                _ => {}
+            }
+        }
+        saved
+            .states
+            .insert(task_id.to_owned(), target_state.as_str().to_owned());
+        if let Some(res) = result_override {
+            saved.results.insert(task_id.to_owned(), res);
+        } else if target_state == TaskState::Waiting {
+            saved.results.remove(task_id);
+        }
+        saved.events.push(json!({
+            "workflow_id": workflow_id,
+            "task_id": task_id,
+            "state": target_state.as_str(),
+            "manual_resolved": true,
+            "time": now_unix_secs(),
+        }));
+        saved.updated_at = now_unix_secs();
+        self.checkpoint_store.compact_async(saved.clone()).await?;
+        Ok(saved)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn reconcile_saved_leases(
         &self,
         workflow_id: &str,
@@ -520,16 +816,21 @@ impl NativeWorkflowEngine {
         known_ids: &HashSet<String>,
         replayable_tasks: &HashSet<String>,
         saved: &mut CheckpointSnapshot,
-    ) -> Result<(), String> {
-        if saved.plan_signature.as_deref() != Some(plan_sig)
-            || saved.states.keys().any(|id| !known_ids.contains(id))
+        reconcile_live: bool,
+        attach_timeout: Duration,
+        allow_plan_change: bool,
+    ) -> Result<Vec<(String, ReconcileDecision)>, String> {
+        if !allow_plan_change
+            && (saved.plan_signature.as_deref() != Some(plan_sig)
+                || saved.states.keys().any(|id| !known_ids.contains(id)))
         {
-            return CheckpointStore::validate_resume(saved, plan_sig, known_ids).map(|_| ());
+            return CheckpointStore::validate_resume(saved, plan_sig, known_ids)
+                .map(|_| Vec::new());
         }
 
         // Decide every active lease before recording any transitions, so an
         // ambiguous live worker cannot leave a partially reconciled snapshot.
-        let mut decisions = Vec::new();
+        let mut decisions: Vec<(String, LeaseRecord, ReconcileDecision)> = Vec::new();
         for (task_id, state) in &saved.states {
             if state != "running" {
                 continue;
@@ -537,7 +838,8 @@ impl NativeWorkflowEngine {
             let lease = saved
                 .leases
                 .get(task_id)
-                .ok_or("Recovery blocked: in-flight operations require reconciliation")?;
+                .ok_or("Recovery blocked: in-flight operations require reconciliation")?
+                .clone();
             let node = dag
                 .get(task_id)
                 .ok_or_else(|| format!("Recovery blocked: no definition for task '{task_id}'"))?;
@@ -550,38 +852,140 @@ impl NativeWorkflowEngine {
                     "Recovery blocked: lease identity mismatch for '{task_id}'"
                 ));
             }
-            let decision = crate::reconciler::decide(lease, replayable_tasks.contains(task_id));
+            let decision = crate::reconciler::decide_with_ledger(
+                &lease,
+                replayable_tasks.contains(task_id) || lease.idempotent || node.spec.idempotent,
+                self.side_effect_ledger.as_deref(),
+            );
             match &decision {
-                ReconcileDecision::RequireManual { reason } => {
+                ReconcileDecision::RequireManual { reason } if !reconcile_live => {
                     return Err(format!("Recovery blocked for '{task_id}': {reason}"));
                 }
-                ReconcileDecision::AttachRunning { pid } => {
+                ReconcileDecision::AttachRunning { pid } if !reconcile_live => {
                     return Err(format!(
                         "Recovery blocked for '{task_id}': recorded worker pid {pid} remains active"
                     ));
                 }
-                _ => decisions.push((task_id.clone(), lease.attempt, decision)),
+                _ => decisions.push((task_id.clone(), lease, decision)),
             }
         }
+
+        let mut report_decisions = Vec::with_capacity(decisions.len());
         let mut batch_records = Vec::new();
         let mut batch_updates = Vec::new();
-        for (task_id, attempt, decision) in decisions {
-            let (state, failure) = match &decision {
-                ReconcileDecision::Replay { .. } => (TaskState::Waiting, None),
+        for (task_id, lease, decision) in decisions {
+            report_decisions.push((task_id.clone(), decision.clone()));
+            let mut adopted_result: Option<Value> = None;
+            let (state, failure, event_extra) = match &decision {
+                ReconcileDecision::Replay { .. } => {
+                    if let (Some(ledger), Some(se_key)) = (
+                        self.side_effect_ledger.as_ref(),
+                        lease.side_effect_key.as_deref(),
+                    ) {
+                        if let Ok(Some(rec)) = ledger.get(se_key) {
+                            if rec.status == SideEffectStatus::Committed {
+                                adopted_result = Some(json!({
+                                    "side_effect_adopted": true,
+                                    "idempotency_key": se_key,
+                                    "receipt_digest": rec.receipt_digest,
+                                }));
+                            }
+                        }
+                    }
+                    if let Some(res) = adopted_result.clone() {
+                        (TaskState::Succeeded, Some(res), json!({"adopted": true}))
+                    } else {
+                        (TaskState::Waiting, None, json!({}))
+                    }
+                }
                 ReconcileDecision::FailTerminal { reason, class } => (
                     TaskState::Failed,
                     Some(json!({"error": reason, "failure_class": class})),
+                    json!({}),
                 ),
-                _ => continue,
+                ReconcileDecision::RequireManual { reason } => (
+                    TaskState::ManualReview,
+                    Some(json!({"error": reason, "manual_review": true})),
+                    json!({"reconcile_require_manual": true}),
+                ),
+                ReconcileDecision::AttachRunning { pid } => {
+                    let pid_val = *pid;
+                    let cg_path = lease.cgroup_path.clone();
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        crate::reconciler::attach_running(pid_val, cg_path.as_deref(), attach_timeout)
+                    })
+                    .await
+                    .map_err(|e| format!("Attach join error for pid {pid_val}: {e}"))?;
+
+                    match outcome {
+                        AttachOutcome::ExitedClean { oom_killed } => {
+                            let committed = self
+                                .side_effect_ledger
+                                .as_ref()
+                                .zip(lease.side_effect_key.as_deref())
+                                .and_then(|(l, k)| l.get(k).ok().flatten())
+                                .filter(|r| r.status == SideEffectStatus::Committed);
+                            if let Some(rec) = committed {
+                                let res = json!({
+                                    "attach_running_adopted": true,
+                                    "pid": pid_val,
+                                    "receipt_digest": rec.receipt_digest,
+                                });
+                                (
+                                    TaskState::Succeeded,
+                                    Some(res),
+                                    json!({"reconcile_attach_running": true, "pid": pid_val, "adopted": true}),
+                                )
+                            } else if oom_killed {
+                                (
+                                    TaskState::Failed,
+                                    Some(json!({"error": "attached worker OOM killed", "failure_class": FailureClass::OomKilled})),
+                                    json!({"reconcile_attach_running": true, "pid": pid_val, "oom_killed": true}),
+                                )
+                            } else if let Some(se_key) = lease.side_effect_key.as_deref() {
+                                if let Some(ledger) = self.side_effect_ledger.as_ref() {
+                                    let _ = ledger.mark_uncertain(se_key);
+                                }
+                                (
+                                    TaskState::ManualReview,
+                                    Some(json!({"error": "attached worker exited without side-effect commit", "manual_review": true})),
+                                    json!({"reconcile_attach_running": true, "reconcile_require_manual": true, "pid": pid_val}),
+                                )
+                            } else if lease.idempotent || replayable_tasks.contains(&task_id) {
+                                (
+                                    TaskState::Waiting,
+                                    None,
+                                    json!({"reconcile_attach_running": true, "pid": pid_val, "replay": true}),
+                                )
+                            } else {
+                                (
+                                    TaskState::Failed,
+                                    Some(json!({"error": "attached worker exited without confirmed commit", "failure_class": FailureClass::Unknown})),
+                                    json!({"reconcile_attach_running": true, "pid": pid_val}),
+                                )
+                            }
+                        }
+                        AttachOutcome::TimedOut | AttachOutcome::WaitFailed(_) => (
+                            TaskState::ManualReview,
+                            Some(json!({"error": format!("attached worker pid {pid_val} did not settle before timeout"), "manual_review": true})),
+                            json!({"reconcile_attach_running": true, "reconcile_require_manual": true, "pid": pid_val}),
+                        ),
+                    }
+                }
             };
-            let event = json!({
+            let mut event = json!({
                 "workflow_id": workflow_id,
                 "task_id": task_id,
-                "attempt": attempt,
+                "attempt": lease.attempt,
                 "state": state.as_str(),
                 "reconciliation": decision,
                 "time": now_unix_secs(),
             });
+            if let (Some(ev_map), Some(extra_map)) = (event.as_object_mut(), event_extra.as_object()) {
+                for (k, v) in extra_map {
+                    ev_map.insert(k.clone(), v.clone());
+                }
+            }
             batch_records.push(crate::checkpoint::transition_record(
                 workflow_id,
                 Some(plan_sig),
@@ -611,6 +1015,163 @@ impl NativeWorkflowEngine {
                 saved.events.push(event);
             }
         }
+        Ok(report_decisions)
+    }
+
+    fn compute_node_execution_key(
+        dag: &WorkflowDag,
+        spec: &DagNodeSpec,
+        options: &WorkflowRunOptions,
+        verifier_version: &str,
+    ) -> ExecutionKey {
+        let tenant_id = spec
+            .tenant_id
+            .as_deref()
+            .unwrap_or(&options.tenant_id)
+            .to_owned();
+        let epoch = spec.epoch.unwrap_or(options.epoch);
+        let mut versions = spec.versions.clone().unwrap_or_default();
+        if versions.verifier_version == "v1" && verifier_version != "v1" {
+            versions.verifier_version = verifier_version.to_owned();
+        }
+        let mut dep_roots = Vec::with_capacity(spec.depends_on.len());
+        let mut sorted_deps = spec.depends_on.clone();
+        sorted_deps.sort();
+        for dep_id in sorted_deps {
+            if let Some(dep_node) = dag.get(&dep_id) {
+                let res_digest = dep_node
+                    .result
+                    .as_ref()
+                    .map(canonical_value_digest)
+                    .unwrap_or_else(|| "none".to_owned());
+                let ctx = dep_node.context_ref.as_deref().unwrap_or("");
+                dep_roots.push((dep_id, res_digest, ctx.to_owned()));
+            }
+        }
+        let context_root = sha256_hex(
+            serde_json::to_string(&dep_roots)
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+        let input_digest = sha256_hex(
+            serde_json::to_string(&json!({
+                "query_type": spec.query_type,
+                "query_data": spec.query_data,
+            }))
+            .unwrap_or_default()
+            .as_bytes(),
+        );
+        ExecutionKey {
+            tenant_id,
+            epoch,
+            node_id: spec.id.clone(),
+            contract_digest: canonical_node_spec_digest(spec),
+            context_root,
+            input_digest,
+            versions,
+        }
+    }
+
+    async fn apply_vec_incremental_pass(
+        &self,
+        workflow_id: &str,
+        plan_sig: &str,
+        options: &WorkflowRunOptions,
+        dag: &mut WorkflowDag,
+        events: &mut Vec<Value>,
+        vec_hits: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let Some(vec_store) = self.vec_store.as_ref() else {
+            return Ok(());
+        };
+        let verifier_ver = self
+            .verifier
+            .as_ref()
+            .map(|v| v.version())
+            .unwrap_or("v1");
+        let topo = dag.topological_order();
+        let mut hit_records = Vec::new();
+        for tid in topo {
+            let Some(node) = dag.get(&tid) else { continue };
+            if node.state != TaskState::Waiting || !node.spec.cacheable {
+                continue;
+            }
+            let all_deps_succeeded = node.spec.depends_on.iter().all(|dep| {
+                dag.get(dep)
+                    .is_some_and(|d| d.state == TaskState::Succeeded)
+            });
+            if !all_deps_succeeded {
+                continue;
+            }
+            let spec = node.spec.clone();
+            let key = Self::compute_node_execution_key(dag, &spec, options, verifier_ver);
+            let cache_key = key.content_hash();
+            let lookup = vec_store
+                .lookup_verified(&key, options.min_valid_epoch, &key.versions.verifier_version)
+                .map_err(|e| format!("VEC lookup failed for '{tid}': {e:?}"))?;
+            let Some(record) = lookup else { continue };
+
+            let revalidated = vec_store
+                .revalidate_with(&record, |rec| {
+                    validate_contract(&rec.output, spec.contract.as_ref())?;
+                    if let Some(verifier) = self.verifier.as_ref() {
+                        verifier.verify(&spec, &rec.output)
+                    } else {
+                        Ok(rec.verifier_receipt.clone())
+                    }
+                })
+                .map_err(|e| format!("VEC revalidation error for '{tid}': {e:?}"))?;
+            if !revalidated {
+                continue;
+            }
+
+            let mut restored_ctx_ref = record.context_ref.clone();
+            if let Some(hook) = self.context_hook.as_ref() {
+                let mut authorized = dag.downstream_agents_for(&tid);
+                authorized.sort();
+                authorized.dedup();
+                if let Ok(cid) = hook.put(spec.agent_name(), &record.output, &authorized) {
+                    restored_ctx_ref = Some(cid);
+                }
+            }
+            if let Some(mut_node) = dag.get_mut(&tid) {
+                mut_node.state = TaskState::Succeeded;
+                mut_node.result = Some(record.output.clone());
+                mut_node.context_ref = restored_ctx_ref.clone();
+                mut_node.execution_key = Some(cache_key.clone());
+                mut_node.vec_hit = true;
+            }
+            vec_hits.push(tid.clone());
+            let ev = json!({
+                "workflow_id": workflow_id,
+                "task_id": tid,
+                "agent": spec.agent_name(),
+                "state": "succeeded",
+                "vec_hit": true,
+                "execution_key": cache_key,
+                "cached_epoch": record.epoch,
+                "context_ref": restored_ctx_ref,
+                "time": now_unix_secs(),
+            });
+            events.push(ev.clone());
+            hit_records.push(transition_record(
+                workflow_id,
+                Some(plan_sig),
+                &tid,
+                TaskState::Succeeded,
+                Some(&record.output),
+                restored_ctx_ref.as_deref(),
+                &ev,
+                &[],
+                &[],
+                None,
+            ));
+        }
+        if !hit_records.is_empty() {
+            self.checkpoint_store
+                .append_batch_async(workflow_id, hit_records)
+                .await?;
+        }
         Ok(())
     }
 
@@ -625,6 +1186,7 @@ impl NativeWorkflowEngine {
         events: &mut Vec<Value>,
         join_set: &mut InFlightTasks,
         replayable_tasks: &HashSet<String>,
+        vec_hits: &mut Vec<String>,
     ) -> Result<(), String> {
         let mut blocked_since: Option<Instant> = None;
         let mut retry_deadlines = restore_retry_deadlines(dag, events);
@@ -840,6 +1402,8 @@ impl NativeWorkflowEngine {
                 }
                 self.flush_dispatch_batch(
                     workflow_id,
+                    plan_sig,
+                    options,
                     batch,
                     join_set,
                     executor,
@@ -909,9 +1473,10 @@ impl NativeWorkflowEngine {
                     if let Some(joined) = joined {
                         blocked_since = None;
                         self.flush_completions(joined, join_set, CompletionState {
-                            workflow_id, plan_sig, dag, events,
+                            workflow_id, plan_sig, options, dag, events,
                             retry_deadlines: &mut retry_deadlines,
                             frontier: &mut frontier,
+                            vec_hits,
                         }).await?;
                     }
                     continue;
@@ -936,6 +1501,8 @@ impl NativeWorkflowEngine {
                     )?;
                     self.flush_dispatch_batch(
                         workflow_id,
+                        plan_sig,
+                        options,
                         batch,
                         join_set,
                         executor,
@@ -1051,14 +1618,48 @@ impl NativeWorkflowEngine {
             return Ok(false);
         }
 
+        let verifier_ver = self
+            .verifier
+            .as_ref()
+            .map(|v| v.version())
+            .unwrap_or("v1");
+        let exec_key = Self::compute_node_execution_key(dag, &spec, options, verifier_ver);
+        let exec_key_hash = exec_key.content_hash();
+        let tenant_id = exec_key.tenant_id.clone();
+        let epoch = exec_key.epoch;
+        let cap_id = format!("{workflow_id}:{chosen_id}:{attempt_no}");
+        let mut memfd_ids = Vec::new();
+        for dep_id in &spec.depends_on {
+            if let Some(cref) = dag.get(dep_id).and_then(|d| d.context_ref.as_ref()) {
+                memfd_ids.push(cref.clone());
+            }
+        }
+        if let Some(reg) = self.capability_registry.as_ref() {
+            reg.issue(
+                &cap_id,
+                &tenant_id,
+                epoch,
+                &agent_name,
+                None,
+                None,
+                memfd_ids,
+                None,
+            );
+        }
+
         if let Some(node) = dag.get_mut(chosen_id) {
             node.state = TaskState::Running;
+            node.execution_key = Some(exec_key_hash);
+            node.capability_id = Some(cap_id.clone());
         }
 
         let running_ev = json!({
             "workflow_id": workflow_id,
             "task_id": chosen_id,
             "agent": agent_name,
+            "tenant_id": tenant_id,
+            "epoch": epoch,
+            "capability_id": cap_id,
             "attempt": attempt_no,
             "state": "running",
             "cgroup_mode": "admission_only",
@@ -1081,7 +1682,11 @@ impl NativeWorkflowEngine {
             }
             .unwrap_or(Duration::from_secs(300))
             .as_secs_f64(),
-            idempotent: replayable,
+            idempotent: replayable || spec.idempotent,
+            tenant_id,
+            epoch,
+            side_effect_key: spec.side_effect_key.clone(),
+            capability_id: Some(cap_id),
         };
         batch.records.push(transition_record(
             workflow_id,
@@ -1100,13 +1705,18 @@ impl NativeWorkflowEngine {
             upstream_views,
             attempt_no,
             release_guard,
+            lease,
+            execution_key: exec_key,
         });
         Ok(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn flush_dispatch_batch(
         &self,
         workflow_id: &str,
+        plan_sig: &str,
+        options: &WorkflowRunOptions,
         batch: DispatchBatch,
         join_set: &mut InFlightTasks,
         executor: &Arc<dyn WorkflowTaskExecutor>,
@@ -1143,9 +1753,20 @@ impl NativeWorkflowEngine {
                 upstream_views,
                 attempt_no,
                 release_guard,
+                lease,
+                execution_key,
             } = task;
             let task_id = spec.id.clone();
             let exec = Arc::clone(executor);
+            let binder = LeaseBinder {
+                checkpoint_store: self.checkpoint_store.clone(),
+                capability_registry: self.capability_registry.clone(),
+                workflow_id: workflow_id.to_owned(),
+                plan_sig: plan_sig.to_owned(),
+                base_lease: lease,
+            };
+            exec.bind_lease(workflow_id, &task_id, binder);
+
             let guard_for_task = if delegates {
                 // A nested syscall owns its reservation until process cleanup is confirmed.
                 drop(release_guard);
@@ -1153,12 +1774,100 @@ impl NativeWorkflowEngine {
             } else {
                 Some(release_guard)
             };
+            let vec_store = self.vec_store.clone();
+            let side_effect_ledger = self.side_effect_ledger.clone();
+            let verifier = self.verifier.clone();
+            let capability_registry = self.capability_registry.clone();
+            let cap_id = dag
+                .get(&task_id)
+                .and_then(|n| n.capability_id.clone());
+            let wf_id = workflow_id.to_owned();
+            let incremental = options.incremental_revision;
+            let min_valid_epoch = options.min_valid_epoch;
 
             join_set.spawn(task_id, attempt_no, async move {
                 let _held = guard_for_task;
+                if let (Some(reg), Some(cid)) = (capability_registry.as_ref(), cap_id.as_deref()) {
+                    if !reg.is_active(cid) {
+                        return Err("Capability revoked before execution".to_owned());
+                    }
+                }
+                // Runtime VEC early-cutoff check if upstream produced identical context_root.
+                if incremental && spec.cacheable {
+                    if let Some(vs) = vec_store.as_ref() {
+                        if let Ok(Some(rec)) = vs.lookup_verified(
+                            &execution_key,
+                            min_valid_epoch,
+                            &execution_key.versions.verifier_version,
+                        ) {
+                            let ok = vs
+                                .revalidate_with(&rec, |r| {
+                                    validate_contract(&r.output, spec.contract.as_ref())?;
+                                    if let Some(v) = verifier.as_ref() {
+                                        v.verify(&spec, &r.output)
+                                    } else {
+                                        Ok(r.verifier_receipt.clone())
+                                    }
+                                })
+                                .unwrap_or(false);
+                            if ok {
+                                return Ok(json!({
+                                    "__aios_vec_runtime_hit": true,
+                                    "output": rec.output,
+                                }));
+                            }
+                        }
+                    }
+                }
+
+                // At-most-once side-effect preparation before executing external work.
+                let se_key = spec.side_effect_key.clone();
+                if let (Some(ledger), Some(key)) = (side_effect_ledger.as_ref(), se_key.as_deref()) {
+                    match ledger
+                        .prepare(
+                            key,
+                            &execution_key.tenant_id,
+                            &wf_id,
+                            &spec.id,
+                            execution_key.epoch,
+                            "workflow_task",
+                        )
+                        .map_err(|e| format!("Side-effect prepare failed: {e:?}"))?
+                    {
+                        PrepareOutcome::Proceed => {}
+                        PrepareOutcome::AlreadyCommitted(rec) => {
+                            return Ok(json!({
+                                "side_effect_adopted": true,
+                                "idempotency_key": key,
+                                "receipt_digest": rec.receipt_digest,
+                            }));
+                        }
+                        PrepareOutcome::RequireManual(rec) => {
+                            return Err(format!(
+                                "__AIOS_MANUAL_REVIEW__:side-effect '{key}' status is {:?}",
+                                rec.status
+                            ));
+                        }
+                    }
+                }
+
                 let contract = spec.contract.clone();
-                let val = exec.execute(spec, upstream_views, attempt_no).await?;
+                let val = exec.execute(spec.clone(), upstream_views, attempt_no).await?;
+                if let (Some(reg), Some(cid)) = (capability_registry.as_ref(), cap_id.as_deref()) {
+                    if !reg.is_active(cid) {
+                        return Err("Capability revoked during execution".to_owned());
+                    }
+                }
                 validate_contract(&val, contract.as_ref())?;
+                if let Some(v) = verifier.as_ref() {
+                    let _receipt = v.verify(&spec, &val)?;
+                }
+                if let (Some(ledger), Some(key)) = (side_effect_ledger.as_ref(), se_key.as_deref()) {
+                    let digest = canonical_value_digest(&val);
+                    ledger
+                        .commit(key, &digest)
+                        .map_err(|e| format!("Side-effect commit failed: {e:?}"))?;
+                }
                 Ok(val)
             });
         }
@@ -1243,6 +1952,40 @@ impl NativeWorkflowEngine {
         let agent_name = spec.agent_name().to_string();
 
         match outcome.result {
+            Err(task_error) if task_error.starts_with("__AIOS_MANUAL_REVIEW__:") => {
+                let reason = task_error
+                    .trim_start_matches("__AIOS_MANUAL_REVIEW__:")
+                    .to_owned();
+                let err_val = json!({ "error": reason, "manual_review": true });
+                if let Some(node) = dag.get_mut(&task_id) {
+                    node.state = TaskState::ManualReview;
+                    node.result = Some(err_val.clone());
+                }
+                let ev = json!({
+                    "workflow_id": workflow_id,
+                    "task_id": task_id,
+                    "agent": agent_name,
+                    "attempt": attempt_no,
+                    "state": "manual_review",
+                    "error": reason,
+                    "time": now_unix_secs(),
+                });
+                events.push(ev.clone());
+                Ok(durable.then(|| {
+                    transition_record(
+                        workflow_id,
+                        Some(plan_sig),
+                        &task_id,
+                        TaskState::ManualReview,
+                        Some(&err_val),
+                        None,
+                        &ev,
+                        &[],
+                        &[],
+                        None,
+                    )
+                }))
+            }
             Err(task_error) => {
                 if !outcome.join_failed && attempt_no <= spec.max_retries {
                     let backoff = retry_delay(attempt_no);
@@ -1310,10 +2053,27 @@ impl NativeWorkflowEngine {
                     }))
                 }
             }
-            Ok(output_value) => {
+            Ok(raw_output) => {
+                let (output_value, is_runtime_vec_hit) = if raw_output
+                    .get("__aios_vec_runtime_hit")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                {
+                    (
+                        raw_output.get("output").cloned().unwrap_or(Value::Null),
+                        true,
+                    )
+                } else {
+                    (raw_output, false)
+                };
+
                 if let Some(node) = dag.get_mut(&task_id) {
                     node.state = TaskState::Succeeded;
                     node.result = Some(output_value.clone());
+                    if is_runtime_vec_hit {
+                        node.vec_hit = true;
+                        state.vec_hits.push(task_id.clone());
+                    }
                 }
 
                 let spawn_list = extract_spawn_list(&output_value, &spec)?;
@@ -1333,6 +2093,44 @@ impl NativeWorkflowEngine {
                         node.context_ref = Some(cid.clone());
                     }
                     ctx_ref = Some(cid);
+                }
+
+                if !is_runtime_vec_hit && spec.cacheable && spawn_list.is_empty() {
+                    if let Some(vec_store) = self.vec_store.as_ref() {
+                        let verifier_ver = self
+                            .verifier
+                            .as_ref()
+                            .map(|v| v.version())
+                            .unwrap_or("v1");
+                        let key = Self::compute_node_execution_key(
+                            dag,
+                            &spec,
+                            state.options,
+                            verifier_ver,
+                        );
+                        let record = VecCommitRecord {
+                            cache_key: key.content_hash(),
+                            tenant_id: key.tenant_id.clone(),
+                            epoch: key.epoch,
+                            node_id: key.node_id.clone(),
+                            contract_digest: key.contract_digest.clone(),
+                            context_root: key.context_root.clone(),
+                            versions: key.versions.clone(),
+                            output_digest: canonical_value_digest(&output_value),
+                            output: output_value.clone(),
+                            context_ref: ctx_ref.clone(),
+                            verifier_receipt: format!(
+                                "{}:{}",
+                                key.versions.verifier_version,
+                                canonical_value_digest(&output_value)
+                            ),
+                            side_effect_key: spec.side_effect_key.clone(),
+                            committed_at: now_unix_secs(),
+                        };
+                        vec_store
+                            .commit_immutable(&record)
+                            .map_err(|e| format!("VEC commit failed for '{task_id}': {e:?}"))?;
+                    }
                 }
 
                 let spawned_ids = dag.spawn_batch(&task_id, spawn_list.clone())?;
@@ -1484,6 +2282,8 @@ struct PendingDispatch {
     upstream_views: BTreeMap<String, Value>,
     attempt_no: u32,
     release_guard: DrfReleaseGuard,
+    lease: LeaseRecord,
+    execution_key: ExecutionKey,
 }
 
 #[derive(Default)]
@@ -1552,10 +2352,12 @@ impl InFlightTasks {
 struct CompletionState<'a> {
     workflow_id: &'a str,
     plan_sig: &'a str,
+    options: &'a WorkflowRunOptions,
     dag: &'a mut WorkflowDag,
     events: &'a mut Vec<Value>,
     retry_deadlines: &'a mut HashMap<String, Instant>,
     frontier: &'a mut Option<Frontier>,
+    vec_hits: &'a mut Vec<String>,
 }
 
 struct TaskOutcome {

@@ -6,6 +6,7 @@
 //! `aios-memory`, `aios-model-service`, `aios-web`, `aios-py`).
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{ProtocolError, ResourceLimits};
 
@@ -279,6 +280,10 @@ pub struct SandboxReport {
     pub namespaces_applied: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespaces_degradation: Option<String>,
+    #[serde(default)]
+    pub seccomp_enforced: bool,
+    #[serde(default)]
+    pub caps_dropped: bool,
 }
 
 /// Kernel OOM event extracted from `memory.events`.
@@ -336,6 +341,161 @@ pub struct LeaseRecord {
     pub started_at: f64,
     pub ttl_secs: f64,
     pub idempotent: bool,
+    #[serde(default)]
+    pub tenant_id: String,
+    #[serde(default)]
+    pub epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_effect_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_id: Option<String>,
+}
+
+/// Version triplet bound to every verifiable execution node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionVersions {
+    #[serde(default = "default_version")]
+    pub model_version: String,
+    #[serde(default = "default_version")]
+    pub tool_version: String,
+    #[serde(default = "default_version")]
+    pub verifier_version: String,
+}
+
+fn default_version() -> String {
+    "v1".to_owned()
+}
+
+impl Default for ExecutionVersions {
+    fn default() -> Self {
+        Self {
+            model_version: default_version(),
+            tool_version: default_version(),
+            verifier_version: default_version(),
+        }
+    }
+}
+
+/// Canonical execution key binding tenant, epoch, node, contract, context, input, and versions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionKey {
+    pub tenant_id: String,
+    pub epoch: u64,
+    pub node_id: String,
+    pub contract_digest: String,
+    pub context_root: String,
+    pub input_digest: String,
+    #[serde(default)]
+    pub versions: ExecutionVersions,
+}
+
+impl ExecutionKey {
+    /// Returns a length-prefixed SHA-256 hex digest covering every bound field.
+    #[must_use]
+    pub fn canonical_hash(&self) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(self.epoch.to_be_bytes());
+        let mut push_str = |s: &str| {
+            hasher.update((s.len() as u64).to_be_bytes());
+            hasher.update(s.as_bytes());
+        };
+        push_str(&self.tenant_id);
+        push_str(&self.node_id);
+        push_str(&self.contract_digest);
+        push_str(&self.context_root);
+        push_str(&self.input_digest);
+        push_str(&self.versions.model_version);
+        push_str(&self.versions.tool_version);
+        push_str(&self.versions.verifier_version);
+        format!("{:x}", hasher.finalize())
+    }
+
+    /// Returns a content-addressed cache key covering tenant, node, contract,
+    /// context root, input, and versions, independent of epoch so unaffected
+    /// nodes can be reused across requirement revisions while checking `min_epoch`.
+    #[must_use]
+    pub fn content_hash(&self) -> String {
+        let mut hasher = Sha256::new();
+        let mut push_str = |s: &str| {
+            hasher.update((s.len() as u64).to_be_bytes());
+            hasher.update(s.as_bytes());
+        };
+        push_str(&self.tenant_id);
+        push_str(&self.node_id);
+        push_str(&self.contract_digest);
+        push_str(&self.context_root);
+        push_str(&self.input_digest);
+        push_str(&self.versions.model_version);
+        push_str(&self.versions.tool_version);
+        push_str(&self.versions.verifier_version);
+        format!("{:x}", hasher.finalize())
+    }
+}
+
+/// Revocable OS/IPC/Context capability handle bound to an execution node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CapabilityHandle {
+    pub handle_id: String,
+    pub tenant_id: String,
+    pub epoch: u64,
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub memfd_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipc_token_id: Option<String>,
+    #[serde(default)]
+    pub revoked: bool,
+    pub created_at: f64,
+}
+
+/// Lifecycle state of an at-most-once external side-effect ledger record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SideEffectStatus {
+    Prepared,
+    Committed,
+    Aborted,
+    Uncertain,
+}
+
+/// Durable ledger record guaranteeing at-most-once external side effects across crashes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SideEffectRecord {
+    pub idempotency_key: String,
+    pub tenant_id: String,
+    pub workflow_id: String,
+    pub node_id: String,
+    pub epoch: u64,
+    pub effect_kind: String,
+    pub status: SideEffectStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_digest: Option<String>,
+    pub updated_at: f64,
+}
+
+/// Immutable committed result record stored in the Verifiable Execution Cache (VEC).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VecCommitRecord {
+    pub cache_key: String,
+    pub tenant_id: String,
+    pub epoch: u64,
+    pub node_id: String,
+    pub contract_digest: String,
+    pub context_root: String,
+    #[serde(default)]
+    pub versions: ExecutionVersions,
+    pub output: serde_json::Value,
+    pub output_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_ref: Option<String>,
+    pub verifier_receipt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_effect_key: Option<String>,
+    pub committed_at: f64,
 }
 
 /// Per-task crash reconciliation verdict.
@@ -511,5 +671,92 @@ mod tests {
         let decoded: HarmonyFeedbackTick =
             serde_json::from_str(&encoded).expect("deserialize tick");
         assert_eq!(decoded, tick);
+    }
+
+    #[test]
+    fn execution_key_hash_binds_every_field_and_lease_is_backward_compatible() {
+        let base = ExecutionKey {
+            tenant_id: "tenant_a".to_owned(),
+            epoch: 1,
+            node_id: "extract".to_owned(),
+            contract_digest: "c1".to_owned(),
+            context_root: "r1".to_owned(),
+            input_digest: "i1".to_owned(),
+            versions: ExecutionVersions::default(),
+        };
+        let base_hash = base.canonical_hash();
+        assert_eq!(base_hash.len(), 64);
+
+        let variants = [
+            ExecutionKey {
+                tenant_id: "tenant_b".to_owned(),
+                ..base.clone()
+            },
+            ExecutionKey {
+                epoch: 2,
+                ..base.clone()
+            },
+            ExecutionKey {
+                node_id: "review".to_owned(),
+                ..base.clone()
+            },
+            ExecutionKey {
+                contract_digest: "c2".to_owned(),
+                ..base.clone()
+            },
+            ExecutionKey {
+                context_root: "r2".to_owned(),
+                ..base.clone()
+            },
+            ExecutionKey {
+                input_digest: "i2".to_owned(),
+                ..base.clone()
+            },
+            ExecutionKey {
+                versions: ExecutionVersions {
+                    model_version: "step-5-v2".to_owned(),
+                    ..ExecutionVersions::default()
+                },
+                ..base.clone()
+            },
+            ExecutionKey {
+                versions: ExecutionVersions {
+                    tool_version: "v2".to_owned(),
+                    ..ExecutionVersions::default()
+                },
+                ..base.clone()
+            },
+            ExecutionKey {
+                versions: ExecutionVersions {
+                    verifier_version: "v2".to_owned(),
+                    ..ExecutionVersions::default()
+                },
+                ..base.clone()
+            },
+        ];
+        for (idx, variant) in variants.iter().enumerate() {
+            assert_ne!(
+                variant.canonical_hash(),
+                base_hash,
+                "variant {idx} collided with base ExecutionKey hash"
+            );
+        }
+
+        // Legacy LeaseRecord JSON without tenant_id, epoch, side_effect_key, or capability_id.
+        let legacy_json = r#"{
+            "lease_id":"wf:t:1",
+            "workflow_id":"wf",
+            "task_id":"t",
+            "agent":"a",
+            "attempt":1,
+            "started_at":100.0,
+            "ttl_secs":30.0,
+            "idempotent":true
+        }"#;
+        let lease: LeaseRecord = serde_json::from_str(legacy_json).expect("legacy lease");
+        assert_eq!(lease.tenant_id, "");
+        assert_eq!(lease.epoch, 0);
+        assert_eq!(lease.side_effect_key, None);
+        assert_eq!(lease.capability_id, None);
     }
 }

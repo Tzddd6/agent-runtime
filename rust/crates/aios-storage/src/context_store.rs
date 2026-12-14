@@ -230,9 +230,29 @@ fn compress_if_useful(raw: &[u8], threshold: usize) -> Result<Option<Vec<u8>>> {
 // Both publication paths use the same transaction, file durability and
 // rollback logic. Callers retain ownership until publication succeeds.
 struct Publication<'a> {
+    tenant_id: &'a str,
+    epoch: u64,
     raw: &'a [u8],
     digest: &'a str,
     compressed: Option<&'a [u8]>,
+}
+
+fn normalized_tenant(tenant_id: &str) -> &str {
+    let trimmed = tenant_id.trim();
+    if trimmed.is_empty() {
+        "default"
+    } else {
+        trimmed
+    }
+}
+
+fn scoped_context_id(tenant_id: &str, digest: &str) -> String {
+    let tenant = normalized_tenant(tenant_id);
+    if tenant == "default" {
+        format!("ctx_{digest}")
+    } else {
+        format!("ctx_{}", sha256_hex(format!("{tenant}\0{digest}").as_bytes()))
+    }
 }
 
 pub struct ContextStore {
@@ -432,26 +452,47 @@ impl ContextStore {
         tags: &[String],
         hook: Writer<'_>,
     ) -> Result<String> {
+        self.put_scoped("default", 0, owner, raw, authorized, tags, hook)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_scoped(
+        &mut self,
+        tenant_id: &str,
+        epoch: u64,
+        owner: &str,
+        raw: Vec<u8>,
+        authorized: &[String],
+        tags: &[String],
+        hook: Writer<'_>,
+    ) -> Result<String> {
         if raw.len() > LIMIT {
             return Err(Error::Invalid("Context object exceeds limit".into()));
         }
+        let tenant = normalized_tenant(tenant_id);
         let digest = sha256_hex(&raw);
-        let compressed = if self.records.contains_key(&format!("ctx_{digest}")) {
+        let id = scoped_context_id(tenant, &digest);
+        let compressed = if self.records.contains_key(&id) {
             None
         } else {
             compress_if_useful(&raw, self.gzip_threshold)?
         };
-        self.put_prepared(
+        let returned = self.publish(
             owner,
-            PreparedContext {
-                raw,
-                digest,
-                compressed,
+            Publication {
+                tenant_id: tenant,
+                epoch,
+                raw: &raw,
+                digest: &digest,
+                compressed: compressed.as_deref(),
             },
             authorized,
             tags,
             hook,
-        )
+        )?;
+        self.cache
+            .insert(&returned, Arc::new(Bytes::from(raw)), self.capacity);
+        Ok(returned)
     }
 
     /// Publish immutable bytes without first allocating a full heap payload.
@@ -465,11 +506,27 @@ impl ContextStore {
         tags: &[String],
         hook: Writer<'_>,
     ) -> Result<String> {
+        self.put_shared_scoped("default", 0, owner, raw, authorized, tags, hook)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_shared_scoped(
+        &mut self,
+        tenant_id: &str,
+        epoch: u64,
+        owner: &str,
+        raw: &[u8],
+        authorized: &[String],
+        tags: &[String],
+        hook: Writer<'_>,
+    ) -> Result<String> {
+        let tenant = normalized_tenant(tenant_id);
         if raw.len() > LIMIT {
             return Err(Error::Invalid("Context object exceeds limit".into()));
         }
         if self.capacity == 0 || raw.len() < MIN_STAGED_BYTES || !self.cache.can_stage() {
-            return self.put(owner, raw.to_vec(), authorized, tags, hook);
+            return self.put_scoped(tenant, epoch, owner, raw.to_vec(), authorized, tags, hook);
         }
         let arena = match SharedArena::stage(owner, raw) {
             Ok(arena) => arena,
@@ -488,11 +545,12 @@ impl ContextStore {
                     )
                 ) =>
             {
-                return self.put(owner, raw.to_vec(), authorized, tags, hook)
+                return self.put_scoped(tenant, epoch, owner, raw.to_vec(), authorized, tags, hook)
             }
             Err(e) => return Err(e.into()),
         };
-        let existing = self.records.get(&arena.handle().ctx_id);
+        let scoped_id = scoped_context_id(tenant, &arena.handle().sha256);
+        let existing = self.records.get(&scoped_id);
         // A dedup hit from a different holder must not replace the canonical
         // owner's identity in a transferred handle.
         let retain = existing.is_none_or(|record| record.metadata["owner_agent"] == owner);
@@ -504,6 +562,8 @@ impl ContextStore {
         let id = self.publish(
             owner,
             Publication {
+                tenant_id: tenant,
+                epoch,
                 raw: arena.as_bytes(),
                 digest: &arena.handle().sha256,
                 compressed: compressed.as_deref(),
@@ -534,6 +594,8 @@ impl ContextStore {
         let id = self.publish(
             owner,
             Publication {
+                tenant_id: "default",
+                epoch: 0,
                 raw: &payload.raw,
                 digest: &payload.digest,
                 compressed: payload.compressed.as_deref(),
@@ -556,21 +618,39 @@ impl ContextStore {
         mut hook: Writer<'_>,
     ) -> Result<String> {
         let Publication {
+            tenant_id,
+            epoch,
             raw,
             digest,
             compressed,
         } = payload;
+        let tenant = normalized_tenant(tenant_id);
         let raw_len = raw.len() as u64;
-        let id = format!("ctx_{digest}");
+        let id = scoped_context_id(tenant, digest);
         if let Some(record) = self.records.get(&id) {
+            let record_tenant = normalized_tenant(
+                record.metadata["tenant_id"]
+                    .as_str()
+                    .unwrap_or("default"),
+            );
+            if record_tenant != tenant {
+                return Err(Error::Denied(format!(
+                    "Context tenant isolation blocked tenant '{tenant}' from '{id}'"
+                )));
+            }
             // A caller-provided writer must still observe each operation.
             let unchanged = hook.is_none()
                 && crate::optimization_enabled("B3")
+                && record.metadata["revoked"] != true
+                && record.metadata["epoch"].as_u64().unwrap_or(0) == epoch
                 && record.holders.contains(owner)
                 && record.acl.contains(owner)
                 && authorized.iter().all(|reader| record.acl.contains(reader));
             if !unchanged {
                 let mut next = record.clone();
+                next.metadata["tenant_id"] = json!(tenant);
+                next.metadata["epoch"] = json!(epoch.max(next.metadata["epoch"].as_u64().unwrap_or(0)));
+                next.metadata["revoked"] = json!(false);
                 next.acl.insert(owner.into());
                 next.acl.extend(authorized.iter().cloned());
                 next.holders.insert(owner.into());
@@ -621,7 +701,8 @@ impl ContextStore {
                 .unwrap_or_default()
                 .as_secs_f64();
             let record = Record {
-                metadata: json!({"ctx_id":id,"sha256":digest,"owner_agent":owner,"holders":[owner],
+                metadata: json!({"ctx_id":id,"sha256":digest,"tenant_id":tenant,"epoch":epoch,"revoked":false,
+                    "owner_agent":owner,"holders":[owner],
                     "raw_bytes":raw_len,"stored_bytes":stored_bytes,"compressed":compressed.is_some(),
                     "file_path":path,"tags":tags,"created_at":timestamp}),
                 acl: authorized
@@ -652,6 +733,11 @@ impl ContextStore {
 
     fn entitled_record(&self, id: &str, reader: &str) -> Result<&Record> {
         let record = self.record(id)?;
+        if record.metadata["revoked"] == true {
+            return Err(Error::Denied(format!(
+                "Context '{id}' was revoked and can no longer be read"
+            )));
+        }
         if !record.acl.contains(reader) {
             return Err(Error::Denied(format!(
                 "Context ACL isolation blocked agent '{reader}' from reading '{id}'"
@@ -660,8 +746,51 @@ impl ContextStore {
         Ok(record)
     }
 
+    fn entitled_record_scoped(
+        &self,
+        tenant_id: &str,
+        min_epoch: u64,
+        id: &str,
+        reader: &str,
+    ) -> Result<&Record> {
+        let record = self.entitled_record(id, reader)?;
+        let expected = normalized_tenant(tenant_id);
+        let actual = normalized_tenant(
+            record.metadata["tenant_id"]
+                .as_str()
+                .unwrap_or("default"),
+        );
+        if actual != expected {
+            return Err(Error::Denied(format!(
+                "Context tenant isolation blocked tenant '{expected}' from reading '{id}'"
+            )));
+        }
+        let rec_epoch = record.metadata["epoch"].as_u64().unwrap_or(0);
+        if rec_epoch < min_epoch {
+            return Err(Error::Denied(format!(
+                "Context '{id}' epoch {rec_epoch} is stale (< {min_epoch})"
+            )));
+        }
+        Ok(record)
+    }
+
     pub fn get(&mut self, id: &str, reader: &str) -> Result<Arc<Bytes>> {
         self.entitled_record(id, reader)?;
+        self.get_verified(id)
+    }
+
+    pub fn get_scoped(
+        &mut self,
+        tenant_id: &str,
+        min_epoch: u64,
+        id: &str,
+        reader: &str,
+    ) -> Result<Arc<Bytes>> {
+        self.entitled_record_scoped(tenant_id, min_epoch, id, reader)?;
+        self.get_verified(id)
+    }
+
+    fn get_verified(&mut self, id: &str) -> Result<Arc<Bytes>> {
         if let Some(raw) = self.cache.get(id) {
             self.cache_hits += 1;
             return Ok(raw);
@@ -683,6 +812,23 @@ impl ContextStore {
     #[cfg(target_os = "linux")]
     pub fn shared_arena(&mut self, id: &str, reader: &str) -> Result<Arc<SharedArena>> {
         self.entitled_record(id, reader)?;
+        self.shared_arena_verified(id)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn shared_arena_scoped(
+        &mut self,
+        tenant_id: &str,
+        min_epoch: u64,
+        id: &str,
+        reader: &str,
+    ) -> Result<Arc<SharedArena>> {
+        self.entitled_record_scoped(tenant_id, min_epoch, id, reader)?;
+        self.shared_arena_verified(id)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn shared_arena_verified(&mut self, id: &str) -> Result<Arc<SharedArena>> {
         if let Some(arena) = self
             .cache
             .entries
@@ -701,7 +847,7 @@ impl ContextStore {
             self.cache_hits += 1;
             return Ok(arena);
         }
-        let raw = self.get(id, reader)?;
+        let raw = self.get_verified(id)?;
         let owner = self.record(id)?.metadata["owner_agent"]
             .as_str()
             .ok_or_else(|| Error::Invalid("Missing context owner".into()))?;
@@ -794,6 +940,59 @@ impl ContextStore {
             self.records.extend(next);
         }
         Ok(())
+    }
+
+    /// Revokes `target` from `id`'s ACL and holder set. Only the canonical owner may revoke.
+    pub fn revoke(&mut self, id: &str, owner: &str, target: &str) -> Result<bool> {
+        let current = self.record(id)?;
+        if current.metadata["owner_agent"].as_str() != Some(owner) {
+            return Err(Error::Denied(format!(
+                "Agent '{owner}' cannot revoke access on '{id}'"
+            )));
+        }
+        if target == owner {
+            return Err(Error::Invalid("Owner cannot revoke self via ACL revoke".into()));
+        }
+        let mut next = current.clone();
+        let removed_acl = next.acl.remove(target);
+        let removed_holder = next.holders.remove(target);
+        if !removed_acl && !removed_holder {
+            return Ok(false);
+        }
+        next.sync_holders();
+        self.write(&[next.upsert(id)], &mut None)?;
+        self.records.insert(id.to_owned(), next);
+        Ok(true)
+    }
+
+    /// Marks all context records for `tenant_id` with `epoch <= max_epoch` as revoked.
+    pub fn revoke_epoch(&mut self, tenant_id: &str, max_epoch: u64) -> Result<usize> {
+        let tenant = normalized_tenant(tenant_id);
+        let mut updates: HashMap<String, Record> = HashMap::new();
+        for (id, record) in &self.records {
+            let rec_tenant = normalized_tenant(
+                record.metadata["tenant_id"]
+                    .as_str()
+                    .unwrap_or("default"),
+            );
+            let rec_epoch = record.metadata["epoch"].as_u64().unwrap_or(0);
+            if rec_tenant == tenant && rec_epoch <= max_epoch && record.metadata["revoked"] != true {
+                let mut next = record.clone();
+                next.metadata["revoked"] = json!(true);
+                updates.insert(id.clone(), next);
+            }
+        }
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let changes: Vec<_> = updates.iter().map(|(id, rec)| rec.upsert(id)).collect();
+        self.write(&changes, &mut None)?;
+        let count = updates.len();
+        for id in updates.keys() {
+            self.cache.remove(id);
+        }
+        self.records.extend(updates);
+        Ok(count)
     }
 
     pub fn held(&self, agent: &str) -> Vec<String> {
@@ -1176,5 +1375,53 @@ mod tests {
         assert_eq!(reopened.get(&id, "reviewer").unwrap().len(), 300);
         assert_eq!(reopened.get(&id, "owner").unwrap().len(), 300);
         assert!(reopened.delete(&id, Some("owner"), None, None).unwrap());
+    }
+
+    #[test]
+    fn tenant_isolation_and_acl_revocation_persist_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ContextStore::open(dir.path(), 64, 8, true).unwrap();
+        let payload = br#"{"secret":"shared-bytes"}"#.to_vec();
+        let id_a = store
+            .put_scoped("tenant_a", 1, "agent_owner", payload.clone(), &["reader_a".into()], &[], None)
+            .unwrap();
+        let id_b = store
+            .put_scoped("tenant_b", 1, "agent_owner", payload, &["reader_b".into()], &[], None)
+            .unwrap();
+        assert_ne!(id_a, id_b);
+        assert!(matches!(
+            store.get_scoped("tenant_b", 1, &id_a, "agent_owner"),
+            Err(Error::Denied(_))
+        ));
+        assert!(matches!(
+            store.get_scoped("tenant_a", 1, &id_a, "reader_b"),
+            Err(Error::Denied(_))
+        ));
+        assert!(store.get_scoped("tenant_a", 1, &id_a, "reader_a").is_ok());
+
+        // Non-owner cannot revoke; owner revocation blocks reader immediately and across reopen.
+        assert!(matches!(
+            store.revoke(&id_a, "reader_a", "reader_a"),
+            Err(Error::Denied(_))
+        ));
+        assert!(store.revoke(&id_a, "agent_owner", "reader_a").unwrap());
+        assert!(matches!(
+            store.get_scoped("tenant_a", 1, &id_a, "reader_a"),
+            Err(Error::Denied(_))
+        ));
+        drop(store);
+
+        let mut reopened = ContextStore::open(dir.path(), 64, 8, true).unwrap();
+        assert!(matches!(
+            reopened.get_scoped("tenant_a", 1, &id_a, "reader_a"),
+            Err(Error::Denied(_))
+        ));
+        assert_eq!(reopened.revoke_epoch("tenant_a", 1).unwrap(), 1);
+        assert!(matches!(
+            reopened.get_scoped("tenant_a", 1, &id_a, "agent_owner"),
+            Err(Error::Denied(_))
+        ));
+        // Tenant B remains unaffected by tenant A epoch revocation.
+        assert!(reopened.get_scoped("tenant_b", 1, &id_b, "reader_b").is_ok());
     }
 }

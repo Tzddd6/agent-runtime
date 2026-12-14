@@ -1,4 +1,4 @@
-"""Local live research only. Never ship credentials with a trace or send credentials to a daemon."""
+"""NN-only Step research. Never ship credentials with a trace or send credentials to a daemon."""
 import contextlib
 import hashlib
 import http.client

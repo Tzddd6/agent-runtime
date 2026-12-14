@@ -28,6 +28,14 @@ def _require(condition, message):
         raise RuntimeError(message)
 
 
+def _effective_calls(job):
+    return max(1, job["calls"] - int(job.get("vec_saved_calls") or 0))
+
+
+def _effective_duration(job):
+    return max(1, job["duration"] - int(job.get("vec_saved_duration_ms") or 0))
+
+
 def _inputs(policy, limits, jobs, timeout_s):
     if (policy not in POLICIES or len(limits) != 3
             or any(type(x) is not int or not 1 <= x <= m
@@ -46,7 +54,13 @@ def _inputs(policy, limits, jobs, timeout_s):
                 or not 1 <= j["duration"] <= 600_000
                 or any(not 1 <= j[k] <= m for k, m in zip(RESOURCES, limits))):
             raise ValueError("invalid or duplicate job")
-        tasks[j["id"]] = {k: j[k] for k in FIELDS}
+        row = {k: j[k] for k in FIELDS}
+        for opt in ("vec_saved_calls", "vec_saved_duration_ms"):
+            if opt in j:
+                if type(j[opt]) is not int or j[opt] < 0:
+                    raise ValueError(f"invalid {opt}")
+                row[opt] = j[opt]
+        tasks[j["id"]] = row
     # Reject a potentially overfull Rust window before doing billable work.
     # No Python ranking or truncation of the contenders.
     for t in {j["arrival"] for j in jobs}:
@@ -104,9 +118,12 @@ def _decision(channel, pid, policy, free, long_calls, request):
     for key in take:
         _require(key in ready, "unavailable job selected")
         j = ready[key]
-        _require(j["arrival"] <= request["now"] <= j["deadline"] - j["duration"],
+        _require(j["arrival"] <= request["now"] <= j["deadline"] - _effective_duration(j),
                  "job selected outside its feasible window")
-        left = [x - j[k] for x, k in zip(left, RESOURCES)]
+        left = [
+            x - (_effective_calls(j) if k == "calls" else j[k])
+            for x, k in zip(left, RESOURCES)
+        ]
         _require(min(left) >= 0, "admission capacity exceeded")
     return dict(request=request, reply=reply, decision_ns=CLOCK() - began, free_after=left)
 
@@ -132,7 +149,7 @@ def _rejected(reason):
 def _summarize(tasks, results, events, limits):
     _require(tasks.keys() == results.keys(), "incomplete denominator")
     booked = [i for i, row in results.items() if row["admitted"]]
-    charged = sum(tasks[i]["calls"] for i in booked)
+    charged = sum(_effective_calls(tasks[i]) for i in booked)
     remaining = limits[2] - charged
     taken = [i for e in events for i in e["reply"]["take"]]
     settled = [i for e in events for i in e["request"]["reports"]]
@@ -151,7 +168,7 @@ def _summarize(tasks, results, events, limits):
 
 
 def run_batch(executable: Path, policy: str, limits: tuple, jobs: list[dict],
-              execute, timeout_s=180) -> dict:
+              execute, timeout_s=180, same_info: bool = False) -> dict:
     """Times are relative to arm start, in ms on input and ns on receipts.
 
     timeout_s stops admission. Drain in-flight callbacks to their actual end,
@@ -184,7 +201,7 @@ def run_batch(executable: Path, policy: str, limits: tuple, jobs: list[dict],
             _require(now <= 600_000, "Rust ledger time horizon exceeded")
             free = [limits[i] - sum(tasks[k][field] for k in active)
                     for i, field in enumerate(("cpu", "memory"))]
-            free.append(limits[2] - sum(tasks[k]["calls"] for k in booked))
+            free.append(limits[2] - sum(_effective_calls(tasks[k]) for k in booked))
             long_calls = sum(tasks[k]["calls"] for k in booked if tasks[k]["calls"] >= 3)
             ready = []
             for key, j in list(pending.items()):
@@ -192,13 +209,15 @@ def run_batch(executable: Path, policy: str, limits: tuple, jobs: list[dict],
                     results[key] = _rejected("timeout")
                 elif j["arrival"] > now:
                     continue
-                elif now + j["duration"] > j["deadline"]:
+                elif now + max(1, j["duration"] - int(j.get("vec_saved_duration_ms") or 0)) > j["deadline"]:
                     results[key] = _rejected("slack")
                 else:
                     ready.append(j)
                     continue
                 del pending[key]
             request = dict(now=now, ready=ready, running=list(active), reports=reports)
+            if same_info:
+                request["same_info"] = True
             event = _decision(channel, pid, policy, free, long_calls, request)
             events.append(event)
             for key in event["reply"]["take"]:
@@ -207,9 +226,9 @@ def run_batch(executable: Path, policy: str, limits: tuple, jobs: list[dict],
                 active[key] = pool.submit(_invoke, execute, originals[key], origin)
             for j in ready:
                 key = j["id"]
-                if key in pending and (j["calls"] > event["free_after"][2] or not active):
+                if key in pending and (_effective_calls(j) > event["free_after"][2] or not active):
                     del pending[key]
-                    results[key] = _rejected("budget" if j["calls"] > event["free_after"][2] else "policy")
+                    results[key] = _rejected("budget" if _effective_calls(j) > event["free_after"][2] else "policy")
             if not active and not pending:
                 break
             wake = min((j["arrival"] * MS for j in pending.values() if j["arrival"] > now),

@@ -15,6 +15,8 @@ pub mod job_store;
 pub mod knowledge;
 pub mod lsfs;
 mod records;
+pub mod side_effect_ledger;
+pub mod vec_store;
 
 /// Ablations are fixed for the lifetime of one isolated trial process.
 pub fn optimization_enabled(name: &str) -> bool {

@@ -1,5 +1,6 @@
 //! Workflow DAG state machine, cycle detection, dynamic spawning, and fault isolation.
 
+use aios_proto::{sha256_hex, ExecutionVersions};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -10,6 +11,10 @@ const MAX_GRAPH_NODES: usize = 100;
 const DEFAULT_CPU_MILLI: u64 = 250;
 const DEFAULT_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_PIDS: u64 = 4;
+
+fn default_true() -> bool {
+    true
+}
 
 /// Execution state of a single node in a workflow DAG.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +27,7 @@ pub enum TaskState {
     IsolatedSkipped,
     Unschedulable,
     Interrupted,
+    ManualReview,
 }
 
 impl TaskState {
@@ -35,6 +41,7 @@ impl TaskState {
             Self::IsolatedSkipped => "isolated_skipped",
             Self::Unschedulable => "unschedulable",
             Self::Interrupted => "interrupted",
+            Self::ManualReview => "manual_review",
         }
     }
 
@@ -49,6 +56,7 @@ impl TaskState {
             "isolated_skipped" => Ok(Self::IsolatedSkipped),
             "unschedulable" => Ok(Self::Unschedulable),
             "interrupted" => Ok(Self::Interrupted),
+            "manual_review" => Ok(Self::ManualReview),
             other => Err(format!("Invalid task state: '{other}'")),
         }
     }
@@ -57,7 +65,7 @@ impl TaskState {
     pub fn blocks_downstream(&self) -> bool {
         matches!(
             self,
-            Self::Failed | Self::IsolatedSkipped | Self::Unschedulable
+            Self::Failed | Self::IsolatedSkipped | Self::Unschedulable | Self::ManualReview
         )
     }
 }
@@ -153,6 +161,18 @@ pub struct DagNodeSpec {
     pub query_type: Option<String>,
     #[serde(default)]
     pub query_data: Option<Value>,
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+    #[serde(default)]
+    pub epoch: Option<u64>,
+    #[serde(default)]
+    pub versions: Option<ExecutionVersions>,
+    #[serde(default)]
+    pub side_effect_key: Option<String>,
+    #[serde(default = "default_true")]
+    pub cacheable: bool,
+    #[serde(default)]
+    pub idempotent: bool,
 }
 
 impl DagNodeSpec {
@@ -171,6 +191,12 @@ impl DagNodeSpec {
             spawn_tasks: Vec::new(),
             query_type: None,
             query_data: None,
+            tenant_id: None,
+            epoch: None,
+            versions: None,
+            side_effect_key: None,
+            cacheable: true,
+            idempotent: false,
         }
     }
 
@@ -188,6 +214,12 @@ pub struct DagNodeState {
     pub attempts: u32,
     pub result: Option<Value>,
     pub context_ref: Option<String>,
+    #[serde(default)]
+    pub execution_key: Option<String>,
+    #[serde(default)]
+    pub vec_hit: bool,
+    #[serde(default)]
+    pub capability_id: Option<String>,
 }
 
 /// Read-only projection of a node for graph inspection.
@@ -245,6 +277,9 @@ impl WorkflowDag {
                     attempts: 0,
                     result: None,
                     context_ref: None,
+                    execution_key: None,
+                    vec_hit: false,
+                    capability_id: None,
                 },
             );
         }
@@ -370,6 +405,9 @@ impl WorkflowDag {
                     attempts: 0,
                     result: None,
                     context_ref: None,
+                    execution_key: None,
+                    vec_hit: false,
+                    capability_id: None,
                 },
             );
             added_ids.push(nt_id.clone());
@@ -531,11 +569,12 @@ impl WorkflowDag {
         self.graph_with_limit(MAX_GRAPH_NODES)
     }
 
-    pub(crate) fn full_graph(&self) -> WorkflowGraphSnapshot {
+    /// Builds a full graph snapshot without the 100-node truncation limit.
+    pub fn full_graph(&self) -> WorkflowGraphSnapshot {
         self.graph_with_limit(self.order.len())
     }
 
-    fn graph_with_limit(&self, limit: usize) -> WorkflowGraphSnapshot {
+    pub fn graph_with_limit(&self, limit: usize) -> WorkflowGraphSnapshot {
         let total = self.order.len();
         let nodes = self
             .order
@@ -642,6 +681,75 @@ impl WorkflowDag {
         }
         memo
     }
+
+    /// Returns node IDs in deterministic topological order (parents before children).
+    pub fn topological_order(&self) -> Vec<String> {
+        let mut indegree: HashMap<&str, usize> = HashMap::with_capacity(self.order.len());
+        let mut children: HashMap<&str, Vec<&str>> = HashMap::with_capacity(self.order.len());
+        for tid in &self.order {
+            if let Some(node) = self.nodes.get(tid) {
+                indegree.insert(tid.as_str(), node.spec.depends_on.len());
+                for dep in &node.spec.depends_on {
+                    children.entry(dep.as_str()).or_default().push(tid.as_str());
+                }
+            }
+        }
+        let mut ready: std::collections::VecDeque<&str> = self
+            .order
+            .iter()
+            .map(String::as_str)
+            .filter(|tid| indegree.get(tid).copied().unwrap_or(0) == 0)
+            .collect();
+        let mut out = Vec::with_capacity(self.order.len());
+        while let Some(tid) = ready.pop_front() {
+            out.push(tid.to_owned());
+            if let Some(kids) = children.get(tid) {
+                for &kid in kids {
+                    if let Some(deg) = indegree.get_mut(kid) {
+                        *deg -= 1;
+                        if *deg == 0 {
+                            ready.push_back(kid);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Computes the transitive closure of nodes affected by spec changes relative to `previous`.
+    pub fn affected_subgraph(&self, previous: &HashMap<String, DagNodeSpec>) -> HashSet<String> {
+        let mut dirty = HashSet::new();
+        for tid in self.topological_order() {
+            let Some(node) = self.nodes.get(&tid) else {
+                continue;
+            };
+            let parent_dirty = node.spec.depends_on.iter().any(|dep| dirty.contains(dep));
+            let spec_changed = previous.get(&tid).is_none_or(|prev| {
+                canonical_node_spec_digest(&node.spec) != canonical_node_spec_digest(prev)
+            });
+            if parent_dirty || spec_changed {
+                dirty.insert(tid);
+            }
+        }
+        dirty
+    }
+}
+
+/// Deterministic SHA-256 digest of a node's execution-defining specification fields.
+pub fn canonical_node_spec_digest(spec: &DagNodeSpec) -> String {
+    let payload = serde_json::json!({
+        "id": spec.id,
+        "agent": spec.agent_name(),
+        "depends_on": spec.depends_on,
+        "contract": spec.contract,
+        "query_type": spec.query_type,
+        "query_data": spec.query_data,
+        "versions": spec.versions,
+        "side_effect_key": spec.side_effect_key,
+        "cacheable": spec.cacheable,
+    });
+    sha256_hex(serde_json::to_string(&payload).unwrap_or_default().as_bytes())
 }
 
 fn dedup_preserve_order(items: &mut Vec<String>) {

@@ -234,6 +234,10 @@ impl Sdk {
             .filter(|_| self.engineering_enabled)
     }
 
+    pub fn budgets(&self) -> DRFAdmissionController {
+        self.services.budgets.clone()
+    }
+
     pub fn cgroup_manager(&self) -> Option<Arc<aios_cgroup::CgroupManager>> {
         self.services
             .worker
@@ -242,9 +246,15 @@ impl Sdk {
     }
 
     pub fn query(&self, body: Value) -> Reply {
-        let name = body["agent_name"]
+        let raw_name = body["agent_name"]
             .as_str()
             .unwrap_or("anonymous_agent")
+            .to_owned();
+        let tenant = body["tenant_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .unwrap_or("default")
             .to_owned();
         let kind = body["query_type"].as_str().unwrap_or("").to_owned();
         let target = match kind.as_str() {
@@ -254,12 +264,14 @@ impl Sdk {
             "llm" => SyscallTarget::Llm,
             _ => return Reply::json(400, json!({"error":"Unsupported query type"})),
         };
-        if !valid_name(&name)
-            || self.order_budget.reserved(&name)
+        if !valid_name(&raw_name)
+            || (tenant != "default" && !valid_name(&tenant))
+            || self.order_budget.reserved(&raw_name)
             || !body["query_data"].is_object()
         {
             return Reply::json(400, json!({"error":"Invalid agent or query data"}));
         }
+        let name = aios_scheduler::drf::scoped_agent_key(&tenant, &raw_name);
         if let Some(raw) = body.get("priority_class") {
             let Ok(class) = serde_json::from_value::<aios_proto::PriorityClass>(raw.clone()) else {
                 return Reply::json(400, json!({"error":"Unsupported priority class"}));
@@ -302,7 +314,7 @@ impl Sdk {
         };
         Reply::json(
             200,
-            json!({"syscall_id":id,"agent_name":name,"query_type":kind,"response":response,
+            json!({"syscall_id":id,"agent_name":raw_name,"tenant_id":tenant,"query_type":kind,"response":response,
             "metrics":{"start_times":[began+outcome.waiting_time_s],"end_times":[began+outcome.turnaround_time_s],
                        "waiting_times":[outcome.waiting_time_s],"turnaround_times":[outcome.turnaround_time_s],"slices":1}}),
         )
@@ -712,14 +724,20 @@ impl Services {
                     | "action_type"
                     | "temperature"
                     | "max_new_tokens"
+                    | "reasoning_effort"
+                    | "prompt_cache_key"
+                    | "thinking_mode"
+                    | "routing_profiles"
                     | "seed"
                     | "tool_choice"
                     | "stream"
                     | "timeout_ms"
             )
         });
-        self.budgets
-            .consume_model_budget(agent, 1, input_bytes + output)
+        let estimated_input = (input_bytes / 4).max(1);
+        let reservation = self
+            .budgets
+            .reserve_model_call(agent, estimated_input + output)
             .map_err(|_| (429, "Model budget exhausted"))?;
         let ipc_deadline = if timeout_ms < requested {
             Duration::from_millis(timeout_ms)
@@ -735,6 +753,9 @@ impl Services {
                 }
                 _ => (502, "Model service failed"),
             })?;
+        if let Some((input_tok, output_tok)) = confirmed_model_usage(&value) {
+            reservation.settle(input_tok, output_tok);
+        }
         let reply = value
             .as_object_mut()
             .ok_or((502, "Invalid model response"))?;

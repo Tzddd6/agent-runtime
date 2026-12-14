@@ -26,12 +26,15 @@ mod order_budget;
 mod records;
 #[path = "aiosd/sdk.rs"]
 mod sdk;
+#[path = "aiosd/vieg_api.rs"]
+mod vieg_api;
 
 struct Options {
     port: u16,
     data_dir: PathBuf,
     policy: String,
     cgroup_root: Option<PathBuf>,
+    vieg_cgroup_root: Option<PathBuf>,
     mcp: bool,
 }
 
@@ -42,6 +45,7 @@ impl Options {
             data_dir: PathBuf::from("native-web-data"),
             policy: "fifo".into(),
             cgroup_root: None,
+            vieg_cgroup_root: None,
             mcp: false,
         };
         let mut args = env::args().skip(1);
@@ -65,6 +69,7 @@ impl Options {
                 "--policy" if matches!(value.as_str(), "fifo" | "rr") => options.policy = value,
                 "--policy" => return Err("policy must be fifo or rr".into()),
                 "--cgroup-root" => options.cgroup_root = Some(PathBuf::from(value)),
+                "--vieg-cgroup-root" => options.vieg_cgroup_root = Some(PathBuf::from(value)),
                 _ => return Err(format!("unknown argument {flag}").into()),
             }
         }
@@ -78,6 +83,7 @@ struct ConsoleRuntime {
     controller: Arc<aios_cgroup::CgroupManager>,
     records: records::Records,
     sdk: Arc<sdk::Sdk>,
+    vieg: Arc<vieg_api::ViegRuntime>,
     chat: chat::Chat,
     litecua: litecua::LiteCuaSandbox,
     engineering: Option<Arc<native_engineering::NativeEngineering>>,
@@ -208,7 +214,7 @@ impl RuntimePsi {
     }
 }
 
-fn query_param(query: &str, name: &str) -> Option<String> {
+pub fn query_param(query: &str, name: &str) -> Option<String> {
     form_urlencoded::parse(query.as_bytes())
         .find(|(k, _)| k == name)
         .map(|(_, v)| v.into_owned())
@@ -238,6 +244,9 @@ impl Backend for ConsoleRuntime {
             return reply;
         }
         match (method, path) {
+            (method, p) if p.starts_with("/api/v2/") => {
+                return self.vieg.dispatch(method, p, query, &body)
+            }
             ("POST", "/query") => return self.sdk.query(body),
             ("GET", "/api/chat/status") => {
                 return self.chat.status(&self.csrf, &self.records, &self.sdk)
@@ -667,6 +676,21 @@ fn run() -> Result<(), Box<dyn Error>> {
         #[cfg(target_os = "linux")]
         bundle_dispatch::start()?;
     }
+    let vieg_controller = if let Some(vieg_cg) = options.vieg_cgroup_root {
+        Arc::new(aios_cgroup::CgroupManager::new_with_policy(
+            Some(vieg_cg),
+            true,
+            aios_cgroup::OrphanPolicy::PreserveLive,
+        )?)
+    } else {
+        Arc::clone(&controller)
+    };
+    let vieg = Arc::new(vieg_api::ViegRuntime::open(
+        &data_dir,
+        runtime.handle().clone(),
+        Arc::clone(&sdk),
+        vieg_controller,
+    )?);
     let csrf = Uuid::new_v4().simple().to_string();
     let backend = Arc::new(ConsoleRuntime {
         csrf: csrf.clone(),
@@ -674,6 +698,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         controller,
         records,
         sdk,
+        vieg,
         chat: chat::Chat::new(),
         litecua: litecua::LiteCuaSandbox::new(),
         engineering,

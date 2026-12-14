@@ -1,6 +1,6 @@
 # 真实模型实验
 
-用合成发布工单比较全量读取和按引用读取的产物、模型用量与耗时，并核对工作包从准入到交付的资源结算。NN 提供离线构建产物。本地 Linux 工作站运行实验驱动和 `aiosd`，通过 API 请求 Step 服务端推理。预检、配对、续跑、复测、服务数对照和在线准入共六次运行。各批日志的 systemd 服务名、调用 ID 均与本地工作站用户日志匹配。
+用合成发布工单比较全量读取和按引用读取的产物、模型用量与耗时，并核对工作包从准入到交付的资源结算。Step 真实模型实验只在 NN 上运行：实验驱动和 `aiosd` 在 NN 上执行，通过 API 请求 Step 服务端推理；离线 80ms 回环赛道不用于模型实验。预检、配对、续跑、复测、服务数对照和在线准入共六次运行。
 
 在仓库根目录运行 `python3 -B tools/check_results.py` 可复核[脱敏数据](../../docs/IMPACT.md#口径与复核)。下文的完整复算需原始回执。
 
@@ -22,7 +22,7 @@
 
 ## 复现
 
-在可信的 Linux x86_64 环境使用 systemd 用户级委派。将同版离线发布产物 `aiosd`、`aios-model-service`、`aios-worker` 放在同一目录并核对哈希。准入实验另需 `live_admission`。
+在 NN 上使用 `aiosqa` 的 systemd 用户级委派。将同版 `aiosd`、`aios-model-service`、`aios-worker` 放在同一目录并核对哈希。准入实验另需 `live_admission`。
 
 ```bash
 (cd rust && cargo build --release --locked --offline -p aios-web --example live_admission)

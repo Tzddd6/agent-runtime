@@ -53,12 +53,16 @@ dependencies = [
 name = "aios-ipc"
 version = "0.2.0"
 dependencies = [
+ "aios-proto",
  "bytes",
  "dashmap",
  "libc",
  "parking_lot",
+ "serde",
+ "serde_json",
  "sha2",
  "subtle",
+ "tempfile",
  "tokio",
  "uuid",
 ]
@@ -212,8 +216,10 @@ dependencies = [
 name = "aios-workflow"
 version = "0.2.0"
 dependencies = [
+ "aios-cgroup",
  "aios-proto",
  "aios-scheduler",
+ "aios-storage",
  "parking_lot",
  "serde",
  "serde_json",

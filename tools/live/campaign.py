@@ -1,4 +1,4 @@
-"""Opt-in online experiments on a local delegated cgroup. Never run on the NN offline host."""
+"""Step model experiments on NN only. Runs in a delegated cgroup and never logs credentials."""
 import argparse
 from collections import Counter
 import hashlib
@@ -88,8 +88,7 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    require(hashlib.sha256((os.uname().nodename+'\n').encode()).hexdigest() !=
-            'a1cb001bd2e442ee76d807f9bc45a34423c5e2e0e4283702ee5cc6964a48478e', 'offline host')
+    require(os.uname().nodename == 'C202612042310037', 'Step experiments run only on NN')
     root, attempts = delegated()
     args.out.mkdir()
     if args.phase == 'online':

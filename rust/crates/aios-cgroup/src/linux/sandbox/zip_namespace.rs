@@ -270,7 +270,7 @@ mod linux {
         libc::sock_filter { code, jt, jf, k }
     }
 
-    fn install_filter() -> io::Result<()> {
+    fn install_filter(allow_network_ports: bool) -> io::Result<()> {
         #[cfg(target_arch = "x86_64")]
         const AUDIT_ARCH: u32 = 0xc000_003e;
         #[cfg(target_arch = "aarch64")]
@@ -290,10 +290,12 @@ mod linux {
         ];
         #[cfg(target_arch = "x86_64")]
         code.extend([insn(0x35, 0, 1, 0x4000_0000), insn(RET, 0, 0, KILL)]); // x32 ABI
+        if !allow_network_ports {
+            for syscall in [libc::SYS_socket, libc::SYS_bind, libc::SYS_connect] {
+                code.extend([insn(EQ, 0, 1, syscall as u32), deny]);
+            }
+        }
         for syscall in [
-            libc::SYS_socket,
-            libc::SYS_bind,
-            libc::SYS_connect,
             libc::SYS_unshare,
             libc::SYS_setns,
             libc::SYS_mount,
@@ -500,11 +502,13 @@ mod linux {
         switch_root(&mut staging)?;
         env::set_current_dir(workspace)?;
         drop_capabilities()?;
+        report.caps_dropped = true;
         fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(null_path)?;
-        install_filter()?;
+        install_filter(false)?;
+        report.seccomp_enforced = true;
         report.namespaces_applied.extend(
             ["mount", "network", "pivot_root_ro", "pid_children", "ipc"].map(str::to_owned),
         );
@@ -512,6 +516,72 @@ mod linux {
             "ENOSYS: enforced audited CLONE_NEWNET+CLONE_NEWNS+pivot_root_ro equivalent".to_owned(),
         );
         Ok(())
+    }
+
+    pub(super) fn apply_worker_seccomp_and_caps(
+        allow_network_ports: bool,
+        single_threaded_userns: bool,
+        report: &mut SandboxReport,
+    ) -> io::Result<()> {
+        let mut entered_userns = report.namespaces_applied.iter().any(|n| n == "user");
+        if !entered_userns
+            && single_threaded_userns
+            && fs::read_dir("/proc/self/task").is_ok_and(|it| it.count() == 1)
+        {
+            // SAFETY: single-threaded process; read caller IDs before entering userns.
+            let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+            if uid != 0 && unsafe { libc::unshare(libc::CLONE_NEWUSER) } == 0 {
+                let _ = fs::write("/proc/self/setgroups", "deny");
+                let _ = fs::write("/proc/self/uid_map", format!("{uid} {uid} 1"));
+                let _ = fs::write("/proc/self/gid_map", format!("{gid} {gid} 1"));
+                report.namespaces_applied.push("user".to_owned());
+                entered_userns = true;
+                if !allow_network_ports
+                    && !report.namespaces_applied.iter().any(|n| n == "network")
+                    && unsafe { libc::unshare(libc::CLONE_NEWNET) } == 0
+                {
+                    report.namespaces_applied.push("network".to_owned());
+                }
+            }
+        }
+        if entered_userns {
+            drop_capabilities()?;
+            report.caps_dropped = true;
+        }
+        install_filter(allow_network_ports)?;
+        report.seccomp_enforced = true;
+        Ok(())
+    }
+}
+
+pub(super) fn apply_worker_seccomp_and_caps(
+    allow_network_ports: bool,
+    single_threaded_userns: bool,
+    report: &mut SandboxReport,
+) -> std::io::Result<()> {
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        target_endian = "little",
+        target_pointer_width = "64"
+    ))]
+    {
+        linux::apply_worker_seccomp_and_caps(
+            allow_network_ports,
+            single_threaded_userns,
+            report,
+        )
+    }
+    #[cfg(not(all(
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        target_endian = "little",
+        target_pointer_width = "64"
+    )))]
+    {
+        let _ = (allow_network_ports, single_threaded_userns, report);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "worker seccomp filter is not audited on this target",
+        ))
     }
 }
 

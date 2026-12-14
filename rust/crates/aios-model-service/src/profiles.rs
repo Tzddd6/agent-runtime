@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use zeroize::{Zeroize, Zeroizing};
 
-pub const VALID_PROVIDERS: &[&str] = &["deepseek", "openai", "aizex", "ollama", "vllm"];
+pub const VALID_PROVIDERS: &[&str] = &["deepseek", "openai", "aizex", "step", "ollama", "vllm"];
 
 pub const PROVIDER_ENDPOINTS: &[(&str, &[&str])] = &[
     (
@@ -21,6 +21,7 @@ pub const PROVIDER_ENDPOINTS: &[(&str, &[&str])] = &[
             "https://codex-api.aizex.net/v1",
         ],
     ),
+    ("step", &["https://co.air-outer.com/v1"]),
     ("ollama", &["http://127.0.0.1:11434/v1"]),
     ("vllm", &["http://127.0.0.1:8000/v1"]),
 ];
@@ -654,6 +655,11 @@ mod tests {
             provider_endpoint("deepseek", "https://api.deepseek.com/").unwrap(),
             "https://api.deepseek.com"
         );
+        assert_eq!(
+            provider_endpoint("step", "").unwrap(),
+            "https://co.air-outer.com/v1"
+        );
+        assert!(provider_endpoint("step", "https://evil.example/v1").is_err());
         assert!(provider_endpoint("openai", "https://evil.example/v1").is_err());
         assert!(provider_endpoint("openai", "https://api.openai.com/v1\n").is_err());
 

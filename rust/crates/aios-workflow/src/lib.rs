@@ -2,6 +2,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod aeo;
 pub mod agent_loop;
 pub mod checkpoint;
 pub mod contract;

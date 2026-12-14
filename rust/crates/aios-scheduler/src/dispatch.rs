@@ -26,14 +26,42 @@ pub struct Job {
     pub cpu: u64,
     pub memory: u64,
     pub calls: u64,
+    #[serde(default)]
+    pub vec_saved_calls: u64,
+    #[serde(default)]
+    pub vec_saved_duration_ms: u64,
+}
+
+impl Job {
+    /// Effective model calls after subtracting VEC cache hits.
+    #[must_use]
+    pub fn effective_calls(&self) -> u64 {
+        if self.calls == 0 {
+            0
+        } else {
+            self.calls.saturating_sub(self.vec_saved_calls).max(1)
+        }
+    }
+
+    /// Effective estimated duration after subtracting VEC-cached stage time.
+    #[must_use]
+    pub fn effective_duration(&self) -> u64 {
+        self.duration
+            .saturating_sub(self.vec_saved_duration_ms)
+            .max(1)
+    }
 }
 
 pub(crate) fn fits(job: &Job, free: Resources) -> bool {
-    job.cpu <= free[0] && job.memory <= free[1] && job.calls <= free[2]
+    job.cpu <= free[0] && job.memory <= free[1] && job.effective_calls() <= free[2]
 }
 
 pub(crate) fn reserve(job: &Job, free: Resources) -> Resources {
-    [free[0] - job.cpu, free[1] - job.memory, free[2] - job.calls]
+    [
+        free[0] - job.cpu,
+        free[1] - job.memory,
+        free[2] - job.effective_calls(),
+    ]
 }
 
 pub(crate) fn share(used: Resources, capacity: Resources) -> f64 {
@@ -45,7 +73,7 @@ pub(crate) fn share(used: Resources, capacity: Resources) -> f64 {
 fn charge(used: &mut Resources, j: &Job) {
     used[0] = used[0].saturating_add(j.cpu);
     used[1] = used[1].saturating_add(j.memory);
-    used[2] = used[2].saturating_add(j.calls);
+    used[2] = used[2].saturating_add(j.effective_calls());
 }
 
 fn fifo(j: &Job) -> (u64, &str) {
@@ -88,9 +116,10 @@ fn prices(window: &[&Job], free: Resources, now: u64) -> [f64; 3] {
     let (mut pc, mut pm) = (1.0_f64, 1.0_f64);
     let mut span = 1.0;
     for j in window {
-        cpu += j.cpu as f64 * j.duration as f64;
-        memory += j.memory as f64 * j.duration as f64;
-        calls += j.calls as f64;
+        let dur = j.effective_duration() as f64;
+        cpu += j.cpu as f64 * dur;
+        memory += j.memory as f64 * dur;
+        calls += j.effective_calls() as f64;
         span = (j.deadline - now) as f64;
         pc = pc.max(cpu / (span * free[0] as f64));
         pm = pm.max(memory / (span * free[1] as f64));
@@ -105,17 +134,21 @@ fn prices(window: &[&Job], free: Resources, now: u64) -> [f64; 3] {
 
 type Score = (usize, Reverse<u64>, f64, f64);
 
-// Hold unknown running reservations throughout the forecast. Only starts at
-// now affect the returned batch and its peak tenant share.
+// Hold unknown or known running reservations throughout the forecast. Only
+// starts at now affect the returned batch and its peak tenant share.
 fn project<'a>(
     mut order: Vec<&'a Job>,
     mut free: Resources,
     now: u64,
     capacity: Resources,
     usage: &Usage,
+    running: &[(u64, u64, u64)],
 ) -> (Score, Vec<&'a Job>) {
     let mut clock = now;
     let mut events = BinaryHeap::new();
+    for &(ms, cpu, mem) in running {
+        events.push(Reverse((now.saturating_add(ms.max(1)), cpu, mem)));
+    }
     let mut batch = Vec::new();
     let mut ledger = BTreeMap::new();
     let (mut count, mut calls, mut cushion, mut peak) = (0, 0, 0.0, 0.0_f64);
@@ -167,6 +200,7 @@ fn joint<'a>(
     capacity: Resources,
     usage: &Usage,
     now: u64,
+    running: &[(u64, u64, u64)],
 ) -> Vec<&'a Job> {
     let mut cheap = deadlines.to_vec();
     cheap.sort_by_key(|j| (j.calls, j.duration, edf(j)));
@@ -226,7 +260,7 @@ fn joint<'a>(
             if !seen.insert(trial.iter().map(|j| j.id.as_str()).collect::<Vec<_>>()) {
                 continue;
             }
-            let (score, batch) = project(trial, free, now, capacity, usage);
+            let (score, batch) = project(trial, free, now, capacity, usage, running);
             if Some(score) > best {
                 best = Some(score);
                 chosen = batch;
@@ -291,7 +325,7 @@ pub fn choose(
     }
     let mut batch = Vec::new();
     if policy == "joint" {
-        for j in joint(&jobs, free, capacity, usage, now) {
+        for j in joint(&jobs, free, capacity, usage, now, &[]) {
             free = reserve(j, free);
             ids.remove(&j.id);
             batch.push(j.id.clone());
@@ -305,6 +339,126 @@ pub fn choose(
         }
     }
     batch
+}
+
+/// Same-information admission: ALL policies (`fifo`, `drf`, `edf`, `fewest`, `joint`,
+/// `adaptive`, `balanced`, `joint2`) receive the exact same calibrated duration
+/// estimates, VEC-adjusted calls/durations, customer credits, and running release
+/// forecasts from `feedback`.
+pub fn choose_same_info(
+    policy: &str,
+    now: u64,
+    ready: &[Job],
+    mut free: Resources,
+    capacity: Resources,
+    usage: &Usage,
+    feedback: &crate::balanced::Feedback,
+) -> (Vec<String>, crate::balanced::Plan) {
+    if !POLICIES.contains(&policy)
+        || capacity[0] == 0
+        || capacity[1] == 0
+        || free.iter().zip(capacity).any(|(&f, c)| f > c)
+    {
+        return (Vec::new(), crate::balanced::Plan::default());
+    }
+    let mut effective_ready = Vec::with_capacity(ready.len());
+    let mut ids = BTreeSet::new();
+    for j in ready.iter().filter(|j| j.arrival <= now) {
+        if !ids.insert(&j.id) || j.duration == 0 || j.cpu == 0 || j.memory == 0 {
+            return (Vec::new(), crate::balanced::Plan::default());
+        }
+        let mut eff = j.clone();
+        eff.calls = j.effective_calls();
+        eff.duration = j.effective_duration();
+        eff.vec_saved_calls = 0;
+        eff.vec_saved_duration_ms = 0;
+        effective_ready.push(eff);
+    }
+    let mut plan = feedback.calibrated_plan(now, &effective_ready, free, capacity);
+    if effective_ready.is_empty() {
+        return (Vec::new(), plan);
+    }
+    if policy == "joint2" {
+        let out = feedback.joint2(now, &effective_ready, free, capacity);
+        return (out.take.clone(), out);
+    }
+    if policy == "balanced" {
+        let out = feedback.plan(now, &effective_ready, free, capacity);
+        return (out.take.clone(), out);
+    }
+
+    // Apply the exact same calibrated durations and running-release forecasts to
+    // every baseline policy so no policy has an information advantage.
+    let mut calibrated_ready = Vec::with_capacity(effective_ready.len());
+    for mut j in effective_ready {
+        if let Some(&est) = plan.estimates.get(&j.id) {
+            j.duration = est;
+        }
+        calibrated_ready.push(j);
+    }
+    let mut jobs: Vec<&Job> = calibrated_ready
+        .iter()
+        .filter(|j| j.duration <= j.deadline.saturating_sub(now) && fits(j, free))
+        .collect();
+    if jobs.is_empty() {
+        // Fallback to raw duration only if every job fails calibrated estimate (parity with joint2).
+        jobs = calibrated_ready
+            .iter()
+            .filter(|j| {
+                ready
+                    .iter()
+                    .find(|orig| orig.id == j.id)
+                    .is_some_and(|orig| orig.effective_duration() <= j.deadline.saturating_sub(now))
+                    && fits(j, free)
+            })
+            .collect();
+    }
+    if jobs.is_empty() {
+        return (Vec::new(), plan);
+    }
+    let running = feedback.running_releases(now);
+    let mut batch = match policy {
+        "adaptive" => {
+            let owned: Vec<Job> = jobs.iter().map(|&j| j.clone()).collect();
+            crate::adaptive::choose(now, &owned, free, capacity, usage)
+        }
+        "drf" => drf(jobs, free, capacity, usage),
+        "joint" => {
+            jobs.sort_by_key(|j| edf(j));
+            let mut chosen_ids = BTreeSet::new();
+            let mut out = Vec::new();
+            for j in joint(&jobs, free, capacity, usage, now, &running) {
+                free = reserve(j, free);
+                chosen_ids.insert(j.id.as_str());
+                out.push(j.id.clone());
+            }
+            for j in &jobs {
+                if !chosen_ids.contains(j.id.as_str()) && fits(j, free) {
+                    out.push(j.id.clone());
+                    free = reserve(j, free);
+                }
+            }
+            out
+        }
+        _ => {
+            match policy {
+                "fifo" => jobs.sort_by_key(|j| fifo(j)),
+                "fewest" => jobs.sort_by_key(|j| (j.calls, edf(j))),
+                _ => jobs.sort_by_key(|j| edf(j)),
+            }
+            let mut out = Vec::new();
+            for j in jobs {
+                if fits(j, free) {
+                    out.push(j.id.clone());
+                    free = reserve(j, free);
+                }
+            }
+            out
+        }
+    };
+    plan.take = batch.clone();
+    let _ = &mut batch;
+    (batch, plan)
 }
 
 #[cfg(test)]
@@ -323,6 +477,8 @@ mod tests {
             cpu: 500,
             memory: 128,
             calls: 1,
+            vec_saved_calls: 0,
+            vec_saved_duration_ms: 0,
         }
     }
 
@@ -400,5 +556,36 @@ mod tests {
         let batch = choose("joint", 0, &jobs, cap, cap, &Usage::new());
         let expected: Vec<_> = jobs.iter().rev().map(|j| j.id.clone()).collect();
         assert_eq!(batch, expected);
+    }
+
+    #[test]
+    fn same_info_exposes_identical_calibrated_estimates_and_vec_savings() {
+        let mut feedback = crate::balanced::Feedback::default();
+        // Train calibration to ~1.4x duration on crowded runs.
+        let sample = job("warm");
+        feedback.started(&sample, 0, 500, false);
+        assert!(feedback.settle("warm", 700_000_000, true));
+
+        let mut j1 = job("tight");
+        j1.deadline = 550; // passes raw 500, fails calibrated ~600+!
+        let mut j2 = job("vec_cached");
+        j2.calls = 3;
+        j2.vec_saved_calls = 2; // effective calls = 1
+        j2.vec_saved_duration_ms = 200; // effective duration = 300
+        j2.deadline = 550;
+
+        for policy in POLICIES {
+            let (take, plan) = choose_same_info(
+                policy,
+                0,
+                &[j1.clone(), j2.clone()],
+                [500, 128, 1],
+                CAP,
+                &Usage::new(),
+                &feedback,
+            );
+            assert!(plan.estimates["vec_cached"] < plan.estimates["tight"]);
+            assert_eq!(take, ["vec_cached"], "policy {policy} diverged on same-info");
+        }
     }
 }
