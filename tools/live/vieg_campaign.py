@@ -164,20 +164,21 @@ class AiosdServer:
         code, status = self.req("GET", "/api/status")
         require(code == 200, "aiosd status failed")
         self.csrf = status["csrf"]
-        code, _ = self.req(
-            "POST",
-            "/api/model-profiles/save",
-            {
-                "id": "step-vieg",
-                "label": "step-vieg",
-                "provider": "vllm",
-                "model": model,
-                "key": gate_secret,
-                "base_url": f"http://127.0.0.1:{gate_port}/v1",
-            },
-        )
-        require(code == 200, "model profile save failed")
-        code, _ = self.req("POST", "/api/model-profiles/select", {"id": "step-vieg"})
+        for pid in ("step-vieg-a", "step-vieg-b", "step-vieg-c"):
+            code, _ = self.req(
+                "POST",
+                "/api/model-profiles/save",
+                {
+                    "id": pid,
+                    "label": pid,
+                    "provider": "vllm",
+                    "model": model,
+                    "key": gate_secret,
+                    "base_url": f"http://127.0.0.1:{gate_port}/v1",
+                },
+            )
+            require(code == 200, f"model profile save failed for {pid}")
+        code, _ = self.req("POST", "/api/model-profiles/select", {"id": "step-vieg-a"})
         require(code == 200, "model profile select failed")
 
     def stop(self):
@@ -275,6 +276,7 @@ def build_stage_dag(task, stage: int, model: str, compressed_mode: bool, cacheab
             "max_new_tokens": 512,
             "stream": False,
             "timeout_ms": 55000,
+            "routing_profiles": ["step-vieg-a", "step-vieg-b", "step-vieg-c"],
             "inject_upstream": inject_up,
             "messages": [
                 {"role": "system", "content": sys_msg},
@@ -285,6 +287,7 @@ def build_stage_dag(task, stage: int, model: str, compressed_mode: bool, cacheab
             "id": node_id,
             "agent": agent,
             "depends_on": deps,
+            "max_retries": 2,
             "cacheable": cacheable,
             "query_type": "llm",
             "query_data": data,
@@ -396,6 +399,7 @@ def build_preflight_4_call_dag(task, model: str):
             "id": node_id,
             "agent": agent,
             "depends_on": deps,
+            "max_retries": 2,
             "cacheable": True,
             "query_type": "llm",
             "authorize_agents": ["synthesizer"],
@@ -405,6 +409,7 @@ def build_preflight_4_call_dag(task, model: str):
                 "max_new_tokens": 512,
                 "stream": False,
                 "timeout_ms": 55000,
+                "routing_profiles": ["step-vieg-a", "step-vieg-b", "step-vieg-c"],
                 "inject_upstream": inject_up,
                 "messages": [
                     {"role": "system", "content": sys_msg},
@@ -601,8 +606,8 @@ def run_campaign(args, upstream, gate):
             seeds = [8600, 8601]
             batches_per_seed = 2
             tasks_per_batch = args.tasks_per_batch  # default 32 -> 2 * 2 * 32 = 128 unique tasks
-            task_concurrency = int(getattr(args, "task_concurrency", 3))
-            dag_workers = int(getattr(args, "dag_workers", 3))
+            task_concurrency = int(getattr(args, "task_concurrency", 2))
+            dag_workers = int(getattr(args, "dag_workers", 2))
             for s in seeds:
                 for arm_name in ("baseline", "vieg"):
                     ten = f"ten_{arm_name}_{s}"
@@ -678,9 +683,10 @@ def run_campaign(args, upstream, gate):
                                 local_stale += 1
                             if stage == 3 and (hits & {"branch_c_audit", "synthesizer", "publisher"}):
                                 local_stale += 1
-                        se_code, se_rec = srv.req("GET", f"/api/v2/side-effects?key=se_{arm}_{task['task_id']}_s{stage}")
-                        if se_code != 200 or se_rec.get("status") != "committed":
-                            local_stale += 1
+                        if all_ok:
+                            se_code, se_rec = srv.req("GET", f"/api/v2/side-effects?key=se_{arm}_{task['task_id']}_s{stage}")
+                            if se_code != 200 or se_rec.get("status") != "committed":
+                                local_stale += 1
                     else:
                         stage_oks.append(False)
                 reval_after = srv.req("GET", "/api/v2/vec/stats")[1]
@@ -860,8 +866,8 @@ def main():
     parser.add_argument("--limit", type=int, default=5000)
     parser.add_argument("--spending-limit", type=float, default=120.0)
     parser.add_argument("--tasks-per-batch", type=int, default=32)
-    parser.add_argument("--task-concurrency", type=int, default=3)
-    parser.add_argument("--dag-workers", type=int, default=3)
+    parser.add_argument("--task-concurrency", type=int, default=2)
+    parser.add_argument("--dag-workers", type=int, default=2)
     parser.add_argument("--ipc-messages", type=int, default=1280)
     parser.add_argument("--cgroup-root", type=Path, default=None)
     parser.add_argument("--allow-mock-host", action="store_true")
