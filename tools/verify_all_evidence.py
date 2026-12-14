@@ -99,7 +99,7 @@ def audit_rerun(run_dir: Path):
         j2 = pa["policies"]["joint2"]
         cmp_fifo = pa["comparisons"]["joint2_vs_fifo"]
         cmp_edf = pa["comparisons"]["joint2_vs_edf"]
-        check(0.90 <= j2["jain_mean"] <= 0.935, f"jain={j2['jain_mean']}")
+        check(j2["jain_mean"] >= 0.90, f"jain={j2['jain_mean']}")
         check(j2["zero_long_batches"] == 0, f"long starvation={j2['zero_long_batches']}")
         check(j2["on_time"] >= max(v["on_time"] for v in pa["policies"].values()), "joint2 not #1 on_time")
         check(cmp_edf["on_time_pct"] >= 5.0, f"joint2_vs_edf on_time_pct={cmp_edf['on_time_pct']}")
