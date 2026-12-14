@@ -26,3 +26,9 @@ aios-memory = { path = "../aios-memory" }
 aios-storage = { path = "../aios-storage" }
 pyo3.workspace = true
 serde_json.workspace = true
+
+# Optional, separate deployment for context-only publisher processes.
+[[example]]
+name = "context_sdk"
+path = "src/context_sdk.rs"
+crate-type = ["cdylib"]

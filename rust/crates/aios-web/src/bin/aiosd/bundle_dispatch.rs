@@ -136,7 +136,7 @@ impl Ledger {
     }
 }
 
-fn serve(mut socket: UnixStream, policy: String, cap: Resources) -> io::Result<()> {
+pub(super) fn serve(mut socket: UnixStream, policy: String, cap: Resources) -> io::Result<()> {
     let mut ledger = Ledger::default();
     let mut reader = BufReader::new(socket.try_clone()?);
     loop {
