@@ -21,6 +21,7 @@ ALLOW_LANDLOCK_ENOSYS=0
 EXPECT_TESTS=116
 STATIC_GATES=1
 RELEASE_SOAK=0
+N3_MODE=original
 KEEP_WORKDIR=0
 HARDENING_ROUNDS=""
 HARDENING_ROUNDS_SET=0
@@ -41,7 +42,7 @@ usage() {
   cat <<'USAGE'
 Usage: FINAL_CHECK_RUST.sh --evidence-dir DIR [--root DIR] [--repo DIR] [--python BIN] [--manifest FILE]
                             [--manifest-sha256 HEX] [--allow-dirty] [--expect-tests N] [--static-gates]
-                            [--allow-landlock-enosys]
+                            [--allow-landlock-enosys] [--n3-sharded-v2]
                             [--hardening-rounds N | --release-soak] [--require-cargo-test REGEX]... [--evidence STAGE=FILE]...
                             [--keep-workdir]
 
@@ -59,6 +60,7 @@ Usage: FINAL_CHECK_RUST.sh --evidence-dir DIR [--root DIR] [--repo DIR] [--pytho
   --release-soak            require 600 chaos rounds for release evidence
   --require-cargo-test RX   a cargo test whose name matches RX must be reported "... ok" (repeatable)
   --evidence STAGE=FILE     attach externally produced evidence for N3, N5, N6 or N7 (never replaces a step)
+  --n3-sharded-v2          independent Linux 8-process epoll measurement (default: original asyncio)
   --keep-workdir            keep the temporary copy used for the build and tests
 USAGE
 }
@@ -75,6 +77,7 @@ while [ $# -gt 0 ]; do
     --allow-landlock-enosys) ALLOW_LANDLOCK_ENOSYS=1; shift ;;
     --expect-tests) [ $# -ge 2 ] || { usage >&2; exit 2; }; EXPECT_TESTS="$2"; shift 2 ;;
     --static-gates) STATIC_GATES=1; shift ;;
+    --n3-sharded-v2) N3_MODE=sharded-epoll-v2; shift ;;
     --release-soak) RELEASE_SOAK=1; shift ;;
     --hardening-rounds) [ $# -ge 2 ] || { usage >&2; exit 2; }; HARDENING_ROUNDS="$2"; HARDENING_ROUNDS_SET=1; shift 2 ;;
     --require-cargo-test) [ $# -ge 2 ] || { usage >&2; exit 2; }; REQUIRE_CARGO+=("$2"); shift 2 ;;
@@ -238,7 +241,7 @@ write_summary() {
   "$PYTHON" -B - "$EVIDENCE" "$STEPS_FILE" \
     "git_commit=$GIT_COMMIT" "git_branch=$GIT_BRANCH" "git_dirty=$GIT_DIRTY" "binding_source=$BINDING_SOURCE" \
     "manifest=$MANIFEST" "expect_tests=$EXPECT_TESTS" "rustc=$(rustc --version 2>/dev/null)" "cargo=$(cargo --version 2>/dev/null)" \
-    "workdir=$WORK_DIR" "kept=$KEEP_WORKDIR" "failed_step=$FAILED_STEP" "failed_reason=$FAILED_REASON" "overall=$1" <<'PY'
+    "n3_mode=$N3_MODE" "workdir=$WORK_DIR" "kept=$KEEP_WORKDIR" "failed_step=$FAILED_STEP" "failed_reason=$FAILED_REASON" "overall=$1" <<'PY'
 import hashlib, json, sys
 from pathlib import Path
 evidence, steps_file, *pairs = sys.argv[1:]
@@ -295,6 +298,7 @@ for stage, path in produced.items():
             if (Path(evidence) / item).is_file()
         }
 summary = {
+    "n3_measurement": fields["n3_mode"],
     "schema": "aios.final_check_rust.v1", "overall": fields["overall"], "failed_step": fields["failed_step"] or None,
     "failed_reason": fields["failed_reason"] or None,
     "capability_profile": kernel_gates.get("capability_profile"),
@@ -617,13 +621,21 @@ PYZIP
 "$PY" -B tools/phase8_sdk/verify_sdk_contract.py --require-final \
     --aiosd "$AIOS_D" --cgroup-root "$ROOT_V2" --out "$EVIDENCE/N6/sdk-contract" || exit 102
 N3_EXIT=0
-"$PY" -B tools/n3_web_stress.py --target aiosd --aiosd "$AIOS_D" \
+case "$5" in
+  original) CLIENT=tools/n3_web_stress.py ;;
+  sharded-epoll-v2)
+    "$PY" -B tools/test_n3_sharded.py || exit 103
+    CLIENT=tools/n3_sharded.py ;;
+  *) exit 103 ;;
+esac
+echo "N3_MEASUREMENT=$5"
+"$PY" -B "$CLIENT" --target aiosd --aiosd "$AIOS_D" \
     --cgroup-root "$ROOT_V2" --out "$EVIDENCE/N3" || N3_EXIT=$?
 LEFT="$(find "${CG_ROOT}/workers" -mindepth 1 -maxdepth 1 -type d)"
 [ -z "$LEFT" ] || { printf 'ORPHAN_CGROUPS %s\n' "$LEFT"; exit 96; }
 [ "$N3_EXIT" -eq 0 ] || exit 101
 
-"$PY" -B - "$EVIDENCE" <<'PYGATES' || exit 103
+"$PY" -B - "$EVIDENCE" "$5" <<'PYGATES' || exit 103
 import json, sys
 from pathlib import Path
 evidence = Path(sys.argv[1])
@@ -635,6 +647,8 @@ for name, key, expected in (
     ("N3/n3_web_stress.json", "passed", True),
 ):
     report = json.loads((evidence / name).read_text())
+    if name.startswith("N3/") and report.get("measurement", "original") != sys.argv[2]:
+        sys.exit("N3 measurement mismatch")
     if report.get(key) != expected:
         sys.exit(f"unverified release gate {name}: {report.get(key)!r}")
 PYGATES
@@ -656,7 +670,7 @@ SCRIPT
 if ! run 08_standalone_smoke "Fresh delegated unit: standalone chat and engineering recovery" -- \
      systemd-run --user --wait --pipe --collect -p Delegate=yes \
      --setenv="AIOS_PROJECT_ZIP_ALLOW_LANDLOCK_ENOSYS=$ALLOW_LANDLOCK_ENOSYS" \
-     /bin/bash "$WORK_DIR/_run_native_smoke.sh" "$GATE_PYTHON" "$WORK_DIR" "$EVIDENCE/N4/native_smoke_summary.json" "$ALLOW_LANDLOCK_ENOSYS"; then
+     /bin/bash "$WORK_DIR/_run_native_smoke.sh" "$GATE_PYTHON" "$WORK_DIR" "$EVIDENCE/N4/native_smoke_summary.json" "$ALLOW_LANDLOCK_ENOSYS" "$N3_MODE"; then
   if [ -f "$EVIDENCE/N3/n3_web_stress.json" ] && [ "$(jget "$EVIDENCE/N3/n3_web_stress.json" passed)" = false ]; then
     fail_step "N3 web stress failed; see N3/n3_web_stress.json"
   fi
@@ -675,5 +689,6 @@ else
   echo "$FAILED_MARKER step=$FAILED_STEP reason=$FAILED_REASON"
   exit 1
 fi
+echo "N3_MEASUREMENT=$N3_MODE"
 echo "$PASSED_MARKER"
 exit 0
