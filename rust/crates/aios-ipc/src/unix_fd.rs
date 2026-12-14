@@ -200,7 +200,7 @@ fn invalid(message: &'static str) -> io::Error {
 mod tests {
     use super::*;
     use std::fs::File;
-    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
     use std::os::fd::{AsFd, AsRawFd};
 
     #[test]
@@ -261,9 +261,11 @@ mod tests {
     fn truncated_live_socket_descriptor_frame_is_rejected_and_closed() {
         let (sender, receiver) = UnixStream::pair().unwrap();
         let peer = peer_credentials(&sender).unwrap();
-        let files: Vec<File> = (0..64).map(|_| File::open("/dev/null").unwrap()).collect();
+        // Other parallel tests can open or close unrelated process descriptors.
+        // Each sent endpoint has a private peer that sees EOF only after the
+        // original and every SCM_RIGHTS copy have been closed.
+        let (files, peers): (Vec<_>, Vec<_>) = (0..64).map(|_| UnixStream::pair().unwrap()).unzip();
         let descriptors: Vec<RawFd> = files.iter().map(AsRawFd::as_raw_fd).collect();
-        let before = open_fd_count();
         // SAFETY: the test owns every descriptor and the aligned control buffer.
         unsafe {
             send_raw_fds(&sender, FRAME_BYTE, &descriptors).unwrap();
@@ -272,11 +274,15 @@ mod tests {
             receive_fd(&receiver, peer).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
-        assert_eq!(
-            open_fd_count(),
-            before,
-            "adopted truncated fds must be closed"
-        );
+        drop(files);
+        for (index, mut endpoint) in peers.into_iter().enumerate() {
+            endpoint.set_nonblocking(true).unwrap();
+            let result = endpoint.read(&mut [0]);
+            assert!(
+                matches!(result, Ok(0)),
+                "truncated descriptor {index} still open or unreadable: {result:?}"
+            );
+        }
     }
 
     #[test]
@@ -294,10 +300,6 @@ mod tests {
         send_fd(&sender, file.as_fd(), peer).unwrap();
         let received = receive_fd(reader.get_mut(), peer).unwrap();
         assert!(received.as_fd().as_raw_fd() >= 0);
-    }
-
-    fn open_fd_count() -> usize {
-        std::fs::read_dir("/proc/self/fd").unwrap().count()
     }
 
     unsafe fn send_raw_fds(

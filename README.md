@@ -1,5 +1,7 @@
 # Agent Runtime · Joint 2.0
 
+[N3 v2 独立验收说明](docs/N3_SHARDED.md) · 默认保留原单事件循环。新版测量使用多进程 epoll，原版失败记录仍有效。
+
 本分支发布 Rust 联合调度器 Joint 2.0。它按预计按时交付量选择任务组合，用实际交付反馈和动态资源成本处理同分方案。在 NN 同条件离线对照中，Joint 2.0 按时完成 300/864 个异构工作包，初版 joint 完成 285/864。实验开关默认关闭。
 
 [设计、结果和复现方法](docs/JOINT2.md) · [逐臂计量数据](docs/JOINT2_MEASUREMENTS.csv) · [Rust 源码](rust/crates/aios-scheduler/src/joint2.rs)
