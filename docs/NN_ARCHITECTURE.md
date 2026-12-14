@@ -1,267 +1,41 @@
-# NN 架构优化路线
+# NN 运行时架构与边界
 
-2026-12-13 复核，订单模板实验为 `nn/takeover-20261212` 分支的 `c9897c5fe4`。路径和命令按该分支书写。`main@db321b0` 是冻结对照的源码起点，缺少接手分支的驱动和改动。下文保留立项时的证据和方案。最新实现入口见下一节。
+[aiosd](../rust/crates/aios-web/src/bin/aiosd.rs) 在用户态管理请求、预算和工作流。Linux 负责进程与资源控制。在线工程模式需要显式启用、配置判题器并委派 cgroup v2 子树。测量结果见[专项实验](IMPACT.md)，读延迟的客户端协议与验收范围见 [N3](N3_SHARDED.md)。
 
-## 异构工作包的联合调度
+## 一笔订单怎样交付
 
-[Joint 2.0](JOINT2.md)恢复组合推演，以预计按时数为第一排序键。在新一轮四策略实验中总包 300 对初版 285，客户 Jain 0.9112 对 0.8724，长包 65 对 57。独立发布，开关默认关闭。
+1. [工程队列](../rust/crates/aios-web/src/bin/aiosd/native_engineering.rs)在 `queue=true` 时按租户和请求 ID 去重。写入时占位，持久化成功才派发。全局最多排队 32 单，每租户 8 单。执行槽默认最多 4 个，还受 CPU 配额约束。
+2. 派发器先标记剩余时间不足的订单为过期。默认在可启动订单中优先换租户，再选截止最早者。订单内由工作流引擎调度就绪节点。[通用请求调度器](../rust/crates/aios-scheduler/src/scheduler.rs)另用 FIFO，可选轮转。
+3. 模型给出补丁后，[判题器](../aios/tool/engineering.py)分进程运行公开和隐藏用例。服务暂存 ZIP，交给[独立 worker](../rust/crates/aios-worker/src/project_zip.rs)解包测试。确认通过并回收 worker 后，记录发布意图，以不覆盖已有文件的方式发布，回读核对 SHA-256。
+4. [订单基准](../benchmarks_v2/nn/order_ab.py)下载后另做 3 个公开、2 个隐藏用例的复判。只有复判通过才计交付。按时口径计到下载完成，严格口径计到复判结束，两者均从计划到达时刻起算。
 
-[按实际交付反馈的联合调度](NN_BALANCED.md)在新种子复测中将客户 Jain 从 adaptive 的 0.8641 提高到 0.9137，长包从 67 增至 76，总包 285，仍低于 joint 的 297。默认关闭。
+## 租户、智能体与预算
 
-[Rust 原生调度六策略对照](NN_NATIVE_DISPATCH.md)在三档新负载上验证了包级准入和订单队列。adaptive 将长包从上一版的 43 提高至 78，总包从 283 降到 273，客户间公平性也有退化。保持默认关闭。
+[主导资源公平调度器（DRF）](../rust/crates/aios-scheduler/src/drf.rs)按 `agent_name` 保存进程内的智能体控制块（ACB），记录并发、CPU、内存、进程数和模型预算。工程 DAG 与 [SDK 模型调用](../rust/crates/aios-web/src/bin/aiosd/sdk.rs)各用一个控制器。服务没有把实际 cgroup 写回 ACB 的 `cgroup_slices`。
 
-[联合调度设计、四臂实测和补充对照](NN_DISPATCH.md)记录独立的前置准入实验。每策略 480 包，joint 完成 186 包，FIFO、DRF、EDF 分别为 151、150、151。低调用任务获益明显，三调用任务有所损失。单独复测最少调用优先为 200 包，joint 为 183 包，配对区间跨零。此处工作包与固定 120 单批次口径不同，不改变默认调度。
+[委派子树](../rust/crates/aios-cgroup/src/linux/cgroup_v2.rs)按传入名称的哈希建一级目录，每次执行另建子组。工程判题名称还带槽号。**租户 ID 未进入 ACB 和 cgroup 的键**，不同租户的同名智能体可能共用账本或资源组。队列标签不能提供租户认证。
 
-## 121 次上限下的稳定性与模板派生
+SDK 在调用模型前预扣次数和 token，收到有效用量后校正 token，已用次数不退。默认每个智能体 100 次、200,000 token，重启后重建账本。订单基准固定使用 `order_service_patcher_agent`。准备单消耗一次，余下 99 次最多支持 99 单。[121 次容量配置](../rust/crates/aios-web/src/bin/aiosd/order_budget.rs)需显式设置 `AIOS_NN_ORDER_MAX_CALLS=121`，仅限单租户诊断。队满的 HTTP 429 与受理后预算不足分开统计。
 
-在 NN 固定 2 核、1 GiB、禁用交换、8 单/秒和 4 秒截止条件下，两版都按宽度 16、32 各 2 个预热块、10 个计量 ABBA 块执行。每臂一个准备单、120 个请求，固定代理上限 121。两版分别封存，保持原外部独立 3+2 判题器。默认上限仍为 100，以下是容量诊断，未更新正式验收。
+[工作包准入](../rust/crates/aios-web/src/bin/aiosd/bundle_dispatch.rs)与[实验性队列排序](../rust/crates/aios-web/src/bin/aiosd/native_engineering/dispatch.rs)默认关闭。包级接口只给 Balanced 和 [Joint 2.0](JOINT2.md) 提供完成报告，用于更新耗时估计与交付反馈。与其他策略相比，结果也受这部分信息差异影响。
 
-- `475ba735e6` 对比双预热下的状态摘要开关。摘要开启时两档均为 2,400/2,400 按时，稳态 CPU 超过 250 ms 的批次为 8/20 和 7/20。
-- `c9897c5fe4` 两臂都开启摘要和双预热，B 再启用 `AIOS_NN_TEMPLATE_COW=both`。两臂各档均 20 次全数按时，严格口径相同，429 为零。按同版 A → B 比较如下。
+## 执行边界
 
-| 指标 | 宽度 16 | 宽度 32 |
-| --- | ---: | ---: |
-| 下载 P95，ms | 388 → 228 | 645 → 224 |
-| 稳态 CPU·ms/交付 | 239.62 → 233.67 | 241.60 → 232.00 |
-| 超出 250 CPU·ms 的批次 | 2/20 → 0/20 | 4/20 → 0/20 |
-| 最差批次 CPU·ms/交付 | 263.88 → 249.47 | 265.68 → 246.82 |
-| ZIP CPU·ms 配对差及 95% 区间 | −6.20 [−6.76, −5.70] | −6.53 [−7.23, −5.94] |
-
-[可信模板](../rust/crates/aios-worker/src/zygote/python.rs)的 freeze 在预载后冻结既有对象，执行前恢复 GC。prepare 预编译固定测试启动器并预载 ZIP 标准库。both 组合两者。移除该变量并重启实验实例即可关闭。独立筛选显示单独冻结未降低 CPU，主要收益来自 ZIP 预备。判题侧的 CPU 差值区间跨零。[Linux cgroup](../rust/crates/aios-cgroup/src/linux/cgroup_v2.rs) 在两臂都使用每代理单调后缀，避免为每个请求永久保存计数。后缀代表创建次序，不再按请求重计。
-
-[连续压力测试](../tools/nn/template_soak.py)使用四通道、每臂固定两个模板、1,024 个判题和 ZIP 工作对，ABBA 合计 4,096 对。组合每对 worker CPU 降 10.2%，次缺页降 5.1%，吞吐升 10.1%。独立采样 ZIP 验证子进程私有脏页的两次中位数均值降 25.5%，常驻 ZIP 模板多付约 614 KiB。不能将次缺页或私有脏页等同于写时复制量或 B4 共享上下文 PSS。
-
-复现使用 [reproduce.sh](../tools/nn/reproduce.sh) 的 `oneshot LABEL cow-both`，每次各档一个块。独立压力模式为 `template-soak LABEL screen ZIP SHA256` 及 `template-soak LABEL load ZIP SHA256 both`。接手工作区的 `notes/stability-20261213/` 保存启动、审计脚本和区间，证据在 `evidence/takeover/` 的 `stability-475ba735e6-20261213`、`cow-c9897c5fe4`、`stability-cow-c9897c5fe4-20261213`。单个守护进程受 121 次上限约束，仅验证了重复短批。下一步分解判题子进程的私有页及内核成本，保留原复判和两套独立测试。宽度 16 最坏 CPU 余量仅 0.53 ms，小时级稳定性尚未知。
-
-## 历史单块容量实验
-
-**在独立的 121 次容量实验中，组合预热两档均超过 110 单。** 默认配额保持 100 次，包含一个准备单，同一代理最多交付 99 单。原验收仍未通过。以下均为 NN 单块诊断。各档在新进程内按 ABBA 执行，120 个计量请求全部进入按时数和失败率的分母。完整下载 P95 用两次的完整下载合并后取最近秩。
-
-### 121 次实验的范围
-
-- [订单预算策略](../rust/crates/aios-web/src/bin/aiosd/order_budget.rs)由实验进程显式配置。只接受 `AIOS_NN_ORDER_MAX_CALLS=121`，要求委派 cgroup、工程评估器和在线工程模式。档案限于固定回环夹具。仅默认租户的在线订单项目使用该额度，别名与第二轮使用相同代理，通用查询和代理控制不能占用这个保留名称。其他代理仍为 100 次。没有调整每单 1 次、4096 输出上限、代理 200000 token、全局 1000 次和 1000000 token。
-- 每臂只有一个 aiosd 实例，重启会重建 DRF 内存账本。计量中断时整臂保留并标记失败。单租户环境的固定标签不提供多租户认证。跨重启的持久调用预留仍是后续需求。常规路径恢复旧任务时校验保存的租户和规范工程，缺失租户仅兼容默认租户，容量订单需显式身份。
-- [诊断驱动](../tools/nn/oneshot_diagnostic.py)对账固定身份、预算、输入输出 token、每单实际调用、回环日志、执行方式、回收及唯一物理发布。普通矩阵没有 121 次开关，驱动不接受通过通用 `--daemon-env` 传入该变量。
-
-| `81072d1ea0`，冷启动 → 双预热 | 宽度 16 | 宽度 32 |
-| --- | ---: | ---: |
-| 按时均数，含复判耗时的严格口径相同 | 73 → 119.5 | 70.5 → 120 |
-| HTTP 429 均数 | 47 → 0.5 | 49.5 → 0 |
-| 受理后预算拒绝 | 0 → 0 | 0 → 0 |
-| 下载 P95，ms | 2961 → 1428 | 3136 → 860 |
-| 整臂稳态 CPU，ms/交付 | 470.19 → 266.45 | 489.09 → 260.14 |
-
-两档组合臂各次按时为 119、120 和 120、120。相对于历史 R0 的下载 P95 分别低 53.17% 和 71.31%，属于跨批、不同预算的描述性比较。两核持续接满 8 单/秒只有 250 CPU·ms/单。外部独立复判约 152.37 / 148.37 ms，aiosd 约 34.64 / 34.38 ms。短批达标不能证明可持续接满。保持 3+2 独立复判和内部隔离，先测重复解析控制台记录的开销。
-
-### 控制台摘要的独立对照
-
-[JobStore](../rust/crates/aios-storage/src/job_store.rs)只为 `/api/status` 在最新 30 条窗口内保留六字段投影。每次重新按限长读取，只有字节完全相同才复用。超过 64 KiB 不缓存。损坏记录、符号链接、外部等长改写、活跃状态纠正、完整查询与恢复沿用原语义。原始内容至多 1.875 MiB，另计投影与分配开销。两臂都使用 121 次和双预热，候选单独开启 `AIOS_NN_STATUS_SUMMARY=1`。核对 `/core/status` 顶层 `console_summary` 的已发布快照，含准备阶段且可能滞后一轮刷新。
-
-| `475ba735e6`，双预热下摘要关 → 开 | 宽度 16 | 宽度 32 |
-| --- | ---: | ---: |
-| 按时均数，严格口径相同 | 120 → 120 | 120 → 120 |
-| 下载 P95，ms | 871.82 → 513.03 | 980.38 → 231.16 |
-| 排队 P95，ms | 297.86 → 70.23 | 425.40 → 6.04 |
-| aiosd CPU，ms/交付 | 34.21 → 25.88 | 34.13 → 25.08 |
-| 整臂稳态 CPU，ms/交付 | 261.85 → 253.07 | 262.82 → 239.89 |
-
-每臂两次均 120 单，全部 960 单独立复判通过。摘要节省守护进程 CPU 约 8.33 / 9.04 ms。宽度 32 的外部复判子进程 CPU 也从 150.22 降到 139.55 ms，不能将整臂差值全部归因于缓存。宽度 16 仍略超持续接满所需的 250 CPU·ms，宽度 32 的单块结果也不足以判定长稳。
-
-当时计划优先复测两档守护进程 CPU 及排队的稳定性，再针对可信模板派生后的写时复制，核对私有脏页和缺页。可以独立评估预载完成后冻结可信 Python 对象的收益，要求保留逐单隔离、真实执行、外部复判以及所有失败回执。禁止把模板进程 CPU、准备和排空成本移出 cgroup。两轮的证据与复核脚本见接手工作区 `notes/capacity-20261213/`、`evidence/takeover/cap-81072d1ea0/` 和 `evidence/takeover/cap-475ba735e6/`。移除摘要开关即可退回双预热，移除配额和双预热开关并重启独立实验实例即可恢复默认配置。
-
-### 原 100 次协议的历史诊断
-
-`313516fe21` 与 `b62597e173` 的发布二进制哈希相同。后者为诊断增加了排空后的预算计数。各项仍以原门槛判定，单块结果不作正式成绩。
-
-| 同版冷启动 → 组合预热 | 宽度 16 | 宽度 32 |
-| --- | ---: | ---: |
-| 每 120 单按时 | 72.5 → 99 | 72 → 99 |
-| 每 120 单 429 | 47.5 → 2 | 48 → 0.5 |
-| 每 120 单受理后预算失败 | 0 → 19 | 0 → 20.5 |
-| 下载 P95，ms | 3,066 → 1,560 | 3,095 → 1,488 |
-| 稳态整臂 CPU，ms/交付 | 476.65 → 278.66 | 480.19 → 277.68 |
-| 整臂内存峰值，MiB | 114.25 → 137.27 | 115.31 → 138.91 |
-
-每档 1 个 ABBA 块，396 个预热交付全部命中两个模板。预算失败共 79 个，不计入下载延迟但保留在分母。相对历史 R0 的 P95 描述性降幅为 48.84% / 50.40%。不可将这次对照外推到无预算拒绝的情况。每轮排空后有一个进程 PSS 不可读，订单树 PSS 未知。B4 全部 9 进程可读，51.017 → 43.057 MiB，下降 15.60%。完整记录在接手工作区 `notes/arch-20261213/analysis.md`，原始目录为 `evidence/takeover/arch-{313516fe21,b62597e173}/`。
-
-`native_engineering.rs::plan` 把补丁任务固定给 `order_service_patcher_agent`。`sdk.rs::chat_model` 按该名称预留调用和 token。`aios-scheduler/src/drf.rs::get_or_create_agent_locked` 默认给每个智能体 100 次、200,000 token。`ModelReservation::settle` 校正 token，不退回已用的调用次数。新诊断将 `/core/status` 的代理计数、全局计数、回环服务请求、逐单终态与物理发布事件对账。无下载的失败不进入下载 P95，始终进入 120 单分母。
-
-- 默认预算下仍未达标。另设的 121 次双臂对照只用于容量诊断，不改写旧成绩。
-- 工程改造应把预算归属、执行身份与排队身份分开。验证租户与项目边界，把调用和 token 的预留放在可持久化的准入阶段，用同一个请求键关联重试。确认未发起才回退预留，结果不明先对账。单列排队满、预算不足和已调用未完成，避免将失败后移。保留默认配额，单靠提前拒绝不会增加实际交付。
-- B4 发布端直接写密封映射已省约 8 MiB。专用入口和传输对照见[本轮结果](IMPACT.md)。B2 的无后台校验 CPU 中位数为每批 7,530 ms，对应预算仅 400 CPU·ms，单靠调度无法覆盖。
-
-## 当前接手分支的实验入口
-
-在 NN 的接手仓内加载原有离线环境后，使用 `bash tools/nn/reproduce.sh <动作> <标签> [参数]`。先按第 4 节冻结干净的 `candidate`。同一标签下串行执行，每次保存新输出目录。所有实验开关缺省关闭。下表只列诊断，正式评测入口不变。
-
-| 动作与参数 | 判断依据 |
+| 路径 | 生效条件与限制 |
 | --- | --- |
-| `zygote-test <标签>` | 真实委派必需。8 个控制协议单测、5 个 FD 单测、11 个一次性进程测试，加判题和 ZIP 冷热对照。检查实际运行数量、进程回收和命名空间，不能用无委派的跳过结果替代。 |
-| `oneshot <标签> smoke` | 同一发布版依次运行冷、仅 ZIP、仅判题、组合四臂。准备单和每个验证通过订单均核对 worker 类型、判题模式、ZIP 解包、回收、命名空间和发布。准备单不计入命中数。 |
-| `oneshot <标签> capacity-smoke` 和 `capacity` | 两臂配额 121 次。先在宽度 16 分别试 2 单，再在宽度 16、32 各跑冷、组合、组合、冷。 |
-| `oneshot <标签> summary-smoke` 和 `summary` | 两臂配额 121 次，均双预热。先试 2 单，再在两档各跑摘要关、开、开、关。检查命中及窗口上限。 |
-| `oneshot <标签> recovery` | 保留原功能回归。WAL 六点恢复单独启用组合模式，核对唯一发布、复用、下载、复判与 ZIP 执行身份。 |
-| `oneshot <标签> abba` | 每档一次冷、组合、组合、冷。逐臂保留原始记录和 `audit.json`，整块汇总为 `diagnostic.json`，`scored=false`。分别报告稳态、包含启动和准备单的 CPU，以及排空后 PSS。 |
-| `probe <标签> --track B4` 与追加 `--shared-put` | 同一 SDK 和数据，交叉检查未分段的整树 PSS。另跑 `context-timeline <标签>` 分解生成、写入、共享、释放原始字节、所有读者完成校验后的驻留。分段观测不计分。 |
-| `urgent-floor <标签>` | 无后台和 PSI 的计算诊断。保留原工作、绑核与回调边界。另用 `probe <标签> --track B2` 记录有后台的同条件诊断。 |
+| 通用原生 worker | [默认策略](../rust/crates/aios-proto/src/contracts.rs)启用 `no_new_privs` 和 rlimit，关闭 Landlock 和命名空间。 |
+| Python 补丁判题 | [启动器](../rust/crates/aios-worker/src/executor.rs)尝试设置 CPU、文件大小和文件描述符上限。分进程执行不保证文件系统或网络隔离。 |
+| ZIP 复验 | 委派模式下默认要求[严格 Landlock](../rust/crates/aios-cgroup/src/linux/sandbox.rs)。仅当[显式允许](../rust/crates/aios-worker/src/bin/aios-worker.rs) `AIOS_PROJECT_ZIP_ALLOW_LANDLOCK_ENOSYS=1` 且 ABI 查询返回 `ENOSYS` 时，改用[命名空间、只读根与 seccomp](../rust/crates/aios-cgroup/src/linux/sandbox/zip_namespace.rs)。 |
+| 可信模板 | 默认冷启动。`AIOS_NN_ONESHOT` 可预载判题、ZIP 或两者，每次派生新进程。放行前启动失败须确认尝试组已空，才可回退冷启动。 |
 
-`AIOS_NN_ONESHOT=zip|judge|both` 仅适用于有委派的工程任务。诊断驱动从当前 Python 解析可信的共享库路径，禁止通过驱动传入任意库。ZIP 仅支持 NN 已验证的命名空间策略，要求与冷路径相同的显式 Landlock ENOSYS 配置。自定义策略走冷路径。模板开闸前失败时清空并确认尝试组，回退会被诊断识别。关闭开关并重启自有实验进程即可恢复冷启动。`AIOS_NN_SHARED_PUT=1` 在创建原生上下文存储时读取，限 Linux 上至少 128 KiB 的精确 bytes 对象，每个存储最多暂存八个 FD。首次授权共享后沿用弱引用生命周期。
+## 重启后如何处理在途任务
 
-## 1. 从证据确定优先级
+- 启动时，[执行器](../rust/crates/aios-worker/src/executor.rs)在委派根检查遗留组，遇到未知组即拒绝清理。对识别出的智能体组执行 `cgroup.kill`，等组空后删除。工程队列从持久化记录重建待派发请求。显式恢复时先按工程阶段对账，在线补丁调用已开始却无确切结果时，阻止自动重放。
+- [工作流引擎](../rust/crates/aios-workflow/src/engine.rs)将运行中任务的租约写入预写日志（WAL）。当前 `worker_pid` 和 `cgroup_path` 均为空，[对账器](../rust/crates/aios-workflow/src/reconciler.rs)将该尝试视为已退出。只有租约标记幂等且恢复时仍声明可重放才重试，否则记失败。即使提供存活证据，`AttachRunning` 分支也只阻止恢复，并未接管进程。
+- [F5](../benchmarks_v2/fault_matrix.py) 通过 Python 绑定运行工作流。首个节点追加文件并提交结果后，基准用 SIGKILL 终止协调进程。恢复时允许 8 个摘要分支重放，核对分支结果和文件写入次数。这项测试未覆盖 `aiosd` 进程接管、跨重启预算和任意外部操作去重。另有[守护进程探针](../benchmarks_v2/verify_daemon_recovery.py)在第二次回环调用期间终止 `aiosd`，记录恢复响应。仅凭该探针不能认定已接管原进程。
 
-### 订单的两个比较对象
+## 压力反馈与内存共享
 
-每档每臂 20 次计量，每次 120 单，另有一笔准备单不计分。表中取两次矩阵各自的候选 B 臂，按时与 429 按 120 单折算。
+有委派时，服务尝试监听**资源压力（PSI）**事件，只对设为后台权重的组发起短时冻结。[冻结控制器](../rust/crates/aios-cgroup/src/linux/psi_trigger.rs)等待内核确认，超时撤销。触发、确认和恢复分别计数。[B2](../benchmarks_v2/noise_neighbors.py) 使用独立进程池与专用控制器。两核在 200 ms 内最多提供 400 CPU·ms，16 件同批平均仅 25 CPU·ms。触发次数无法证明急件按时完成。
 
-| 量 | R0 · 16 | R1 · 16 | R0 · 32 | R1 · 32 |
-| --- | ---: | ---: | ---: | ---: |
-| 按时数 | 71.55 | 77.00 | 72.10 | 76.60 |
-| 429 数 | 48.45 | 43.00 | 47.90 | 43.40 |
-| 下载 P95（ms） | 3,049.245 | 2,784.618 | 2,998.843 | 2,842.963 |
-| 每个验证通过订单的整臂 CPU（ms） | 480.21 | 440.45 | 477.08 | 444.54 |
-| 其中内部判题 worker（ms） | 180.02 | 141.77 | 178.54 | 142.88 |
-
-- 接手目标以 R0 为参照。两档各自要达到 ≥110 按时、≤5 个 429，下载 P95 ≤R0 原始值 × 0.70，约 **2,134.47 / 2,099.19 ms**。R1 比 R0 多 5.45 / 4.50 单，P95 下降 8.68% / 5.20%，三项均未达标。按完整汇总计算，每单 CPU 降 8.28% / 6.82%。
-- `benchmarks_v2/nn/order_stats.py::compare` 的 `goals.p95` 比较同一次 ABBA 的 A、B。两次 A 都是冻结 DeepOpt，R1 对自身 A 的 P95 降幅为 17.32% / 15.47%。报告时保留两列并写明各自的参照。
-- NN 上两次 `plan.json` 的 A 臂二进制和独立判题器哈希相同，`order_ab.py` 哈希不同。`e5cebdb` 补了进程识别回退。两轮各自有配对，跨轮 B 对 B 是描述性差值。比如宽度 16 的 R1 配对区间 [10.80, 12.45] 属于相对 DeepOpt 多交付的单数，不能套在 5.45 上。要估计改动本身的效应，用同一驱动直接配对上一版和候选。
-- `85c5a8e` 已让判题进程直接派生两套测试。O2 字节码缓存单轮开启为 72 / 72，关闭为 77 / 77，`1f6670f` 已撤回。保留为失败诊断。接手分支当前源码与 R1 标签不同，新提交要独立验证。
-
-### 两核的时间花在哪
-
-`order_ab.py::arm` 将客户端、回环模型、服务、worker 和外部判题器一起限在两核内。`order_stats.py` 用整臂 CPU 增量除以 `verified`，包含失败开销。以下取 R1，单位为每个验证通过订单的 CPU 毫秒。
-
-| 成本 | 宽度 16 | 宽度 32 | 可以改变什么 |
-| --- | ---: | ---: | --- |
-| 外部独立判题子进程 | 142.59 | 144.05 | 原协议固定，保留两次独立解释器 |
-| 内部补丁判题 worker | 141.77 | 142.88 | 复用可信初始化，每单独立执行 |
-| 内部 ZIP 复验 worker | 103.16 | 104.30 | 避免每单冷启并重新导入验证环境 |
-| 整臂减以上三项 | 52.94 | 53.30 | 其中 aiosd 约 42，驱动约 9，模型服务单列缺测 |
-
-两档平均占用约 1.96 核。持续接满 8 单/秒的理想均摊预算是 `2 × 1000 / 8 = 250 ms`。若 15 秒窗口只处理 115 单，对应 `30,000 / 115 ≈ 260.87 ms`。这些是容量估算。有限批次允许尾部排空，客户端也会排队，独立复判结束晚于下载，故它们不能直接判定 120 单是否达标。
-
-逐条读 R1 两档的 1,540 / 1,532 个通过订单，`performance.verify_evaluator` 中启动、引导和导入合计均值为 **90.64 / 91.40 ms**。计算与测试子进程另耗约 27.77 / 27.92 ms。`self_total_cpu_us` 已包含父进程各阶段，不再相加。ZIP 冷启动微测估算可省 77.52–79.38 ms。假设判题启动、引导与导入完全消除，ZIP 达到估算节省量，其他成本不变，整臂仍约 **270–276 ms/单**。实际还要付派生、隔离和控制器成本。接下来优先分解守护进程的 CPU 开销，再用双档实测判断目标是否可达。
-
-## 2. 订单执行架构
-
-```text
-计划到达 → 持久准入 → 派发 → 回环模型
-    ↓
-补丁判题 → 公开与隐藏用例分进程执行 → 确认回收
-    ↓
-构建并暂存 ZIP → 在隔离环境解包测试 → 确认回收
-    ↓
-持久化发布意图 → 唯一发布与回读 → 下载最后一字节 → 外部独立 3+2 复判
-```
-
-### 先验证一次性进程的边界（旧订单 R2）
-
-以下为整合前的历史起点。本地 `nn/takeover-r2@41bda02` 是从 `7ebb2bc` 分出的实验快照。`executor.rs` 仅给 `MathCalculate`、`TextStats` 选模板，`aiosd/sdk.rs` 的 `oneshot_zygote` 仍为 `None`。旧探针 20/20、首次工作 197.40 → 3.53 ms 只验证常驻模板的探测操作。原样跑订单无法验证 ZIP 或补丁预热。
-
-1. 获得本次 NN 试验授权后，在当前接手代码上整合实验差异，保持默认关闭。先解决两个静态问题。快照没有更新 `FILES.sha256`，且 `zygote-test` 在源码根运行 Cargo，工作区位于 `rust/`。让测试从 `$src/rust` 启动，保留指向源码根的 Python 路径。确认当次驱动支持该动作，`zygote-probe` 与 `zygote-test` 分开记录。
-2. 在 NN 做离线构建与委派 cgroup 测试。核实 `rust/crates/aios-worker/tests/zygote_oneshot.rs` 的 11 项确实执行，另查协议与 FD 单测。覆盖握手中断、只留标准描述符、身份与退出码、并发、超时、模板死亡、重复清理和零残留。跳过项记为未验证。
-3. 每种角色独立使用单线程可信模板。模板只加载固定代码，直接在本次资源组内创建子进程，关闭无关 FD，应用本次隔离策略后开闸。开闸前失败须确认没有运行中的尝试才可冷启动。开闸后结果不明则回收并对账，禁止自动重放。保留模板自身的 CPU、PSS、启动时间和整个父组资源峰值。
-4. 实验通过只证明已测条件下的派生和回收行为。若控制器串行等待拖住其他任务，先分开短握手和退出等待。若隔离或回收无法等价，保留原执行器，转向本节末尾不依赖预热的路线。
-
-### 两条可单独验证的路径
-
-| 设计项 | ZIP 复验（旧订单 R3，先做） | 补丁判题（旧订单 R4） |
-| --- | --- | --- |
-| 接入点 | `aios-web/src/bin/aiosd/native_engineering.rs::deliver` → `aios-worker/src/process_service.rs::verify_project_zip_measured` → `project_zip.rs::verify` | `aios-worker/src/executor.rs::PYTHON_RUNNER_SOURCE` → `aios/tool/engineering.py::run_multifile_check` → `_run_order_suites` |
-| 可复用内容 | 只预载归档验证所需的可信 Python 模块。一次性子进程运行同一份 `PYTHON_VERIFY`。如果最后仍执行 `Command::new(interpreter)`，就仍在付冷启动成本。 | 预载固定引导与 `engineering` 模块。每单仍校验 AST、写独立工作区、前后比对用例哈希，公开与隐藏各进一个新子进程。 |
-| 不可跨越的边界 | 只允许可信暂存归档，保留大小、成员、路径校验和真实解包测试。验证通过且已回收才记意图并发布。 | 保留冷路径的环境、资源限制、测试计数、源码摘要和错误语义。模板不得读候选文件、缓存通过结果或接触上一单状态。 |
-| 如何证明命中 | 核对 `artifact.zip_worker_spawn`、`zip_worker_receipt`、实际执行模式和复验结果，统计回落原因。 | 核对 `performance.verify_worker.spawn_method`，补记判题进程执行模式，逐单核对公开、隐藏回执和 CPU。 |
-
-下文和表中的 Rust crate 路径相对 `rust/crates/`。在 `aios-web/src/bin/aiosd/sdk.rs` 构造执行器时分别选择 ZIP、补丁判题的模板。两条路径只共享派生机制。ZIP 模板保持独立解释器的导入边界。NN 曾出现 Landlock ENOSYS，必须重新验证受支持的命名空间隔离和文件、网络探针。不能仅凭返回码认定隔离生效。
-
-**如何判断是否继续。** 用相同输入对照全冷启动、仅预热 ZIP、仅预热判题、两者都预热。先测成功单、错误补丁、坏归档、超时、控制器死亡及发布中断。正常样本核对预期命中数、实测命中数与回落数。排除 PID、计时及机制元数据后，成功和失败的结果都要与冷路径等价。状态泄漏、重复副作用、重复发布、未确认回收立即否决该路径。目标 worker CPU 下降但整臂无改善时，查模板、重复执行、节流和锁等待，暂缓扩大样本。
-
-**判题预载仍值得验证。** `tk-o-tools3` 的两次 G3 估算为 109.12 / 109.31 ms，超过旧计划 40 ms 筛选线，仍缺一次性派生验证。`engineering.py` 顶层已经导入 `unittest`，C6 与 C10 内容重叠，不能把 `G3_after_R1 ≈ 129 ms` 当作可兑现收益。优先用第 1 节真实订单的分段数据。
-
-### 不依赖预热的第二条路线
-
-- **缩小判题进程的职责。** 若预热不可用，先将判题必需的校验、可信夹具与测试执行从 `engineering.py` 的打包、演示、后端选择等依赖中拆出。保留同一份校验逻辑和公开接口，先测真实导入时间与整臂 CPU。重复订单只能复用可信静态输入，不能复用测试结论。这条路线可与冷启动直接配对。
-- **把持久化和通知从逐单重复工作变成共享服务。** 先分解约 42 ms 的守护进程 CPU，按任务记录序列化字节、状态扫描次数、持久化次数、等待与通知。只有对应项占比足够才动手。若重复写占主导，按日志序号合并同一持久化域内的提交，确认同步完成再唤醒依赖，失败向整批传播。若重复读取占主导，由提交事件更新按版本索引，保留重启重建和校准。WAL 的等待毫秒不能折成 CPU 节省。
-- **把订单占位与阶段执行分开。** 当前 `enqueue_with` 限总排队 32、每租户 8，`dispatch_one` 查活动槽，默认最多 4。R1 的准入排队 P95 约 1,831 / 1,881 ms。先记录各槽在等模型、占 CPU、等回收、等持久化的时间。只有出现空闲 CPU 和可运行任务并存，或足够容量下排队仍高，才试分阶段调度。保持总在途数与容量不变，分配模型、判题、发布的执行许可，等待 I/O 时归还执行许可，订单仍占原名额。按剩余截止预算、租户公平和等待年龄派发，禁止把队列转移到不可见的缓冲区。复测单租户及独立多租户防饥饿场景。
-
-若仍未达标，交付当前成本、尚可削减的实测分量和达标缺口。不要用扩大队列、转移独立判题器、改配额或提早停止计时填补差距。
-
-## 3. 其他三条路径
-
-### 共享上下文 · 从发布端消除重复驻留
-
-`paired-rc2` 的 8 读者 × 8 MiB 一次诊断为 51.951 → 51.747 MiB，降 0.393%。`system-rc3-final` 同格 40 个 AIOS 计量样本的中位数为 51.974 MiB。按前者基线估算，20% 要少 **10.39 MiB**。即使整份 8 MiB 堆拷贝都能释放，还需解释约 2.39 MiB。验收重新取配对基线。
-
-1. **找出驻留在哪个进程。** `benchmarks_v2/arena_fanout.py::measure` 生成 Python `body`，`aios-py/src/context_store.rs::put` 接成 `Vec<u8>`，`aios-storage/src/context_store.rs::shared_arena` 把堆载荷转入密封映射并缓存弱引用。已有 memfd 共享。`del body` 和释放 Vec 不能证明对应物理页已归还内核。先用独立诊断在生成、put、share、释放、全部读者校验后分解发布者与读者的匿名、文件、共享 PSS。原采样点保持在读者校验完成且仍持有映射时。
-2. **让大载荷只进入一次运行时存储。** 借用不可变 Python bytes，将数据一次写入待密封 memfd，密封后从只读映射计算摘要、去重、压缩或持久化，按原文件及目录同步、事务和 ACL 规则发布。缓存按容量、总字节及 FD 上限淘汰，读者仍校验密封位、摘要和权限。保留小对象、兼容输入和不支持 memfd 的回退实现。验证并发去重、撤权、读者晚退出、FD 耗尽、重启恢复和异常清理。
-3. **按进程分解结果选择下一步。** 若逐读者私有页足够大，试精简原生消费入口，只载入接收、验证、只读映射所需依赖。若剩余主要属于基准创建载荷或解释器，单列这部分，报告实际可达降幅。禁止只给候选改分配器、强制清堆或剔除发布者。树 PSS、`memory.peak`、CPU、线上字节和延迟分开报，任一进程 PSS 不可读时标记证据不完整。
-
-### 紧急批 · 先分离计算成本与调度延迟
-
-B2 的 `benchmarks_v2/noise_neighbors.py` 使用独立进程池和 `aios-psi-preempt`。16 个任务从同一时刻释放，最近秩 P95 是第 16 个完成时间。`paired-rc2` 候选为 4,745.18 ms。`system-rc3-final` 中 AIOS 的 60 个 B2 计量批次，960 件无一命中，最快 580.90 ms，各批最慢件中位数 4,728.06 ms。这些数不能直接归因给 `aiosd` 调度器。
-
-- 两个逻辑 CPU 在 200 ms 内最多提供 400 CPU·ms，16 件平均最多 **25 CPU·ms/件**，还没扣除派发和后台。诊断时保持相同校验算法、12,000 轮和绑核，记录单件及同批的进程 CPU、提交至首次运行、运行至完成和回调延迟。用同工作量、无后台的对照估计可消除的干扰。若同批必需计算量本身超预算，明确说明在此实现下单靠调度不能达标。换核、减少轮数、提前算好答案或改计时终点都不能计入原成绩。
-- 在守护进程中，沿 `aiosd/sdk.rs`、`aios-scheduler/src/drf.rs` 和 `aios-cgroup/src/linux/cgroup_v2.rs` 检查优先级能否从可信策略传到实际 worker 组。可为前台预留执行许可，空闲时让后台借用，后台按等待年龄恢复。由实际积压和截止预算触发，让 PSI 只补充压力信息。记录冻结请求、内核确认、超时撤销、解冻和权重恢复，超时或控制器退出均要清理。B2 与守护进程各自验证，保留后台吞吐、Jain 指数和饥饿样本，全零命中时 Jain 未定义。
-- **旧运行时 R4** 是冻结前升权。`tk-o-tools9` 的 V1、V2 分别确认 138/200、158/200，低于原计划 198/200。V3 只观察到 CPU 用量暂时不变。暂不采用这套升权策略。
-
-### N3 · 读延迟
-
-统一使用 [N3 v2 的独立测量口径](N3_SHARDED.md)报告当前成绩。复测时保留 160 条独立连接、统一放行、建连前到 EOF 和最近秩分位数。只将同客户端、同协议下的变化归因给系统。
-
-## 4. 在 NN 验证的顺序
-
-1. 在本地从 `NN-takeover-20261212/` 用 `bin/nn-run status` 核对接手分支、后台任务、锁和磁盘。用 `bin/nn-ro` 只读检查。用 `ssh -o BatchMode=yes -o StrictHostKeyChecking=yes NN` 登录，核对预先固定的主机密钥与系统指纹。重装后重新核实。开发账户 `aiosqa`，`D=/var/tmp/nn-bcae`，工作目录 `$D/repo-takeover`，保护原仓 `$D/repo` 与 `$D/frozen` 中的已有标签。先核对台账和授权范围。
-2. 新机制与测量改动分提交。检查分支差异、更新 `FILES.sha256`，干净提交后冻结新标签。`tools/nn/manifest.py` 从 Git 索引取文件列表，先暂存属于本次的文件，再生成清单并检查差异。实验使用同一驱动和同一判题器，冻结源码、依赖、机器、cgroup、开关及二进制哈希。
-3. 获准的实验先做 `candidate` 构建与专用测试，再做 `single`、故障恢复和单项消融。`tools/nn/reproduce.sh` 现有 `ablate` 只认 A1–A6、B1–B8。新开关需先贯通启动配置、驱动、回执及测试。订单实验只在真实路径命中后开展。没有命中时，记录为接入失败。
-4. 要做直接配对，使用 `benchmarks_v2/nn/order_matrix.py run` 显式指定 `--baseline`、`--base-source`、`--candidate`、`--candidate-source` 和全新 `--out`，并纳入同一串行锁和输入校验。现有 `reproduce.sh orders` 固定 A 为 DeepOpt。要直接估计相对接手版本的效果，将 A 设为已核验的 R0 源码和工件，另外保留 DeepOpt 对照。一个 ABBA 块仅作诊断，标准矩阵每档至少 10 个计量块，不能由单块替代。保留 `complete.json`、失败尝试、逐单记录、ZIP、发布观察和区间。
-5. 最后串行检查独立复判、六个中断窗口、SDK、压力与长稳，干净树验收。`accept_readback.py` 的 `n3_only` 和诊断 `developer_measurement` 都不能代替 N7。正式 B1–B6 用同次通过的工件，包含真实 LangGraph、AutoGen、Ray、Docker 和 Direct asyncio 对照。回退用单项关闭或恢复上一可验证版本，保留对照与失败标签。
-
-## 5. 证据索引
-
-以下本地路径相对 `NN-takeover-20261212/evidence/`。除矩阵和门禁记录外，单轮、微测、并排客户端及历史系统运行均为诊断。表中内容不会自动更新。
-
-| 问题 | 复核位置 |
-| --- | --- |
-| R0 / R1 | `takeover/tk-o-measure5/r0-summary.json`（`b416c1d`）和 `takeover/tk-o-p2/r1-summary.json`（`85c5a8e`）。已对照 NN 原文件 SHA-256。NN 原目录为 `$D/formal/orders-<标签>/`，查 `plan.json`、`summary.json` 和每块的 `attempt-*/complete.json`。 |
-| O2、派生及冷启 | `takeover/tk-o-pycache10/{single,ablate-d5}/`、`takeover/tk-o-tools2/zygote/summary.json`、`takeover/tk-o-tools3/coldstart-{1,2}/results.json` 的 `formulas` |
-| 急件和 PSS | `paired-rc2/{baseline,candidate}-runs.jsonl`，`system-rc3-final/runs.jsonl` 中 `warmup=false` 且 `arm=aios`，`takeover/tk-o-tools9/micro-freezer/run/result.json` |
-| N3 与 N7 | [NN 测量协议与版本](N3_SHARDED.md) |
-| 两种 R4 的历史筛选条件 | 工作区 `notes/plan-orders/plan.md` 的 M3、`notes/plan-runtime/plan.md` 的 M2，均相对 `NN-takeover-20261212/`。旧计划中的编号、阈值和命令只作溯源。 |
-
-### 复算 R1 的启动成本
-
-在有权只读访问 NN 证据的环境中运行。以下代码只读两档计量块的 B 臂，核对逐单文件哈希、完整请求数和通过数。它不启动服务，也不重跑判题。
-
-```python
-from hashlib import sha256
-import json
-from pathlib import Path
-from statistics import fmean
-
-root = Path("/var/tmp/nn-bcae/formal/orders-tk-o-p2")
-summary = json.loads((root / "summary.json").read_bytes())
-assert summary["all_blocks_complete"]
-for width in ("16", "32"):
-    result = summary["widths"][width]
-    totals = []
-    attempts = 0
-    for i in range(result["measured_blocks"]):
-        block = root / f"w{width}/measure-{i:02d}"
-        seal, = block.glob("attempt-*/complete.json")
-        hashes = json.loads(seal.read_bytes())
-        for arm in ("1-B", "2-B"):
-            key = f"{arm}/rows.jsonl"
-            data = (seal.parent / key).read_bytes()
-            assert sha256(data).hexdigest() == hashes[key]
-            rows = [json.loads(line) for line in data.splitlines()]
-            assert sorted(row["index"] for row in rows) == list(range(120))
-            attempts += len(rows)
-            for row in rows:
-                if row["verified"]:
-                    t = row["performance"]["verify_evaluator"]
-                    totals.append(sum(t[k] for k in (
-                        "launch_cpu_us", "bootstrap_cpu_us", "engine_import_cpu_us"
-                    )) / 1000)
-    assert attempts == result["arms"]["B"]["attempts"] == 2400
-    assert len(totals) == result["arms"]["B"]["verified"]
-    print(width, len(totals), round(fmean(totals), 2))
-```
+[上下文存储](../rust/crates/aios-storage/src/context_store.rs)每次共享前检查读者 ACL。Linux 跨进程共享通过 [SCM_RIGHTS](../rust/crates/aios-ipc/src/unix_fd.rs) 传递密封 memfd，[接收端](../rust/crates/aios-storage/src/shared_arena.rs)校验密封位、长度和摘要后读取只读映射。撤权不能收回已发出的描述符。[Python 发布端](../rust/crates/aios-py/src/context_store.rs)默认先复制到堆，`AIOS_NN_SHARED_PUT=1` 可将至少 128 KiB 的原生 `bytes` 写入 memfd 后密封。精简 SDK 和专用读者需另行启用。整树 PSS、IPC 字节和模型 token 分别计量。

@@ -1,17 +1,15 @@
-# Phase 7 升级与回退验收
+# 升级与回退工具
 
-从解包目录执行。只使用合成工程、离线固定响应和独占目录。R6、当前 Python 和当前 Rust 由独立进程加载。
+在本仓库根目录执行。先将 `AIOS_R6_ROOT` 指向单独准备的 R6 参考源码目录。这一兼容性流程不属于当前研究版的性能成绩。只使用合成工程、离线固定响应和独占目录。R6、当前 Python 和当前 Rust 由独立进程加载。
 
 ```sh
-python -B handoff.py verify
-python -B smoke.py
-python -B aios-proj3/tools/phase7/verify_upgrade_rollback.py --help
-python -B aios-proj3/tools/phase7/verify_upgrade_rollback.py \
-  --r6-root reference-r6/aios-proj3 --current-root aios-proj3 \
+python3 -B tools/phase7/verify_upgrade_rollback.py --help
+python3 -B tools/phase7/verify_upgrade_rollback.py \
+  --r6-root "$AIOS_R6_ROOT" --current-root "$PWD" \
   --work ../phase7-work --out ../phase7-evidence
 ```
 
-`--work` 和 `--out` 使用两个新目录。重复运行时另选目录。Windows PowerShell 可把各命令写成一行。使用已安装 Pillow 的 Python 3.11 或更新版本。把本阶段源码构建的 wheel 安装到独立虚拟环境，从该环境的 Python 运行验收，再传入 `--wheel PATH` 核对实际导入的扩展哈希。Worker 会自行设置导入路径，运行时依赖应安装到同一个解释器环境。编译命令和许可约定见任务包 `START_HERE.md`。
+`--work` 和 `--out` 使用两个新目录。重复运行时另选目录。Windows PowerShell 可把各命令写成一行。使用已安装 Pillow 的 Python 3.11 或更新版本。把本阶段源码构建的 wheel 安装到独立虚拟环境，从该环境的 Python 运行验收，再传入 `--wheel PATH` 核对实际导入的扩展哈希。Worker 会自行设置导入路径，运行时依赖应安装到同一个解释器环境。项目入口见[仓库说明](../../README.md)。
 
 每轮写出 `matrix.json`、`SUMMARY.md`、各次探针的真实退出码、导入入口/版本/进程号以及备份清单。 `pass` 表示该格已执行并通过，`fail` 表示执行异常或断言失败，`blocked` 记录缺失依赖或上游证据。普通模式允许未就绪的格保留为 `blocked`，有已执行的失败格时返回非零。 `--require-final` 要求全部格通过。
 
@@ -23,20 +21,20 @@ python -B aios-proj3/tools/phase7/verify_upgrade_rollback.py \
 4. 备份回退恢复旧时间点到另一个新目录，再启动旧服务复验。升级后的新增记录仍在升级后备份中。工具先校验暂存目录，再发布到原先不存在的目标。故障后遗留的暂存目录只供诊断，新一轮可用同一个尚未发布的目标名。
 
 ```sh
-python -B aios-proj3/tools/phase7/backup.py --help
+python3 -B tools/phase7/backup.py --help
 ```
 
-## 最终集成门禁
+## 升级兼容性的完整检查
 
 对集成源码、所用 wheel 和独立二进制执行。目标主机提供空的专用 cgroup v2 子树，其中 `cpu`、`memory`、`pids` 已启用。
 
 ```sh
-python -B aios-proj3/tools/phase7/verify_upgrade_rollback.py \
-  --r6-root reference-r6/aios-proj3 --current-root aios-proj3 \
+python3 -B tools/phase7/verify_upgrade_rollback.py \
+  --r6-root "$AIOS_R6_ROOT" --current-root "$PWD" \
   --require-final --candidate-commit "$AIOS_CANDIDATE_COMMIT" \
   --wheel "$AIOS_RELEASE_WHEEL" --aiosd "$AIOS_RELEASE_BIN" \
   --cgroup-root "$AIOS_TEST_CGROUP_ROOT" \
   --work ../phase7-final-work --out ../phase7-final-evidence
 ```
 
-最终门禁还会通过独立 `aiosd` 回环 HTTP 读取旧会话和交付 ZIP、写入测试标记、重启和验证回退。工作流门禁要求实际观察到运行中的未折叠 WAL 和旧程序预检拒绝，同时验证完成态可在 R6 中读回。Phase 1 包内仅有占位 Web crate，最终发布二进制与集成 WAL 由后续集成版本提供。
+此检查还会通过独立 `aiosd` 回环 HTTP 读取旧会话和交付 ZIP、写入测试标记、重启和验证回退。工作流门禁要求实际观察到运行中的未折叠 WAL 和旧程序预检拒绝，同时验证完成态可在 R6 中读回。
