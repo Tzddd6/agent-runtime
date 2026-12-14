@@ -1,10 +1,22 @@
 # Agent Runtime · Joint 2.0
 
-[N3 v2 独立验收说明](docs/N3_SHARDED.md) · 默认保留原单事件循环。新版测量使用多进程 epoll，原版失败记录仍有效。
-
 本分支发布 Rust 联合调度器 Joint 2.0。它按预计按时交付量选择任务组合，用实际交付反馈和动态资源成本处理同分方案。在 NN 同条件离线对照中，Joint 2.0 按时完成 300/864 个异构工作包，初版 joint 完成 285/864。实验开关默认关闭。
 
 [设计、结果和复现方法](docs/JOINT2.md) · [逐臂计量数据](docs/JOINT2_MEASUREMENTS.csv) · [Rust 源码](rust/crates/aios-scheduler/src/joint2.rs)
+
+## NN 验收 · 2026-12-14
+
+[833a45c](https://github.com/Tzddd6/agent-runtime/commit/833a45ca2a232dcc317062601e59bfc5bdc59954) 在 **N3 v2 独立口径下通过 N0–N7**。正式验收使用离线回环模型，保留 openEuler 的 Landlock ENOSYS 兼容降级。
+
+| N3 读压测 | HTTP 200 | 实际并发峰值 | 端到端 P95 | 判定 |
+|---|---:|---:|---:|---|
+| 新版正式 · 160 并发 | 160/160 | 160 | **3.115 ms** | 通过 ≤5 ms 门槛 |
+| 新版附加 · 1,000 并发 | 1,000/1,000 | 1,000 | 23.164 ms | 记录延迟 |
+| 原版 · 2a2b70b 两次正式复测 | 各 160/160 | 各 160 | 19.685 / 35.461 ms | 两次 N3、N7 均失败 |
+
+**默认仍用原版单事件循环。** 显式传入 `--n3-sharded-v2` 才启用八进程 epoll 压测客户端。每次请求独立建连，从创建套接字前计时到读完 EOF，按全量成功请求取最近秩 P95。新版按实际请求区间复核并发峰值，使用更多客户端资源。两种口径分别报告，不能将差值归为 Rust 服务端提速。
+
+[完整验收报告](docs/NN_ACCEPTANCE_20261214.md) · [新版测量与复现](docs/N3_SHARDED.md) · [正式 N3 数据](https://github.com/Tzddd6/agent-runtime/releases/download/nn-n3-v2-20261214-833a45c/N3-833a45c.json) · [N7 总结](https://github.com/Tzddd6/agent-runtime/releases/download/nn-n3-v2-20261214-833a45c/N7-833a45c.json) · [脱敏证据包](https://github.com/Tzddd6/agent-runtime/releases/download/nn-n3-v2-20261214-833a45c/NN-evidence-833a45c.zip) · [校验清单](https://github.com/Tzddd6/agent-runtime/releases/download/nn-n3-v2-20261214-833a45c/SHA256SUMS)
 
 下文保留 2026-12-06 的 DeepOpt 历史说明、下载和验收记录。它们对应旧版交付包，Joint 2.0 的工作包实验与旧订单赛道分开报告。
 
