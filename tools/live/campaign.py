@@ -2,13 +2,12 @@
 import argparse
 from collections import Counter
 import hashlib
-import json
 import os
 from pathlib import Path
 import resource
 import sys
-import time
 
+from analyze_live import PAIR_SEEDS, interrupted_first
 from release_workload import audit
 from runtime_probe import Upstream, launch, pack, require
 
@@ -46,8 +45,7 @@ def reconcile(rt, logs, receipts, upstream):
 
 def paired(args, rt, upstream):
     receipts = []
-    seeds = {'preflight': [8599], 'paired': range(8600, 8610), 'replication': range(8610, 8620)}
-    for seed in seeds[args.phase]:
+    for seed in PAIR_SEEDS[args.phase]:
         order = ['full', 'indexed']
         if seed % 2:
             order.reverse()
@@ -81,7 +79,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--credentials-fd', type=int, required=True)
     parser.add_argument('--model', required=True)
-    parser.add_argument('--phase', choices=['preflight', 'paired', 'replication', 'online'], required=True)
+    parser.add_argument('--phase', choices=['preflight', 'paired', 'replication', 'online', 'scale'], required=True)
     parser.add_argument('--scheduler', type=Path, help='Rust live_admission binary for --phase online')
     parser.add_argument('--binary', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
@@ -98,26 +96,27 @@ def main():
         from live_matrix import MAX_CALLS, campaign
         require(args.scheduler and args.scheduler.is_file(), 'scheduler')
         limit = MAX_CALLS
+    elif args.phase == 'scale':
+        from context_scale import campaign, REQUESTS
+        limit = REQUESTS
     else:
-        limit = {'preflight': 4, 'paired': 40, 'replication': 40}[args.phase]
+        limit = 4 * len(PAIR_SEEDS[args.phase])
+    binaries = {name: sha(args.binary.parent / name) for name in ('aiosd', 'aios-model-service', 'aios-worker')}
     prior = None
     if args.resume_first:
-        first = json.loads(args.resume_first.read_text())
-        require(args.phase == 'paired' and args.resume_first.name == '8600-0-full.json'
-                and first['seed'] == 8600 and first['mode'] == 'full'
-                and len(first['receipts']) == 2, 'first arm')
+        require(args.phase == 'paired', 'first arm phase')
+        _, prior = interrupted_first(args.resume_first, args.model, binaries, set())
         limit -= 2
-        prior = sha(args.resume_first)
     spending = 6
     write(args.out, 'plan', dict(phase=args.phase, request_limit=limit, prior=prior, model=args.model,
           reasoning_effort='low', max_tokens=768, soft_delta_cny=spending, retries=0,
-          binaries={name: sha(args.binary.parent / name) for name in ('aiosd', 'aios-model-service', 'aios-worker')},
+          binaries=binaries,
           source={p.name: sha(p) for p in Path(__file__).parent.glob('*.py')},
           limits={k: (root / k).read_text().strip() for k in ('cpu.max', 'memory.max', 'memory.swap.max')}))
     u = Upstream(args.credentials_fd, limit, spending)
     with launch(args.binary, u, args.model, attempts) as rt:
         require(rt.status()['used'] == 0 and rt.status()['enforcement'] == 'cgroup_v2', 'guard')
-        if args.phase == 'online':
+        if args.phase in ('online', 'scale'):
             campaign(args, rt, u)
         else:
             paired(args, rt, u)

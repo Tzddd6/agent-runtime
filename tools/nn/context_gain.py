@@ -8,6 +8,7 @@ Publisher/reader snapshots run in independent, unscored preflight processes.
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 from random import Random
@@ -174,6 +175,8 @@ def validate(row):
             and not cg["memory_events"]["oom_kill"], "cgroup limit failure")
     row["memory_peak_bytes"] = cg["memory_peak_bytes"]
     row["cpu_usage_usec"] = cg["cpu_stat"]["usage_usec"]
+    require(all(type(value) is int and value > 0 for value in
+                (row["memory_peak_bytes"], row["cpu_usage_usec"])), "invalid cgroup counters")
     if row["action"] == "verify-store":
         require(row["store_verified"] is True, "context storage regression")
         return
@@ -183,6 +186,9 @@ def validate(row):
     require(row["reader_processes"] == count and len(row["handoff_latency_ns"]) == count
             and row["acl_denied"] is True and row["context_sha256"] == EXPECTED_SHA256,
             "wrong input, ACL or fanout")
+    require(all(type(value) in (int, float) and math.isfinite(value) and value > 0
+                for value in [row["latency_ns"], *row["handoff_latency_ns"]]),
+            "invalid reader timing")
     if row["action"] == "copy":
         payload = count * PARAMETERS["bytes"]
         require(row["application_payload_argument_bytes"] == payload
@@ -268,6 +274,7 @@ def campaign(args, frozen, scratch):
                     row.update(isolated(root, run_id, action, profile, profiles[profile], scratch))
                 validate(row)
             except Exception as error:
+                row["status"] = "failed"
                 row["failure"] = repr(error)
                 raise
             finally:

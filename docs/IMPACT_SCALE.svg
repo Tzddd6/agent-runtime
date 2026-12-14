@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="569" viewBox="0 0 1100 569" role="img" aria-labelledby="k d">
+<title id="k">把同一项任务交给更多读者，给模型更多无关记录</title><desc id="d">两项独立对照。左侧是供应方计量的模型输入，右侧是所有进程仍持有上下文时的整树物理内存。</desc>
+<rect width="1100" height="569" fill="#ffffff"/>
+<g font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" style="font-variant-numeric:tabular-nums">
+<text x="28" y="34" fill="#4a6172" font-size="17" font-weight="500" text-anchor="start">01     /     真实模型</text>
+<text x="28" y="79" fill="#162e3d" font-size="26" font-weight="700" text-anchor="start">按引用读取，输入量保持稳定</text>
+<text x="28" y="114" fill="#4a6172" font-size="17" font-weight="400" text-anchor="start">同一工单 · 每档 6 对 · 固定目标服务和判定规则</text>
+<text x="576" y="34" fill="#4a6172" font-size="17" font-weight="500" text-anchor="start">02     /     NN 物理内存</text>
+<text x="576" y="79" fill="#162e3d" font-size="26" font-weight="700" text-anchor="start">共享一份 8 MiB 上下文</text>
+<text x="576" y="114" fill="#4a6172" font-size="17" font-weight="400" text-anchor="start">同一载荷 · 每档 5 个 ABBA 块 · 完整 SDK 和读者</text>
+<line x1="549" y1="20" x2="549" y2="544" stroke="#dce4e7" stroke-width="1" stroke-dasharray="none"/>
+<text x="31" y="153" fill="#4a6172" font-size="16" font-weight="400" text-anchor="start">平均输入 token</text>
+<line x1="87" y1="405" x2="495" y2="405" stroke="#dce4e7" stroke-width="1" stroke-dasharray="none"/>
+<text x="75" y="411" fill="#4a6172" font-size="15" font-weight="400" text-anchor="end">0</text>
+<line x1="87" y1="345.5882352941176" x2="495" y2="345.5882352941176" stroke="#dce4e7" stroke-width="1" stroke-dasharray="none"/>
+<text x="75" y="351.5882352941176" fill="#4a6172" font-size="15" font-weight="400" text-anchor="end">1,000</text>
+<line x1="87" y1="286.1764705882353" x2="495" y2="286.1764705882353" stroke="#dce4e7" stroke-width="1" stroke-dasharray="none"/>
+<text x="75" y="292.1764705882353" fill="#4a6172" font-size="15" font-weight="400" text-anchor="end">2,000</text>
+<line x1="87" y1="226.76470588235296" x2="495" y2="226.76470588235296" stroke="#dce4e7" stroke-width="1" stroke-dasharray="none"/>
+<text x="75" y="232.76470588235296" fill="#4a6172" font-size="15" font-weight="400" text-anchor="end">3,000</text>
+<text x="105" y="430" fill="#162e3d" font-size="17" font-weight="500" text-anchor="middle">4</text>
+<text x="197.5" y="430" fill="#162e3d" font-size="17" font-weight="500" text-anchor="middle">12</text>
+<text x="475" y="430" fill="#162e3d" font-size="17" font-weight="500" text-anchor="middle">36</text>
+<line x1="105" y1="366.52098039215684" x2="197.5" y2="329.98274509803923" stroke="#375ba8" stroke-width="3" stroke-dasharray="none"/>
+<line x1="197.5" y1="329.98274509803923" x2="475" y2="215.54578431372548" stroke="#375ba8" stroke-width="3" stroke-dasharray="none"/>
+<circle cx="105" cy="366.52098039215684" r="5" fill="#375ba8"/>
+<text x="105" y="353.52098039215684" fill="#375ba8" font-size="17" font-weight="600" text-anchor="middle">648</text>
+<circle cx="197.5" cy="329.98274509803923" r="5" fill="#375ba8"/>
+<text x="197.5" y="316.98274509803923" fill="#375ba8" font-size="17" font-weight="600" text-anchor="middle">1,263</text>
+<circle cx="475" cy="215.54578431372548" r="5" fill="#375ba8"/>
+<text x="475" y="202.54578431372548" fill="#375ba8" font-size="17" font-weight="600" text-anchor="middle">3,189</text>
+<line x1="105" y1="389.75098039215686" x2="197.5" y2="389.75098039215686" stroke="#037267" stroke-width="3" stroke-dasharray="7 4"/>
+<line x1="197.5" y1="389.75098039215686" x2="475" y2="389.75098039215686" stroke="#037267" stroke-width="3" stroke-dasharray="7 4"/>
+<rect x="100" y="384.75098039215686" width="10" height="10" rx="1" fill="#037267"/>
+<text x="136" y="376.75098039215686" fill="#037267" font-size="17" font-weight="600" text-anchor="middle">257</text>
+<rect x="192.5" y="384.75098039215686" width="10" height="10" rx="1" fill="#037267"/>
+<text x="197.5" y="376.75098039215686" fill="#037267" font-size="17" font-weight="600" text-anchor="middle">257</text>
+<rect x="470" y="384.75098039215686" width="10" height="10" rx="1" fill="#037267"/>
+<text x="475" y="376.75098039215686" fill="#037267" font-size="17" font-weight="600" text-anchor="middle">257</text>
+<text x="283" y="459" fill="#4a6172" font-size="16" font-weight="400" text-anchor="middle">语料中的服务数</text>
+<text x="578" y="153" fill="#4a6172" font-size="16" font-weight="400" text-anchor="start">整树 PSS 中位数（MiB）</text>
+<line x1="634" y1="405" x2="1042" y2="405" stroke="#dce4e7" stroke-width="1" stroke-dasharray="none"/>
+<text x="622" y="411" fill="#4a6172" font-size="15" font-weight="400" text-anchor="end">0</text>
+<line x1="634" y1="360.1111111111111" x2="1042" y2="360.1111111111111" stroke="#dce4e7" stroke-width="1" stroke-dasharray="none"/>
+<text x="622" y="366.1111111111111" fill="#4a6172" font-size="15" font-weight="400" text-anchor="end">40</text>
+<line x1="634" y1="315.22222222222223" x2="1042" y2="315.22222222222223" stroke="#dce4e7" stroke-width="1" stroke-dasharray="none"/>
+<text x="622" y="321.22222222222223" fill="#4a6172" font-size="15" font-weight="400" text-anchor="end">80</text>
+<line x1="634" y1="270.33333333333337" x2="1042" y2="270.33333333333337" stroke="#dce4e7" stroke-width="1" stroke-dasharray="none"/>
+<text x="622" y="276.33333333333337" fill="#4a6172" font-size="15" font-weight="400" text-anchor="end">120</text>
+<line x1="634" y1="225.44444444444446" x2="1042" y2="225.44444444444446" stroke="#dce4e7" stroke-width="1" stroke-dasharray="none"/>
+<text x="622" y="231.44444444444446" fill="#4a6172" font-size="15" font-weight="400" text-anchor="end">160</text>
+<text x="652" y="430" fill="#162e3d" font-size="17" font-weight="500" text-anchor="middle">1</text>
+<text x="704.8571428571429" y="430" fill="#162e3d" font-size="17" font-weight="500" text-anchor="middle">2</text>
+<text x="810.5714285714286" y="430" fill="#162e3d" font-size="17" font-weight="500" text-anchor="middle">4</text>
+<text x="1022" y="430" fill="#162e3d" font-size="17" font-weight="500" text-anchor="middle">8</text>
+<line x1="652" y1="345.65318467881946" x2="704.8571428571429" y2="327.0187065972222" stroke="#375ba8" stroke-width="3" stroke-dasharray="none"/>
+<line x1="704.8571428571429" y1="327.0187065972222" x2="810.5714285714286" y2="290.48072916666666" stroke="#375ba8" stroke-width="3" stroke-dasharray="none"/>
+<line x1="810.5714285714286" y1="290.48072916666666" x2="1022" y2="217.66341145833334" stroke="#375ba8" stroke-width="3" stroke-dasharray="none"/>
+<circle cx="652" cy="345.65318467881946" r="5" fill="#375ba8"/>
+<text x="652" y="332.65318467881946" fill="#375ba8" font-size="17" font-weight="600" text-anchor="middle">52.9</text>
+<circle cx="704.8571428571429" cy="327.0187065972222" r="5" fill="#375ba8"/>
+<text x="704.8571428571429" y="314.0187065972222" fill="#375ba8" font-size="17" font-weight="600" text-anchor="middle">69.5</text>
+<circle cx="810.5714285714286" cy="290.48072916666666" r="5" fill="#375ba8"/>
+<text x="810.5714285714286" y="277.48072916666666" fill="#375ba8" font-size="17" font-weight="600" text-anchor="middle">102.0</text>
+<circle cx="1022" cy="217.66341145833334" r="5" fill="#375ba8"/>
+<text x="1022" y="204.66341145833334" fill="#375ba8" font-size="17" font-weight="600" text-anchor="middle">166.9</text>
+<line x1="652" y1="354.12683919270836" x2="704.8571428571429" y2="353.804638671875" stroke="#037267" stroke-width="3" stroke-dasharray="7 4"/>
+<line x1="704.8571428571429" y1="353.804638671875" x2="810.5714285714286" y2="353.03091905381945" stroke="#037267" stroke-width="3" stroke-dasharray="7 4"/>
+<line x1="810.5714285714286" y1="353.03091905381945" x2="1022" y2="351.8286946614583" stroke="#037267" stroke-width="3" stroke-dasharray="7 4"/>
+<rect x="647" y="349.12683919270836" width="10" height="10" rx="1" fill="#037267"/>
+<text x="652" y="378.12683919270836" fill="#037267" font-size="17" font-weight="600" text-anchor="middle">45.3</text>
+<rect x="699.8571428571429" y="348.804638671875" width="10" height="10" rx="1" fill="#037267"/>
+<text x="704.8571428571429" y="377.804638671875" fill="#037267" font-size="17" font-weight="600" text-anchor="middle">45.6</text>
+<rect x="805.5714285714286" y="348.03091905381945" width="10" height="10" rx="1" fill="#037267"/>
+<text x="810.5714285714286" y="377.03091905381945" fill="#037267" font-size="17" font-weight="600" text-anchor="middle">46.3</text>
+<rect x="1017" y="346.8286946614583" width="10" height="10" rx="1" fill="#037267"/>
+<text x="1022" y="375.8286946614583" fill="#037267" font-size="17" font-weight="600" text-anchor="middle">47.4</text>
+<text x="830" y="459" fill="#4a6172" font-size="16" font-weight="400" text-anchor="middle">同时读取的进程数</text>
+<circle cx="89" cy="180" r="5" fill="#375ba8"/>
+<text x="103" y="186" fill="#4a6172" font-size="16" font-weight="400" text-anchor="start">全量读取</text>
+<rect x="234" y="175" width="10" height="10" rx="1" fill="#037267"/>
+<text x="253" y="186" fill="#4a6172" font-size="16" font-weight="400" text-anchor="start">按引用读取</text>
+<circle cx="638" cy="180" r="5" fill="#375ba8"/>
+<text x="652" y="186" fill="#4a6172" font-size="16" font-weight="400" text-anchor="start">逐个复制</text>
+<rect x="783" y="175" width="10" height="10" rx="1" fill="#037267"/>
+<text x="802" y="186" fill="#4a6172" font-size="16" font-weight="400" text-anchor="start">共享只读映射</text>
+<line x1="29" y1="477" x2="520" y2="477" stroke="#dce4e7" stroke-width="1" stroke-dasharray="none"/>
+<line x1="578" y1="477" x2="1069" y2="477" stroke="#dce4e7" stroke-width="1" stroke-dasharray="none"/>
+<text x="29" y="508" fill="#037267" font-size="20" font-weight="600" text-anchor="start">36 项服务时，平均输入减少 92.0%</text>
+<text x="29" y="540" fill="#4a6172" font-size="16" font-weight="400" text-anchor="start">独立复验通过　全量 17/18　按引用 16/18</text>
+<text x="578" y="508" fill="#037267" font-size="20" font-weight="600" text-anchor="start">8 个读者时，整树少占 119.6 MiB</text>
+<text x="578" y="540" fill="#4a6172" font-size="16" font-weight="400" text-anchor="start">计入发布者与所有读者，在全部摘要验证后采样</text>
+</g></svg>

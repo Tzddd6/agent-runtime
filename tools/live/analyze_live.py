@@ -1,6 +1,7 @@
 """Check typed receipts without network access. No prompts, responses or upstream credentials required."""
 import argparse
 from collections import Counter
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -12,6 +13,9 @@ from runtime_probe import digest, pack, require
 
 FIELDS = ('prompt', 'completion', 'total', 'cached', 'reasoning')
 MODES = ('full', 'indexed')
+PAIR_SEEDS = {'preflight': (8599,), 'paired': range(8600, 8610), 'replication': range(8610, 8620)}
+FIRST = '8600-0-full.json'
+CGROUP_LIMITS = {'cpu.max': '200000 100000', 'memory.max': '1073741824', 'memory.swap.max': '0'}
 
 
 def read(path):
@@ -26,16 +30,16 @@ def stats(values):
                 sum=sum(data))
 
 
-def check_receipts(row, seen):
-    target, chunks, truth, expected = dataset(row['seed'])
+def check_receipts(row, seen, *, corpus=dataset, groups=16):
+    target, chunks, truth, expected = corpus(row['seed'])
     require(row['corpus'] == digest(pack([target, chunks])), 'corpus')
     calls = row['receipts']
     logs = row['syscalls']
     require(len(logs) == len({x['id'] for x in logs}), 'syscall collision')
     queries = [x for x in logs if x['target'] == 'llm']
-    require(len(calls) == len(queries) <= row['stages'], 'call count')
-    for q, r in zip(queries, calls):
-        require(q['agent'] == r['agent'] and r['max_tokens'] == 768, 'profile')
+    require(type(row['verified']) is bool and len(calls) == len(queries) <= row['stages'], 'call count')
+    for q, r, role in zip(queries, calls, ('extractor', 'reviewer', 'approver')):
+        require(q['agent'] == r['agent'] == role and r['max_tokens'] == 768, 'profile')
         if r.get('verified_receipt'):
             require(q['status'] == r['http'] == 200 and r['relay'] and r['model_match']
                     and r['id_hash'] not in seen and r['finish'] == 'stop'
@@ -50,7 +54,7 @@ def check_receipts(row, seen):
                 and sum(x['status'] != 200 for x in logs) == 1 and
                 [x['target'] for x in logs if x['target'] in ('tool', 'storage')]
                 == ['tool', 'storage', 'storage'], 'subsystem')
-        require(row['published'] == 16 and ((row['mode'] == 'full' and row['fetched'] == 16) or
+        require(row['published'] == groups and ((row['mode'] == 'full' and row['fetched'] == groups) or
                 (row['mode'] == 'indexed' and 1 <= row['fetched'] <= 3)), 'view')
     return calls
 
@@ -99,46 +103,95 @@ def check_ledger(check, rows, logs):
     all_calls = [x for r in rows for x in r['receipts']]
     require(status['enforcement'] == 'cgroup_v2' and status['used'] == len(all_calls)
             and Counter(status['agents']) == Counter(x['agent'] for x in all_calls), 'budget')
-    if 'history' in check:
-        require(len(check['history']) == len(logs), 'history length')
+    if logs is None:  # Budget-only legacy preflight.
+        return
+    if logs:
+        require('history' in check and len(check['history']) == len(logs), 'history length')
         for src, trace in zip(logs, check['history']):
             require(src['id'] == trace['id'] and src['status'] == trace['status_code']
                     and src['agent'] == trace['agent_name'] and src['target'] == trace['target'].lower()
                     and (src['status'] != 200 or trace['finished'] and src['finished']), 'tracker')
+    else:
+        require('status' in check and check.get('requests') == len(all_calls) and
+                sorted(x['serial'] for x in all_calls) == list(range(1, len(all_calls)+1)), 'serial')
+        ids = [log['id'] for row in rows for log in row['syscalls']]
+        require(sorted(ids) == list(range(1, len(ids)+1)), 'session syscall ids')
+
+
+def check_pair_plan(plan, model, binaries):
+    phase = plan['phase']
+    resumed = plan.get('prior') is not None
+    require(phase in PAIR_SEEDS and (not resumed or phase == 'paired')
+            and plan['request_limit'] == 4*len(PAIR_SEEDS[phase]) - 2*resumed
+            and plan['model'] == model and plan['binaries'] == binaries and plan['retries'] == 0
+            and plan['max_tokens'] == 768 and plan['reasoning_effort'] == 'low'
+            and plan['limits'] == CGROUP_LIMITS, 'pair plan')
+
+
+def interrupted_first(path, model, binaries, seen):
+    # The original driver stopped before writing its first tracker snapshot.
+    root = path.parent
+    require(path.name == FIRST and {p.name for p in root.glob('*.json')} == {'plan.json', FIRST},
+            'unexpected files in interrupted campaign')
+    plan = read(root/'plan.json')
+    check_pair_plan(plan, model, binaries)
+    require(plan['phase'] == 'paired' and plan.get('prior') is None, 'first plan')
+    raw = path.read_bytes()
+    row = json.loads(raw)
+    require((row['seed'], row['mode'], row['stages']) == (8600, 'full', 2)
+            and not row['verified'] and row['failed_phase'] == 'review', 'first arm')
+    calls = check_receipts(row, seen)
+    require([(x['serial'], x['http']) for x in calls] == [(1, 200), (2, 503)]
+            and calls[0].get('verified_receipt') and calls[1]['relay']
+            and [x['status'] for x in row['syscalls'] if x['target'] == 'llm'] == [200, 503],
+            'unreconciled first arm')
+    return row, hashlib.sha256(raw).hexdigest()
 
 
 def paired(roots):
     rows, seen, unchecked = {}, set(), []
-    binary = read(roots[0] / 'plan.json')['binaries']
+    reference = read(roots[0]/'plan.json')
+    prior = interrupted = None
     missing_final = []
     for root in roots:
         plan = read(root/'plan.json')
-        require(plan['binaries'] == binary and plan['retries'] == 0 and plan['max_tokens'] == 768
-                and plan['reasoning_effort'] == 'low' and plan['limits'] == {
-                    'cpu.max': '200000 100000', 'memory.max': '1073741824', 'memory.swap.max': '0'}, 'limits')
+        check_pair_plan(plan, reference['model'], reference['binaries'])
+        phase = plan['phase']
+        require(phase != 'preflight' or len(roots) == 1, 'preflight is separate')
+        if not (root/'final.json').is_file():
+            require(phase == 'paired' and (8600, 'full') not in rows, 'missing final')
+            row, interrupted = interrupted_first(root/FIRST, plan['model'], plan['binaries'], seen)
+            rows[8600, 'full'] = row
+            unchecked.append((8600, 'full'))
+            missing_final.append(root.name)
+            continue
+        expected = {f'{seed}-{(i+seed)%2}-{mode}.json': (seed, mode) for seed in PAIR_SEEDS[phase]
+                    for i, mode in enumerate(MODES)}
+        if plan.get('prior') is not None:
+            prior = plan['prior']
+            del expected[FIRST]
+        require({p.name for p in root.glob('[0-9]*.json')} == expected.keys() and
+                {p.name for p in root.glob('check-*.json')} == {'check-'+name for name in expected},
+                'incomplete phase')
         session = []
-        for path in sorted(root.glob('8*-*.json')):
-            row = read(path)
-            key = (row['seed'], row['mode'])
-            position = (int(row['mode'] == 'indexed') + row['seed']) % 2
-            require(key not in rows and path.name == f"{row['seed']}-{position}-{row['mode']}.json"
-                    and row['stages'] == 2, 'pairing')
+        for name, key in sorted(expected.items()):
+            row = read(root/name)
+            require(key not in rows and (row['seed'], row['mode']) == key and row['stages'] == 2, 'pairing')
             check_receipts(row, seen)
             rows[key] = row
             session.append(row)
-            check = root/('check-'+path.name)
-            if check.exists():
-                check_ledger(read(check), session, row['syscalls'])
-            else:
-                require(not row['verified'], 'missing ledger')
+            check = read(root/('check-'+name))
+            # Legacy preflight persisted a bare budget snapshot, with no tracker history.
+            legacy = phase == 'preflight' and 'prior' not in plan and set(check) == {'agents', 'enforcement', 'used'}
+            check_ledger(check, session, None if legacy else row['syscalls'])
+            if legacy:
                 unchecked.append(key)
-        if not (root/'final.json').is_file():
-            missing_final.append(root.name)
-        else:
-            final = read(root/'final.json')
-            check_ledger(final, session, [])
-            require(final['requests'] == sum(len(r['receipts']) for r in session)
-                    <= plan['request_limit'], 'request count')
+        final = read(root/'final.json')
+        check_ledger(final, session, [])
+        require(final['requests'] <= plan['request_limit'] and
+                [x['serial'] for r in session for x in r['receipts']] == list(range(1, final['requests']+1)),
+                'request order')
+    require(prior == interrupted, 'unmatched resume digest')
     seeds = sorted(set(seed for seed, _ in rows))
     require(len(seeds) > 0 and len(rows) == len(seeds)*2, 'incomplete pairs')
     pairs = [(rows[seed,'full'], rows[seed,'indexed']) for seed in seeds]
@@ -153,6 +206,12 @@ def paired(roots):
     effects.update(first_prompt_saving_pct=paired_measure(first, lambda r: r['receipts'][0]['prompt']),
                    wall_difference_ms=paired_measure(valid, lambda r: r['wall_ms'], False),
                    request_saving_pct=paired_measure(valid, lambda r: sum(x['request_bytes'] for x in r['syscalls'])))
+    for key, fn in {
+        'non_llm_ms': lambda r: r['wall_ms']-sum(x['wall'] for x in r['syscalls'] if x['target']=='llm'),
+        'preparation_ms': lambda r: r['prepare_ms'],
+        'upstream_ms': lambda r: sum(x['upstream_ms'] for x in r['receipts']),
+    }.items():
+        effects[key] = paired_measure(valid, fn, False)
     return dict(seeds=seeds, all={m: metrics(rows[s,m] for s in seeds) for m in MODES},
                 matched={m: metrics(ab[i] for ab in valid) for i,m in enumerate(MODES)},
                 effects=effects, unchecked=unchecked, incomplete_sessions=missing_final,

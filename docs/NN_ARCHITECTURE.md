@@ -88,7 +88,7 @@
 
 - 默认预算下仍未达标。另设的 121 次双臂对照只用于容量诊断，不改写旧成绩。
 - 工程改造应把预算归属、执行身份与排队身份分开。验证租户与项目边界，把调用和 token 的预留放在可持久化的准入阶段，用同一个请求键关联重试。确认未发起才回退预留，结果不明先对账。单列排队满、预算不足和已调用未完成，避免将失败后移。保留默认配额，单靠提前拒绝不会增加实际交付。
-- B4 发布端直接写密封映射已省约 8 MiB。接下来量化 8 个读者的私有页及运行时依赖能否再省约 2.24 MiB。B2 的无后台校验 CPU 中位数为每批 7,530 ms，对应预算仅 400 CPU·ms，单靠调度无法覆盖。N3 原客户端 160/160 返回 200，P95 36.261 ms，仍失败。
+- B4 发布端直接写密封映射已省约 8 MiB。专用入口和传输对照见[本轮结果](IMPACT.md)。B2 的无后台校验 CPU 中位数为每批 7,530 ms，对应预算仅 400 CPU·ms，单靠调度无法覆盖。
 
 ## 当前接手分支的实验入口
 
@@ -203,13 +203,9 @@ B2 的 `benchmarks_v2/noise_neighbors.py` 使用独立进程池和 `aios-psi-pre
 - 在守护进程中，沿 `aiosd/sdk.rs`、`aios-scheduler/src/drf.rs` 和 `aios-cgroup/src/linux/cgroup_v2.rs` 检查优先级能否从可信策略传到实际 worker 组。可为前台预留执行许可，空闲时让后台借用，后台按等待年龄恢复。由实际积压和截止预算触发，让 PSI 只补充压力信息。记录冻结请求、内核确认、超时撤销、解冻和权重恢复，超时或控制器退出均要清理。B2 与守护进程各自验证，保留后台吞吐、Jain 指数和饥饿样本，全零命中时 Jain 未定义。
 - **旧运行时 R4** 是冻结前升权。`tk-o-tools9` 的 V1、V2 分别确认 138/200、158/200，低于原计划 198/200。V3 只观察到 CPU 用量暂时不变。暂不采用这套升权策略。
 
-### N3 · 定位客户端与服务端各自的等待
+### N3 · 读延迟
 
-原 `tools/n3_web_stress.py` 在 rc3 的 160 读 P95 为 22.489 ms，N3、N7 仍失败。`tk-o-tools12` 在同一服务端二进制上分别测量旧 asyncio 客户端和多进程 epoll 客户端，各 12 个有效计量轮次，轮内 P95 的中位数为 34.84 / 2.98 ms。后者的 `gate_applied=false`、`scored=false`。旧客户端还执行额外检查。此对照支持继续查客户端开销，不能给 rc3 改判。
-
-- `aios-web/src/fast_status.rs` 已从不可变快照发送预编码响应。诊断时保留原请求、并发、建连前至 EOF 和最近秩算法。对齐同一请求的客户端启动、连接、写完、收到 EOF 与服务器 accept、读完、写完时刻，记录快路径命中、回退和排队。校验采样开销，不做分位数相减。
-- 若服务端写出时间很短、客户端收到 EOF 很晚，优先复核测量实现。若服务端确有长尾，按证据处理事件循环积压或部分写阻塞，验证分片请求、慢读、快照一致性及新鲜度。仅当后台刷新确实阻塞读路径时再动快照生成。禁止裁掉响应字段、改变连接语义或返回过期结果。
-- 获准更换客户端后另立协议版本，同一二进制先跑双客户端，再以新协议重跑完整门禁并保留旧记录。只将同客户端、同协议下的变化归因给系统。
+统一使用 [N3 v2 的独立测量口径](N3_SHARDED.md)报告当前成绩。复测时保留 160 条独立连接、统一放行、建连前到 EOF 和最近秩分位数。只将同客户端、同协议下的变化归因给系统。
 
 ## 4. 在 NN 验证的顺序
 
@@ -228,7 +224,7 @@ B2 的 `benchmarks_v2/noise_neighbors.py` 使用独立进程池和 `aios-psi-pre
 | R0 / R1 | `takeover/tk-o-measure5/r0-summary.json`（`b416c1d`）和 `takeover/tk-o-p2/r1-summary.json`（`85c5a8e`）。已对照 NN 原文件 SHA-256。NN 原目录为 `$D/formal/orders-<标签>/`，查 `plan.json`、`summary.json` 和每块的 `attempt-*/complete.json`。 |
 | O2、派生及冷启 | `takeover/tk-o-pycache10/{single,ablate-d5}/`、`takeover/tk-o-tools2/zygote/summary.json`、`takeover/tk-o-tools3/coldstart-{1,2}/results.json` 的 `formulas` |
 | 急件和 PSS | `paired-rc2/{baseline,candidate}-runs.jsonl`，`system-rc3-final/runs.jsonl` 中 `warmup=false` 且 `arm=aios`，`takeover/tk-o-tools9/micro-freezer/run/result.json` |
-| N3 与 N7 | `plan-orders-accept-rc3/N3/n3_web_stress.json`、`plan-orders-accept-rc3/N7/final_summary.json`、`takeover/tk-o-tools12/n3-side-by-side/summary.json` |
+| N3 与 N7 | [NN 测量协议与版本](N3_SHARDED.md) |
 | 两种 R4 的历史筛选条件 | 工作区 `notes/plan-orders/plan.md` 的 M3、`notes/plan-runtime/plan.md` 的 M2，均相对 `NN-takeover-20261212/`。旧计划中的编号、阈值和命令只作溯源。 |
 
 ### 复算 R1 的启动成本

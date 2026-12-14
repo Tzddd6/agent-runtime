@@ -94,14 +94,14 @@ def get(rt, agent, ref):
                                params={'id': ref})['response_message']['content'])
 
 
-def audit(rt, seed, mode, stages=2, namespace=""):
+def audit(rt, seed, mode, stages=2, namespace="", *, corpus=dataset):
     require(stages in (1, 2, 3), 'stages')
     rt.log.rows = []
     row = dict(seed=seed, mode=mode, stages=stages, receipts=[], syscalls=rt.log.rows, verified=False)
     start = time.monotonic_ns()
     phase = 'prepare'
     try:
-        target, chunks, truth, expected = dataset(seed)
+        target, chunks, truth, expected = corpus(seed)
         row['corpus'] = digest(pack([target, chunks]))
         view = extract_view(rt, target, chunks, mode, row)
         row['prepare_ms'] = ms(start)

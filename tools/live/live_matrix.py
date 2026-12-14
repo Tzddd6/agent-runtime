@@ -5,7 +5,7 @@ from pathlib import Path
 import random
 import threading
 
-from analyze_live import check_ledger, check_receipts, metrics
+from analyze_live import CGROUP_LIMITS, check_ledger, check_receipts, metrics
 from live_admission import RESOURCES, run_batch
 from release_workload import audit
 from runtime_probe import digest, pack, require
@@ -62,8 +62,9 @@ def campaign(args, rt, upstream):
         require(measured <= summary['reserved_calls'] <= LIMITS[2], 'calls')
         # Merge snapshots taken at each completion to cover arms longer than the tail of 100.
         ledger = rt.status()
-        check_ledger({'status': ledger}, rows, [])
         require(ledger['used'] == upstream.count, 'upstream ledger')
+        require(all(isinstance(v.get('result'), dict) for v in batch['results'].values()
+                    if v['admitted']), 'missing callback receipt, do not retry')
         logs = sorted((log for r in batch['results'].values() if r['admitted']
                        for log in r['result']['syscalls']), key=lambda x: x['id'])
         history = [observed[x['id']] for x in logs]
@@ -75,9 +76,25 @@ def campaign(args, rt, upstream):
     require(sha(executable) == json.loads((args.out/'matrix.json').read_text())['scheduler'], 'engine changed')
 
 
+def check_outcome(v, job, admitted_at):
+    require(type(v['admitted']) is bool and type(v['verified']) is bool, 'outcome flags')
+    if not v['admitted']:
+        require(not v['verified'] and v['on_time'] is False and v['status'] == 'not_admitted'
+                and v['start_ns'] is v['end_ns'] is v['result'] is None, 'non-admission')
+        return
+    require(admitted_at <= v['start_ns'] <= v['end_ns'], 'task timing')
+    status = ('failed' if not v['verified'] else
+              'on_time' if v['end_ns'] <= job['deadline'] * 1_000_000 else 'late')
+    require(status == v['status'] and (status == 'on_time') is v['on_time'], 'deadline')
+
+
 def verify(root):
     def load(name):
         return json.loads((root/(name+'.json')).read_bytes())
+    plan = load('plan')
+    require(plan['phase'] == 'online' and plan['request_limit'] == MAX_CALLS and plan['retries'] == 0
+            and plan['max_tokens'] == 768 and plan['reasoning_effort'] == 'low'
+            and plan.get('prior') is None and plan['limits'] == CGROUP_LIMITS, 'protocol')
     require(load('matrix')['arms'] == dict(design()), 'design')
     rows, seen, summary, samples, indexed = [], set(), {}, {}, {}
     verified_logs = 0
@@ -101,8 +118,11 @@ def verify(root):
                 active.remove(key)
             free = [LIMITS[i]-sum(jobs_by_id[k][f] for k in (active if i < 2 else charged))
                     for i, f in enumerate(RESOURCES)]
-            require(set(req['running']) == active and reply['free'] == free, 'ledger')
+            require(set(req['running']) == active and len(req['running']) == len(active)
+                    and reply['free'] == free and reply['long_calls'] ==
+                    sum(jobs_by_id[k]['calls'] for k in charged if jobs_by_id[k]['calls'] >= 3), 'ledger')
             ready = {j['id']:j for j in req['ready']}
+            require(len(ready) == len(req['ready']), 'duplicate contender')
             for key, job in ready.items():
                 require(key not in charged and job['arrival'] <= now <= job['deadline'] - job['duration']
                         and {**job, 'corpus_seed': jobs_by_id[key]['corpus_seed']} == jobs_by_id[key], 'input')
@@ -116,17 +136,13 @@ def verify(root):
         require(not active and charged == {k for k,v in outcomes.items() if v['admitted']}, 'drain')
         logs = []
         for key, v in outcomes.items():
-            if not v['admitted']:
-                require(not v['verified'] and v['status'] == 'not_admitted', 'non-admission')
-                continue
             j = jobs_by_id[key]
+            check_outcome(v, j, arrivals.get(key))
+            if not v['admitted']:
+                continue
             row = v['result']
-            require(row == load('job-'+arm+'-'+key) and row['stages'] == j['calls']
-                    and row['seed'] == j['corpus_seed'] and row['verified'] == v['verified']
-                    and arrivals[key] <= v['start_ns'] <= v['end_ns'], 'task')
-            status = ('failed' if not row['verified'] else
-                      'on_time' if v['end_ns'] <= j['deadline'] * 1_000_000 else 'late')
-            require(status == v['status'] and (status == 'on_time') == v['on_time'], 'deadline')
+            require(row['mode'] == 'indexed' and row == load('job-'+arm+'-'+key) and row['stages'] == j['calls']
+                    and row['seed'] == j['corpus_seed'] and row['verified'] == v['verified'], 'task')
             calls = check_receipts(row, seen)
             used += len(calls)
             logs.extend(row['syscalls'])
@@ -138,15 +154,20 @@ def verify(root):
         verified_logs += len(check['history'])
         stats = Counter(r['status'] for r in outcomes.values())
         stats.update(total=len(outcomes), booked=sum(jobs_by_id[k]['calls'] for k in charged),
-                     actual=used, long_on_time=sum(outcomes[k]['on_time'] for k in jobs_by_id
+                     actual=used, long_on_time=sum(outcomes[k]['status'] == 'on_time' for k in jobs_by_id
                                                   if jobs_by_id[k]['calls']==3))
         require(all(batch['summary'][k] == stats[k] for k in ('total','on_time','late','failed','not_admitted'))
+                and batch['summary']['admitted'] == len(charged)
+                and batch['summary']['verified'] == stats['on_time'] + stats['late']
+                and batch['summary']['remaining_calls'] == LIMITS[2] - stats['booked']
                 and batch['summary']['reserved_calls'] == stats['booked'], 'summary')
         summary.setdefault(policy, Counter()).update(stats)
         samples.setdefault(policy, []).append(stats['on_time'])
         indexed[arm] = dict(stats=stats, selected=[e['reply']['take'] for e in batch['events'] if e['reply']['take']],
                             elapsed_ms=batch['elapsed_ns']/1e6)
-    check_ledger(load('final'), rows, [])
+    final = load('final')
+    check_ledger(final, rows, [])
+    require(0 < final['requests'] <= MAX_CALLS, 'request count')
     return dict(summary=summary, on_time=samples, by_arm=indexed, all_started=metrics(rows),
                 checked_tracker_entries=verified_logs, syscalls=sum(len(r['syscalls']) for r in rows),
                 source_design=digest(pack(dict(design()))))

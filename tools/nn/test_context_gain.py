@@ -51,6 +51,19 @@ class ContextGainTest(unittest.TestCase):
             self.assertEqual(sum(x != y for x, y in zip(gain.PROFILES[left], gain.PROFILES[right])), 1)
         self.assertEqual(len(set(gain.PROFILES.values())), 8)
 
+    def test_incomplete_resource_and_reader_samples_fail(self):
+        for path in (("memory_peak_bytes",), ("cpu_stat", "usage_usec")):
+            row = receipt()
+            counter = row["cgroup_v2"]
+            if len(path) == 2:
+                counter = counter[path[0]]
+            counter[path[-1]] = 0
+            with self.subTest(path=path), self.assertRaises(RuntimeError):
+                gain.validate(row)
+        for invalid in (None, -1, False, float("inf")):
+            with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
+                gain.validate(receipt(handoff_latency_ns=[100] * 7 + [invalid]))
+
     def test_transport_cannot_claim_the_b4_goal(self):
         summary = gain.report(block("transport", 0), "transport")
         self.assertFalse(summary["pss_goal_applicable"])

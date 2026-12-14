@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="506" viewBox="0 0 1100 506" role="img" aria-labelledby="k d">
+<title id="k">同一批六个任务，先启动哪两个？</title><desc id="d">固定当前可见的六个工作包和预测耗时。分别固定首批再穷举最优后续排程，单序列最多五个，多序列可达六个。</desc>
+<rect width="1100" height="506" fill="#ffffff"/>
+<g font-family="Noto Sans CJK SC,Microsoft YaHei,PingFang SC,sans-serif" style="font-variant-numeric:tabular-nums">
+<text x="29" y="36" fill="#162e3d" font-size="26" font-weight="700" text-anchor="start">机制回放     /     同一批 6 个工作包，先启动哪两个？</text>
+<text x="29" y="74" fill="#4a6172" font-size="17" font-weight="400" text-anchor="start">2 核  ·  768 MiB  ·  12 次调用上限  ·  色带为预计执行时间，竖线为各包截止时间</text>
+<line x1="29" y1="95" x2="1071" y2="95" stroke="#dce4e7" stroke-width="1" stroke-dasharray="none"/>
+<text x="29" y="137" fill="#162e3d" font-size="20" font-weight="600" text-anchor="start">单序列 · 先启动 J04 和 J03</text>
+<text x="512" y="137" fill="#375ba8" font-size="23" font-weight="600" text-anchor="end">5 / 6</text>
+<line x1="90" y1="161" x2="90" y2="384" stroke="#dce4e7" stroke-width="1" stroke-dasharray="none"/>
+<text x="90" y="411" fill="#4a6172" font-size="16" font-weight="400" text-anchor="middle">0</text>
+<line x1="176.875" y1="161" x2="176.875" y2="384" stroke="#dce4e7" stroke-width="1" stroke-dasharray="none"/>
+<text x="176.875" y="411" fill="#4a6172" font-size="16" font-weight="400" text-anchor="middle">1</text>
+<line x1="263.75" y1="161" x2="263.75" y2="384" stroke="#dce4e7" stroke-width="1" stroke-dasharray="none"/>
+<text x="263.75" y="411" fill="#4a6172" font-size="16" font-weight="400" text-anchor="middle">2</text>
+<line x1="350.625" y1="161" x2="350.625" y2="384" stroke="#dce4e7" stroke-width="1" stroke-dasharray="none"/>
+<text x="350.625" y="411" fill="#4a6172" font-size="16" font-weight="400" text-anchor="middle">3</text>
+<line x1="437.5" y1="161" x2="437.5" y2="384" stroke="#dce4e7" stroke-width="1" stroke-dasharray="none"/>
+<text x="437.5" y="411" fill="#4a6172" font-size="16" font-weight="400" text-anchor="middle">4 s</text>
+<text x="29" y="186" fill="#162e3d" font-size="16" font-weight="400" text-anchor="start">J04</text>
+<rect x="90" y="170" width="79.05625" height="22" rx="4" fill="#375ba8"/>
+<line x1="222.310625" y1="166" x2="222.310625" y2="196" stroke="#162e3d" stroke-width="2" stroke-dasharray="none"/>
+<text x="29" y="223" fill="#162e3d" font-size="16" font-weight="700" text-anchor="start">J02</text>
+<text x="102" y="223" fill="#995110" font-size="15" font-weight="500" text-anchor="start">此方案未排入</text>
+<line x1="335.943125" y1="203" x2="335.943125" y2="233" stroke="#162e3d" stroke-width="2" stroke-dasharray="none"/>
+<text x="29" y="260" fill="#162e3d" font-size="16" font-weight="700" text-anchor="start">J03</text>
+<rect x="90" y="244" width="74.104375" height="22" rx="4" fill="#375ba8"/>
+<line x1="474.421875" y1="240" x2="474.421875" y2="270" stroke="#162e3d" stroke-width="2" stroke-dasharray="none"/>
+<text x="29" y="297" fill="#162e3d" font-size="16" font-weight="400" text-anchor="start">J00</text>
+<rect x="169.05625" y="281" width="126.14250000000001" height="22" rx="4" fill="#afc4ea"/>
+<line x1="378.0775" y1="277" x2="378.0775" y2="307" stroke="#162e3d" stroke-width="2" stroke-dasharray="none"/>
+<text x="29" y="334" fill="#162e3d" font-size="16" font-weight="400" text-anchor="start">J01</text>
+<rect x="169.05625" y="318" width="133.00562499999998" height="22" rx="4" fill="#afc4ea"/>
+<line x1="412.566875" y1="314" x2="412.566875" y2="344" stroke="#162e3d" stroke-width="2" stroke-dasharray="none"/>
+<text x="29" y="371" fill="#162e3d" font-size="16" font-weight="400" text-anchor="start">J05</text>
+<rect x="302.061875" y="355" width="156.02750000000003" height="22" rx="4" fill="#afc4ea"/>
+<line x1="495.5325" y1="351" x2="495.5325" y2="381" stroke="#162e3d" stroke-width="2" stroke-dasharray="none"/>
+<text x="578" y="137" fill="#162e3d" font-size="20" font-weight="600" text-anchor="start">多序列 · 先启动 J04 和 J02</text>
+<text x="1061" y="137" fill="#037267" font-size="23" font-weight="600" text-anchor="end">6 / 6</text>
+<line x1="639" y1="161" x2="639" y2="384" stroke="#dce4e7" stroke-width="1" stroke-dasharray="none"/>
+<text x="639" y="411" fill="#4a6172" font-size="16" font-weight="400" text-anchor="middle">0</text>
+<line x1="725.875" y1="161" x2="725.875" y2="384" stroke="#dce4e7" stroke-width="1" stroke-dasharray="none"/>
+<text x="725.875" y="411" fill="#4a6172" font-size="16" font-weight="400" text-anchor="middle">1</text>
+<line x1="812.75" y1="161" x2="812.75" y2="384" stroke="#dce4e7" stroke-width="1" stroke-dasharray="none"/>
+<text x="812.75" y="411" fill="#4a6172" font-size="16" font-weight="400" text-anchor="middle">2</text>
+<line x1="899.625" y1="161" x2="899.625" y2="384" stroke="#dce4e7" stroke-width="1" stroke-dasharray="none"/>
+<text x="899.625" y="411" fill="#4a6172" font-size="16" font-weight="400" text-anchor="middle">3</text>
+<line x1="986.5" y1="161" x2="986.5" y2="384" stroke="#dce4e7" stroke-width="1" stroke-dasharray="none"/>
+<text x="986.5" y="411" fill="#4a6172" font-size="16" font-weight="400" text-anchor="middle">4 s</text>
+<text x="578" y="186" fill="#162e3d" font-size="16" font-weight="400" text-anchor="start">J04</text>
+<rect x="639" y="170" width="79.05624999999998" height="22" rx="4" fill="#037267"/>
+<line x1="771.310625" y1="166" x2="771.310625" y2="196" stroke="#162e3d" stroke-width="2" stroke-dasharray="none"/>
+<text x="578" y="223" fill="#162e3d" font-size="16" font-weight="700" text-anchor="start">J02</text>
+<rect x="639" y="207" width="149.42499999999995" height="22" rx="4" fill="#037267"/>
+<line x1="884.943125" y1="203" x2="884.943125" y2="233" stroke="#162e3d" stroke-width="2" stroke-dasharray="none"/>
+<text x="578" y="260" fill="#162e3d" font-size="16" font-weight="700" text-anchor="start">J03</text>
+<rect x="944.4525" y="244" width="74.104375" height="22" rx="4" fill="#9cd7c9"/>
+<line x1="1023.421875" y1="240" x2="1023.421875" y2="270" stroke="#162e3d" stroke-width="2" stroke-dasharray="none"/>
+<text x="578" y="297" fill="#162e3d" font-size="16" font-weight="400" text-anchor="start">J00</text>
+<rect x="788.425" y="281" width="126.14250000000004" height="22" rx="4" fill="#9cd7c9"/>
+<line x1="927.0775" y1="277" x2="927.0775" y2="307" stroke="#162e3d" stroke-width="2" stroke-dasharray="none"/>
+<text x="578" y="334" fill="#162e3d" font-size="16" font-weight="400" text-anchor="start">J01</text>
+<rect x="788.425" y="318" width="133.005625" height="22" rx="4" fill="#9cd7c9"/>
+<line x1="961.566875" y1="314" x2="961.566875" y2="344" stroke="#162e3d" stroke-width="2" stroke-dasharray="none"/>
+<text x="578" y="371" fill="#162e3d" font-size="16" font-weight="400" text-anchor="start">J05</text>
+<rect x="788.425" y="355" width="156.02750000000003" height="22" rx="4" fill="#9cd7c9"/>
+<line x1="1044.5325" y1="351" x2="1044.5325" y2="381" stroke="#162e3d" stroke-width="2" stroke-dasharray="none"/>
+<line x1="549" y1="113" x2="549" y2="415" stroke="#dce4e7" stroke-width="1" stroke-dasharray="none"/>
+<line x1="29" y1="431" x2="1071" y2="431" stroke="#dce4e7" stroke-width="1" stroke-dasharray="none"/>
+<text x="29" y="461" fill="#162e3d" font-size="17" font-weight="500" text-anchor="start">J02 预计耗时 1,720 ms，须在 2,831 ms 前完成。J03 只需 853 ms，截止时间更晚，可后移。</text>
+<text x="29" y="489" fill="#4a6172" font-size="16" font-weight="400" text-anchor="start">种子 473202 的第一次决策 · 固定首批后穷举后续安排 · 不计未来到达 · 图示为预测上界</text>
+</g></svg>

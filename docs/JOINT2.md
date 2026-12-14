@@ -1,6 +1,8 @@
 # Joint 2.0 · 优先按时完成量的联合调度
 
-在同一批新负载上，Joint 2.0 完成 **300/864** 包，初版 joint 完成 **285/864** 包。客户 Jain 均值从 0.8724 提高到 0.9112。长包多交付 8 个，差值的配对区间仍跨零。若首要目标是长包服务，balanced 交付的长包更多。
+[最新八策略对照与真实模型实验](IMPACT.md)单独计量。以下保留四策略实验，用于交叉复核。
+
+在同一批负载上，Joint 2.0 完成 **300/864** 包，初版 joint 完成 **285/864** 包。客户 Jain 均值从 0.8724 提高到 0.9112。长包多交付 8 个，差值的配对区间仍跨零。若首要目标是长包服务，balanced 交付的长包更多。
 
 [逐臂计量数据](JOINT2_MEASUREMENTS.csv) · [组合推演](../rust/crates/aios-scheduler/src/joint2.rs) · [时长与反馈](../rust/crates/aios-scheduler/src/balanced.rs) · [守护进程账本](../rust/crates/aios-web/src/bin/aiosd/bundle_dispatch.rs)
 
