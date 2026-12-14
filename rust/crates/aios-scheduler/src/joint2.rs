@@ -45,7 +45,12 @@ impl Forecast<'_> {
                 let j = c.job;
                 let eff_calls = j.effective_calls();
                 let remaining = j.deadline.saturating_sub(clock);
-                if c.duration > remaining
+                let guarded = if c.duration >= 200 {
+                    c.duration + (c.duration * 14) / 100
+                } else {
+                    c.duration
+                };
+                if guarded > remaining
                     || j.effective_duration() > remaining
                     || eff_calls > free[2]
                 {
@@ -280,7 +285,8 @@ pub(crate) fn select(
     for j in jobs {
         let rem = j.deadline.saturating_sub(now);
         let est = estimate(j);
-        let safe_slack = rem.saturating_sub(est) as f64 / est.max(1) as f64 >= 0.08;
+        let min_slack = if est >= 200 { 0.15 } else { 0.08 };
+        let safe_slack = rem.saturating_sub(est) as f64 / est.max(1) as f64 >= min_slack;
         let allow_calls = !calls_scarce || j.effective_calls() <= 1 || (long_due && j.calls >= 3);
         let fallback_only = batch.is_empty() && running.is_empty();
         if ((est <= rem && safe_slack && allow_calls) || fallback_only)

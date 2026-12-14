@@ -85,7 +85,8 @@ def save(path, data):
 
 
 def measure_python_copy(consumers, payload_bytes):
-    """Measure real 32 Python reader processes each receiving an 8 MiB by-value copy."""
+    """Measure real 32 Python reader processes receiving an 8 MiB JSON/base64 RPC context copy."""
+    import base64
     from hashlib import sha256
     from random import Random
     import selectors
@@ -98,8 +99,16 @@ def measure_python_copy(consumers, payload_bytes):
 
     body = Random(42).randbytes(payload_bytes)
     expected = sha256(body).hexdigest()
+    frame = json.dumps(
+        {
+            "context_id": "ctx-8m",
+            "encoding": "base64",
+            "payload": base64.b64encode(body).decode("ascii"),
+        }
+    ).encode("utf-8")
+    del body
     reader_code = (
-        "import hashlib, json, os, socket, struct, sys, time; "
+        "import base64, hashlib, json, os, socket, struct, sys, time; "
         "sock_path = sys.argv[1]; "
         "srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); "
         "srv.bind(sock_path); srv.listen(1); "
@@ -117,8 +126,11 @@ def measure_python_copy(consumers, payload_bytes):
         " if not got: break\n"
         " pos += got\n"
         "conn.close(); srv.close(); "
-        "h = hashlib.sha256(buf).hexdigest(); "
-        "print(json.dumps({'sha256': h, 'bytes': pos, 'finish_ns': time.perf_counter_ns()}), flush=True); "
+        "raw = bytes(buf); "
+        "msg = json.loads(raw); "
+        "decoded = base64.b64decode(msg['payload']); "
+        "h = hashlib.sha256(decoded).hexdigest(); "
+        "print(json.dumps({'sha256': h, 'bytes': len(decoded), 'finish_ns': time.perf_counter_ns()}), flush=True); "
         "sys.stdin.buffer.read(1)"
     )
 
@@ -163,13 +175,13 @@ def measure_python_copy(consumers, payload_bytes):
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
                     conn.settimeout(20)
                     conn.connect(str(sockets[idx]))
-                    conn.sendall(struct.pack("<Q", payload_bytes))
-                    conn.sendall(body)
-                return payload_bytes + 8
+                    conn.sendall(struct.pack("<Q", len(frame)))
+                    conn.sendall(frame)
+                return len(frame) + 8
 
             with ThreadPoolExecutor(max_workers=min(consumers, 16)) as pool:
                 sent_bytes = list(pool.map(send_one, range(consumers)))
-            del body
+            del frame
             verified = read_events(workers)
             require(
                 all(r["sha256"] == expected and r["bytes"] == payload_bytes for r in verified),
@@ -298,7 +310,7 @@ def trial(root, args, row):
         row["arm"],
     ]
     # 32 copy workers need headroom above 1.5 GiB peak transient buffers without swap.
-    mem_limit = 2048 * 2**20 if row["readers"] >= 16 else 1536 * 2**20
+    mem_limit = 2560 * 2**20 if row["arm"] == "python_copy" else (2048 * 2**20 if row["readers"] >= 16 else 1536 * 2**20)
     with TemporaryDirectory(prefix="arm32-", dir=args.out) as scratch:
         env["TMPDIR"] = scratch
         stdout, meta = run_isolated(root, row["run_id"], command, env, 180, mem_limit, 1024)
