@@ -52,4 +52,4 @@ Python 发布端默认先复制到堆。Linux 上设置 `AIOS_NN_SHARED_PUT=1`�
 - **租户作用域与预算继承**：`drf.rs` 通过 `scoped_agent_key`、`set_tenant_budget`（`/api/v2/tenants/budget`）严格隔离租户配额，且 `ViegTaskExecutor` 显式透传工作流 `tenant_id` 并对 `sdk.query` 内层 `429/502/504` fail-closed，防止异常结果污染 `VecStore`。
 - **VEC、独立重校验与副作用账本**：[vec_store.rs](../rust/crates/aios-storage/src/vec_store.rs) 命中必须经过 `ViegVerifier` 校验当前 epoch 与上下文摘要；[side_effect_ledger.rs](../rust/crates/aios-storage/src/side_effect_ledger.rs) 记录 `Prepare → Committed / Uncertain`，配合 `reconciler.rs` 的 `pidfd` `AttachRunning` 与 `RequireManual` 协调防止崩溃重放产生重复副作用。
 - **持久 IPC 与能力撤权**：[aios-ipc](../rust/crates/aios-ipc/src/lib.rs) 以 WAL 持久化邮箱消息、发布与撤权记录；[cgroup_v2.rs](../rust/crates/aios-cgroup/src/linux/cgroup_v2.rs) 在通用 VIEG 路径启用 `OrphanPolicy::PreserveLive` 保留存活孤儿进程组供接管。
-- **NN 环境沙箱**：openEuler 24.03 LTS 内核触发 Landlock `ENOSYS` 时自动回退 namespace + 只读根 + 严格 seccomp 策略（200 次负向探针 100% 拦截，实测中位开销 `−0.08%` 至 `0.32%`）。
+- **NN 环境沙箱**：openEuler 24.03 LTS 内核触发 Landlock `ENOSYS` 时自动回退 namespace + 只读根 + 严格 seccomp 策略（自编 200 次负向探针 100% 拦截；默认沙箱对比纯进程内执行未测得明显开销，`−0.08%` 至 `+0.32%`，CI 跨零）。

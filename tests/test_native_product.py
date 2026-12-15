@@ -16,7 +16,13 @@ class NativeProductTest(unittest.TestCase):
     def test_worker_receipt_and_bad_patch_do_not_break_next_call(self):
         with TemporaryDirectory() as folder, AIOSKernelRuntime(storage_root=str(Path(folder) / 'store')) as kernel:
             bad = ToolQuery(tool_calls=[{'name': 'project.patch_check', 'parameters': {'project': 'pricing', 'source': 'import os'}}])
-            self.assertGreaterEqual(kernel.execute_request('worker-agent', bad)['response'].status_code, 400)
+            bad_resp = kernel.execute_request('worker-agent', bad)['response']
+            bad_msg = bad_resp.response_message
+            self.assertTrue(
+                bad_resp.status_code >= 400
+                or (isinstance(bad_msg, dict) and bad_msg.get('success') is False and bad_msg.get('failure_class') == 'patch_format_error'),
+                f"Expected bad patch rejection, got status={bad_resp.status_code} msg={bad_msg}",
+            )
             good = ToolQuery(tool_calls=[{'name': 'math.calculate', 'parameters': {'expression': '6*7'}}])
             self.assertEqual(kernel.execute_request('worker-agent', good)['response'].response_message, {'result': 42})
             receipts = kernel.process_service.snapshot()['receipts']

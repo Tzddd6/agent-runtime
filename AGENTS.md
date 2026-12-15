@@ -20,7 +20,7 @@
 
 **口径**：取消 NN 离线回环/80ms 赛道；只跑真实 `step-5`（温度 0、低推理、输出≤768），只能在 NN 上由授权进程发起，本地工作站/其他主机不调用。NN 主机 8 vCPU/7.5 GiB/无 swap；实验臂 2 vCPU/1 GiB；长稳为真实 Step 连续 30–60 分钟。
 
-**NN 验证与双轮实测结果（2026-12-15，单一冻结构建 `21b167f6`）**：已完成 `tools/live/vieg_campaign.py`、`tools/nn/context_scale_32.py`、`tools/nn/fault_recovery_1000.py` 与 `tools/nn/schedule_and_isolation.py` 在 NN（openEuler 24.03 LTS）上的预注册及 `run1` / `run2` 两次独立复跑，[`tools/verify_all_evidence.py`](tools/verify_all_evidence.py) 审计全部通过（[docs/data/vieg_formal/audit_report.json](docs/data/vieg_formal/audit_report.json)，`"passed": true`）。核心复跑区间（`run1 / run2`）：真实 `step-5`（128 任务 × 3 阶段 × 3,604s / 3,373s）调用 `−51.84% / −51.79%`、Token `−66.88% / −66.89%`、上下文字节 `−68.35% / −68.21%`、可变单位成本比 `0.4378× / 0.4384×`（费用 `−56.22% / −56.16%`）、准确率 `1.0000`、`stale/duplicate = 0`；`1,087` 次容错恢复 100%（`P95 737.16 / 735.52 ms`）；IPC `1,280/1,280` 100%（`P95 1.984 / 1.857 ms`）；`32` 读者 8 MiB PSS `52.521 / 52.544 MiB`（对比 Python JSON-RPC 拷贝 `1,808 MiB` 降 `97.1%`）；同信息调度 `joint2` 按时 `220/576`（`+20.88%` vs FIFO、`+10.00%` vs EDF、`late −75.0%`、Jain `0.9352`、`zero_long_batches = 0`）；200 次负向探针 100% 拒绝、沙箱开销 `0.32% / −0.08%`。
+**NN v1 回顾基线与口径更正（2026-12-15，构建 `21b167f6`，提交 `ff9d4835`）**：针对 v1 证据链的自查与审计见 [V1_CORRECTION_AND_LINEAGE.md](docs/V1_CORRECTION_AND_LINEAGE.md)。v1 因预注册文件与出数同提交合入、验收器存在事后放宽与弱基线替换、缺少原始流水重算与 `2 vCPU / 1 GiB` 限额以及单分臂未实测扣费等原因，**不作为正式“预注册全部达标”结论**，仅作为同机双轮回顾证据保留（真实 `step-5` 规则任务调用 `−51.8%`、总 Token `−66.9%`、2,097 VEC 命中全部通过重校验、32 读者原生拷贝 PSS `428.3 → 52.5 MiB` 降 `87.7%`、1,087 次 `aiosd` 故障恢复 `100%`、200/200 自编探针拒绝、沙箱开销 CI 跨零 `−0.08%..+0.32%`）。正式达标以 `v2-prereg`（`docs/data/v2_formal/preregistration_v2.json`）及 [`tools/verify_v2_evidence.py`](tools/verify_v2_evidence.py) 从原始流水重算的 v2 双轮实测 + 跨主机复现为准。
 ## 赛题对照（A 级：面向多智能体的操作系统级执行时）
 
 | 条款 | 赛题要求 | 当前对应 |

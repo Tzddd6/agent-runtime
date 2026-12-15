@@ -69,9 +69,9 @@
 - **[真实模型](../tools/live/README.md)**　本地 Linux 工作站通过 API 调用 Step 服务。工作站上的实验进程限 2 核、1 GiB、禁用交换。温度 0，低推理强度，输出上限 768 token。独立准入程序来自 `89aeb7d7e5`，`aiosd` 与 NN 八策略使用同一二进制。准入实验每批预约 1,500 毫核、480 MiB、6 次调用。
 - **NN 内存实验**　使用 `89aeb7d7e5` 的工件，每组限 1,536 MiB，禁用交换。读者全部校验完成、释放前统计发布者和所有读者的 PSS。[读者数对照](../tools/nn/context_scale.py)每档 1 个预热、5 个计量 ABBA 块。[专用部署](../tools/nn/context_gain.sh)使用 2 个预热、10 个计量 ABBA 块。
 
-## 4　VIEG / AEO 正式双轮复跑实测（NN，单一冻结构建 `21b167f6`）
+## 4　V1 回顾性同机双轮基线实测（NN，构建 `21b167f6`；非严格预注册）
 
-所有 4 个正式套件均在 NN（openEuler 24.03 LTS，8 vCPU / 7.5 GiB / 0 swap）针对同一冻结构建 `final-build`（[SHA256SUMS](data/vieg_formal/final-build/SHA256SUMS)）完成预注册与两次独立复跑（`run1`、`run2`），并通过 [`tools/verify_all_evidence.py`](../tools/verify_all_evidence.py) 审计（[audit_report.json](data/vieg_formal/audit_report.json)，`"passed": true`）。
+> **口径纠正说明**：本节 v1 数据（`ff9d4835`）为同一实现团队、同一 NN 主机、同一构建的回顾性两次重复运行。因预注册与出数同提交合入、分臂成本依赖公式折算、缺少 `2 vCPU / 1 GiB` cgroup 包络、Suite 3 调用/Token 降幅与 Suite 4B 调度收益包含合成/模拟参数，完整审计与偏离清单见 [V1_CORRECTION_AND_LINEAGE.md](V1_CORRECTION_AND_LINEAGE.md)。以下数值按 **Tier 1（真实实测）/ Tier 2（公式折算）/ Tier 3（模拟/合成）** 诚实区分。
 
 ### 4.1 Suite 1：真实 `step-5` 增量执行图 + 6 Agent + IPC + 上下文（`run1` / `run2`）
 
