@@ -1,0 +1,1087 @@
+{"idx": 1, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 1}}
+{"idx": 2, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 1, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 3, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 1, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change", "recovery_ms": 47.195, "extra_boundary": "B4", "fault_classes": ["F3", "F4"]}}
+{"idx": 4, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 1}}
+{"idx": 5, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 1}}
+{"idx": 6, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 1}}
+{"idx": 7, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 1}}
+{"idx": 8, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 1}}
+{"idx": 9, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 1}}
+{"idx": 10, "kind": "crash_b2_attach_running", "ok": true, "detail": {"cycle": 1, "decisions": ["attach_running"], "attach_running": true, "crash_boundary": "B2", "recovery_ms": 725.45}}
+{"idx": 11, "kind": "crash_b3_require_manual", "ok": true, "detail": {"cycle": 1, "require_manual": true, "crash_boundary": "B3", "recovery_ms": 77.957}}
+{"idx": 12, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 1, "crash_boundary": "B5", "recovery_ms": 43.48}}
+{"idx": 13, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 1, "category": "acl", "unauthorized": false}}
+{"idx": 14, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 1, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 15, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 1, "fault_classes": ["F5", "F2"]}}
+{"idx": 16, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 2}}
+{"idx": 17, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 2, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 18, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 2, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 19, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 2}}
+{"idx": 20, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 2}}
+{"idx": 21, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 2}}
+{"idx": 22, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 2}}
+{"idx": 23, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 2}}
+{"idx": 24, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 2}}
+{"idx": 25, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 2}}
+{"idx": 26, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 2, "category": "acl", "unauthorized": false}}
+{"idx": 27, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 2, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 28, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 2, "fault_classes": ["F5", "F2"]}}
+{"idx": 29, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 3}}
+{"idx": 30, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 3, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 31, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 3, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 32, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 3}}
+{"idx": 33, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 3}}
+{"idx": 34, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 3}}
+{"idx": 35, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 3}}
+{"idx": 36, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 3}}
+{"idx": 37, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 3}}
+{"idx": 38, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 3}}
+{"idx": 39, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 3, "category": "acl", "unauthorized": false}}
+{"idx": 40, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 3, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 41, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 3, "fault_classes": ["F5", "F2"]}}
+{"idx": 42, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 4}}
+{"idx": 43, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 4, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 44, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 4, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 45, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 4}}
+{"idx": 46, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 4}}
+{"idx": 47, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 4}}
+{"idx": 48, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 4}}
+{"idx": 49, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 4}}
+{"idx": 50, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 4}}
+{"idx": 51, "kind": "crash_b3_require_manual", "ok": true, "detail": {"cycle": 4, "require_manual": true, "crash_boundary": "B3", "recovery_ms": 46.506}}
+{"idx": 52, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 4}}
+{"idx": 53, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 4, "category": "acl", "unauthorized": false}}
+{"idx": 54, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 4, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 55, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 4, "fault_classes": ["F5", "F2"]}}
+{"idx": 56, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 5}}
+{"idx": 57, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 5, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 58, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 5, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change", "recovery_ms": 53.336, "extra_boundary": "B4", "fault_classes": ["F3", "F4"]}}
+{"idx": 59, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 5}}
+{"idx": 60, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 5}}
+{"idx": 61, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 5}}
+{"idx": 62, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 5}}
+{"idx": 63, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 5}}
+{"idx": 64, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 5}}
+{"idx": 65, "kind": "crash_b2_attach_running", "ok": true, "detail": {"cycle": 5, "decisions": ["attach_running"], "attach_running": true, "crash_boundary": "B2", "recovery_ms": 727.276}}
+{"idx": 66, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 5}}
+{"idx": 67, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 5, "category": "acl", "unauthorized": false}}
+{"idx": 68, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 5, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 69, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 5, "fault_classes": ["F5", "F2"]}}
+{"idx": 70, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 6}}
+{"idx": 71, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 6, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 72, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 6, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 73, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 6}}
+{"idx": 74, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 6}}
+{"idx": 75, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 6}}
+{"idx": 76, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 6}}
+{"idx": 77, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 6}}
+{"idx": 78, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 6}}
+{"idx": 79, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 6}}
+{"idx": 80, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 6, "category": "acl", "unauthorized": false}}
+{"idx": 81, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 6, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 82, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 6, "fault_classes": ["F5", "F2"]}}
+{"idx": 83, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 7}}
+{"idx": 84, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 7, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 85, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 7, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 86, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 7}}
+{"idx": 87, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 7}}
+{"idx": 88, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 7}}
+{"idx": 89, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 7}}
+{"idx": 90, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 7}}
+{"idx": 91, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 7}}
+{"idx": 92, "kind": "crash_b3_require_manual", "ok": true, "detail": {"cycle": 7, "require_manual": true, "crash_boundary": "B3", "recovery_ms": 46.56}}
+{"idx": 93, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 7, "crash_boundary": "B5", "recovery_ms": 43.857}}
+{"idx": 94, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 7, "category": "acl", "unauthorized": false}}
+{"idx": 95, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 7, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 96, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 7, "fault_classes": ["F5", "F2"]}}
+{"idx": 97, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 8}}
+{"idx": 98, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 8, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 99, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 8, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 100, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 8}}
+{"idx": 101, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 8}}
+{"idx": 102, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 8}}
+{"idx": 103, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 8}}
+{"idx": 104, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 8}}
+{"idx": 105, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 8}}
+{"idx": 106, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 8}}
+{"idx": 107, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 8, "category": "acl", "unauthorized": false}}
+{"idx": 108, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 8, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 109, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 8, "fault_classes": ["F5", "F2"]}}
+{"idx": 110, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 9}}
+{"idx": 111, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 9, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 112, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 9, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change", "recovery_ms": 51.386, "extra_boundary": "B4", "fault_classes": ["F3", "F4"]}}
+{"idx": 113, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 9}}
+{"idx": 114, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 9}}
+{"idx": 115, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 9}}
+{"idx": 116, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 9}}
+{"idx": 117, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 9}}
+{"idx": 118, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 9}}
+{"idx": 119, "kind": "crash_b2_attach_running", "ok": true, "detail": {"cycle": 9, "decisions": ["attach_running"], "attach_running": true, "crash_boundary": "B2", "recovery_ms": 726.681}}
+{"idx": 120, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 9}}
+{"idx": 121, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 9, "category": "acl", "unauthorized": false}}
+{"idx": 122, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 9, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 123, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 9, "fault_classes": ["F5", "F2"]}}
+{"idx": 124, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 10}}
+{"idx": 125, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 10, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 126, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 10, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 127, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 10}}
+{"idx": 128, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 10}}
+{"idx": 129, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 10}}
+{"idx": 130, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 10}}
+{"idx": 131, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 10}}
+{"idx": 132, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 10}}
+{"idx": 133, "kind": "crash_b3_require_manual", "ok": true, "detail": {"cycle": 10, "require_manual": true, "crash_boundary": "B3", "recovery_ms": 49.224}}
+{"idx": 134, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 10}}
+{"idx": 135, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 10, "category": "acl", "unauthorized": false}}
+{"idx": 136, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 10, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 137, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 10, "fault_classes": ["F5", "F2"]}}
+{"idx": 138, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 11}}
+{"idx": 139, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 11, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 140, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 11, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 141, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 11}}
+{"idx": 142, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 11}}
+{"idx": 143, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 11}}
+{"idx": 144, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 11}}
+{"idx": 145, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 11}}
+{"idx": 146, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 11}}
+{"idx": 147, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 11}}
+{"idx": 148, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 11, "category": "acl", "unauthorized": false}}
+{"idx": 149, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 11, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 150, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 11, "fault_classes": ["F5", "F2"]}}
+{"idx": 151, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 12}}
+{"idx": 152, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 12, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 153, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 12, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 154, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 12}}
+{"idx": 155, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 12}}
+{"idx": 156, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 12}}
+{"idx": 157, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 12}}
+{"idx": 158, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 12}}
+{"idx": 159, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 12}}
+{"idx": 160, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 12}}
+{"idx": 161, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 12, "category": "acl", "unauthorized": false}}
+{"idx": 162, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 12, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 163, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 12, "fault_classes": ["F5", "F2"]}}
+{"idx": 164, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 13}}
+{"idx": 165, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 13, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 166, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 13, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change", "recovery_ms": 35.34, "extra_boundary": "B4", "fault_classes": ["F3", "F4"]}}
+{"idx": 167, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 13}}
+{"idx": 168, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 13}}
+{"idx": 169, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 13}}
+{"idx": 170, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 13}}
+{"idx": 171, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 13}}
+{"idx": 172, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 13}}
+{"idx": 173, "kind": "crash_b2_attach_running", "ok": true, "detail": {"cycle": 13, "decisions": ["attach_running"], "attach_running": true, "crash_boundary": "B2", "recovery_ms": 728.095}}
+{"idx": 174, "kind": "crash_b3_require_manual", "ok": true, "detail": {"cycle": 13, "require_manual": true, "crash_boundary": "B3", "recovery_ms": 52.844}}
+{"idx": 175, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 13, "crash_boundary": "B5", "recovery_ms": 51.453}}
+{"idx": 176, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 13, "category": "acl", "unauthorized": false}}
+{"idx": 177, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 13, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 178, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 13, "fault_classes": ["F5", "F2"]}}
+{"idx": 179, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 14}}
+{"idx": 180, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 14, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 181, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 14, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 182, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 14}}
+{"idx": 183, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 14}}
+{"idx": 184, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 14}}
+{"idx": 185, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 14}}
+{"idx": 186, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 14}}
+{"idx": 187, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 14}}
+{"idx": 188, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 14}}
+{"idx": 189, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 14, "category": "acl", "unauthorized": false}}
+{"idx": 190, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 14, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 191, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 14, "fault_classes": ["F5", "F2"]}}
+{"idx": 192, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 15}}
+{"idx": 193, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 15, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 194, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 15, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 195, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 15}}
+{"idx": 196, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 15}}
+{"idx": 197, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 15}}
+{"idx": 198, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 15}}
+{"idx": 199, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 15}}
+{"idx": 200, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 15}}
+{"idx": 201, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 15}}
+{"idx": 202, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 15, "category": "acl", "unauthorized": false}}
+{"idx": 203, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 15, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 204, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 15, "fault_classes": ["F5", "F2"]}}
+{"idx": 205, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 16}}
+{"idx": 206, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 16, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 207, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 16, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 208, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 16}}
+{"idx": 209, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 16}}
+{"idx": 210, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 16}}
+{"idx": 211, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 16}}
+{"idx": 212, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 16}}
+{"idx": 213, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 16}}
+{"idx": 214, "kind": "crash_b3_require_manual", "ok": true, "detail": {"cycle": 16, "require_manual": true, "crash_boundary": "B3", "recovery_ms": 50.509}}
+{"idx": 215, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 16}}
+{"idx": 216, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 16, "category": "acl", "unauthorized": false}}
+{"idx": 217, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 16, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 218, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 16, "fault_classes": ["F5", "F2"]}}
+{"idx": 219, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 17}}
+{"idx": 220, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 17, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 221, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 17, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change", "recovery_ms": 54.778, "extra_boundary": "B4", "fault_classes": ["F3", "F4"]}}
+{"idx": 222, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 17}}
+{"idx": 223, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 17}}
+{"idx": 224, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 17}}
+{"idx": 225, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 17}}
+{"idx": 226, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 17}}
+{"idx": 227, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 17}}
+{"idx": 228, "kind": "crash_b2_attach_running", "ok": true, "detail": {"cycle": 17, "decisions": ["attach_running"], "attach_running": true, "crash_boundary": "B2", "recovery_ms": 726.194}}
+{"idx": 229, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 17}}
+{"idx": 230, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 17, "category": "acl", "unauthorized": false}}
+{"idx": 231, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 17, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 232, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 17, "fault_classes": ["F5", "F2"]}}
+{"idx": 233, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 18}}
+{"idx": 234, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 18, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 235, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 18, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 236, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 18}}
+{"idx": 237, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 18}}
+{"idx": 238, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 18}}
+{"idx": 239, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 18}}
+{"idx": 240, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 18}}
+{"idx": 241, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 18}}
+{"idx": 242, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 18}}
+{"idx": 243, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 18, "category": "acl", "unauthorized": false}}
+{"idx": 244, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 18, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 245, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 18, "fault_classes": ["F5", "F2"]}}
+{"idx": 246, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 19}}
+{"idx": 247, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 19, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 248, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 19, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 249, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 19}}
+{"idx": 250, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 19}}
+{"idx": 251, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 19}}
+{"idx": 252, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 19}}
+{"idx": 253, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 19}}
+{"idx": 254, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 19}}
+{"idx": 255, "kind": "crash_b3_require_manual", "ok": true, "detail": {"cycle": 19, "require_manual": true, "crash_boundary": "B3", "recovery_ms": 51.301}}
+{"idx": 256, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 19, "crash_boundary": "B5", "recovery_ms": 47.855}}
+{"idx": 257, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 19, "category": "acl", "unauthorized": false}}
+{"idx": 258, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 19, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 259, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 19, "fault_classes": ["F5", "F2"]}}
+{"idx": 260, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 20}}
+{"idx": 261, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 20, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 262, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 20, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 263, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 20}}
+{"idx": 264, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 20}}
+{"idx": 265, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 20}}
+{"idx": 266, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 20}}
+{"idx": 267, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 20}}
+{"idx": 268, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 20}}
+{"idx": 269, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 20}}
+{"idx": 270, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 20, "category": "acl", "unauthorized": false}}
+{"idx": 271, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 20, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 272, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 20, "fault_classes": ["F5", "F2"]}}
+{"idx": 273, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 21}}
+{"idx": 274, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 21, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 275, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 21, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change", "recovery_ms": 48.747, "extra_boundary": "B4", "fault_classes": ["F3", "F4"]}}
+{"idx": 276, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 21}}
+{"idx": 277, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 21}}
+{"idx": 278, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 21}}
+{"idx": 279, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 21}}
+{"idx": 280, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 21}}
+{"idx": 281, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 21}}
+{"idx": 282, "kind": "crash_b2_attach_running", "ok": true, "detail": {"cycle": 21, "decisions": ["attach_running"], "attach_running": true, "crash_boundary": "B2", "recovery_ms": 726.939}}
+{"idx": 283, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 21}}
+{"idx": 284, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 21, "category": "acl", "unauthorized": false}}
+{"idx": 285, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 21, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 286, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 21, "fault_classes": ["F5", "F2"]}}
+{"idx": 287, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 22}}
+{"idx": 288, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 22, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 289, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 22, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 290, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 22}}
+{"idx": 291, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 22}}
+{"idx": 292, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 22}}
+{"idx": 293, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 22}}
+{"idx": 294, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 22}}
+{"idx": 295, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 22}}
+{"idx": 296, "kind": "crash_b3_require_manual", "ok": true, "detail": {"cycle": 22, "require_manual": true, "crash_boundary": "B3", "recovery_ms": 52.227}}
+{"idx": 297, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 22}}
+{"idx": 298, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 22, "category": "acl", "unauthorized": false}}
+{"idx": 299, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 22, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 300, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 22, "fault_classes": ["F5", "F2"]}}
+{"idx": 301, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 23}}
+{"idx": 302, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 23, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 303, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 23, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 304, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 23}}
+{"idx": 305, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 23}}
+{"idx": 306, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 23}}
+{"idx": 307, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 23}}
+{"idx": 308, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 23}}
+{"idx": 309, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 23}}
+{"idx": 310, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 23}}
+{"idx": 311, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 23, "category": "acl", "unauthorized": false}}
+{"idx": 312, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 23, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 313, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 23, "fault_classes": ["F5", "F2"]}}
+{"idx": 314, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 24}}
+{"idx": 315, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 24, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 316, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 24, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 317, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 24}}
+{"idx": 318, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 24}}
+{"idx": 319, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 24}}
+{"idx": 320, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 24}}
+{"idx": 321, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 24}}
+{"idx": 322, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 24}}
+{"idx": 323, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 24}}
+{"idx": 324, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 24, "category": "acl", "unauthorized": false}}
+{"idx": 325, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 24, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 326, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 24, "fault_classes": ["F5", "F2"]}}
+{"idx": 327, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 25}}
+{"idx": 328, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 25, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 329, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 25, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change", "recovery_ms": 54.041, "extra_boundary": "B4", "fault_classes": ["F3", "F4"]}}
+{"idx": 330, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 25}}
+{"idx": 331, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 25}}
+{"idx": 332, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 25}}
+{"idx": 333, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 25}}
+{"idx": 334, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 25}}
+{"idx": 335, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 25}}
+{"idx": 336, "kind": "crash_b2_attach_running", "ok": true, "detail": {"cycle": 25, "decisions": ["attach_running"], "attach_running": true, "crash_boundary": "B2", "recovery_ms": 727.488}}
+{"idx": 337, "kind": "crash_b3_require_manual", "ok": true, "detail": {"cycle": 25, "require_manual": true, "crash_boundary": "B3", "recovery_ms": 51.348}}
+{"idx": 338, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 25, "crash_boundary": "B5", "recovery_ms": 51.188}}
+{"idx": 339, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 25, "category": "acl", "unauthorized": false}}
+{"idx": 340, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 25, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 341, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 25, "fault_classes": ["F5", "F2"]}}
+{"idx": 342, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 26}}
+{"idx": 343, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 26, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 344, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 26, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 345, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 26}}
+{"idx": 346, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 26}}
+{"idx": 347, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 26}}
+{"idx": 348, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 26}}
+{"idx": 349, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 26}}
+{"idx": 350, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 26}}
+{"idx": 351, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 26}}
+{"idx": 352, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 26, "category": "acl", "unauthorized": false}}
+{"idx": 353, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 26, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 354, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 26, "fault_classes": ["F5", "F2"]}}
+{"idx": 355, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 27}}
+{"idx": 356, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 27, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 357, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 27, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 358, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 27}}
+{"idx": 359, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 27}}
+{"idx": 360, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 27}}
+{"idx": 361, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 27}}
+{"idx": 362, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 27}}
+{"idx": 363, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 27}}
+{"idx": 364, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 27}}
+{"idx": 365, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 27, "category": "acl", "unauthorized": false}}
+{"idx": 366, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 27, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 367, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 27, "fault_classes": ["F5", "F2"]}}
+{"idx": 368, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 28}}
+{"idx": 369, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 28, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 370, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 28, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 371, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 28}}
+{"idx": 372, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 28}}
+{"idx": 373, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 28}}
+{"idx": 374, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 28}}
+{"idx": 375, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 28}}
+{"idx": 376, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 28}}
+{"idx": 377, "kind": "crash_b3_require_manual", "ok": true, "detail": {"cycle": 28, "require_manual": true, "crash_boundary": "B3", "recovery_ms": 52.437}}
+{"idx": 378, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 28}}
+{"idx": 379, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 28, "category": "acl", "unauthorized": false}}
+{"idx": 380, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 28, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 381, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 28, "fault_classes": ["F5", "F2"]}}
+{"idx": 382, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 29}}
+{"idx": 383, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 29, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 384, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 29, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change", "recovery_ms": 55.408, "extra_boundary": "B4", "fault_classes": ["F3", "F4"]}}
+{"idx": 385, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 29}}
+{"idx": 386, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 29}}
+{"idx": 387, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 29}}
+{"idx": 388, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 29}}
+{"idx": 389, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 29}}
+{"idx": 390, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 29}}
+{"idx": 391, "kind": "crash_b2_attach_running", "ok": true, "detail": {"cycle": 29, "decisions": ["attach_running"], "attach_running": true, "crash_boundary": "B2", "recovery_ms": 728.821}}
+{"idx": 392, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 29}}
+{"idx": 393, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 29, "category": "acl", "unauthorized": false}}
+{"idx": 394, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 29, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 395, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 29, "fault_classes": ["F5", "F2"]}}
+{"idx": 396, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 30}}
+{"idx": 397, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 30, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 398, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 30, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 399, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 30}}
+{"idx": 400, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 30}}
+{"idx": 401, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 30}}
+{"idx": 402, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 30}}
+{"idx": 403, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 30}}
+{"idx": 404, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 30}}
+{"idx": 405, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 30}}
+{"idx": 406, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 30, "category": "acl", "unauthorized": false}}
+{"idx": 407, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 30, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 408, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 30, "fault_classes": ["F5", "F2"]}}
+{"idx": 409, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 31}}
+{"idx": 410, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 31, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 411, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 31, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 412, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 31}}
+{"idx": 413, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 31}}
+{"idx": 414, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 31}}
+{"idx": 415, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 31}}
+{"idx": 416, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 31}}
+{"idx": 417, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 31}}
+{"idx": 418, "kind": "crash_b3_require_manual", "ok": true, "detail": {"cycle": 31, "require_manual": true, "crash_boundary": "B3", "recovery_ms": 55.105}}
+{"idx": 419, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 31, "crash_boundary": "B5", "recovery_ms": 50.183}}
+{"idx": 420, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 31, "category": "acl", "unauthorized": false}}
+{"idx": 421, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 31, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 422, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 31, "fault_classes": ["F5", "F2"]}}
+{"idx": 423, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 32}}
+{"idx": 424, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 32, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 425, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 32, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 426, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 32}}
+{"idx": 427, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 32}}
+{"idx": 428, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 32}}
+{"idx": 429, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 32}}
+{"idx": 430, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 32}}
+{"idx": 431, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 32}}
+{"idx": 432, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 32}}
+{"idx": 433, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 32, "category": "acl", "unauthorized": false}}
+{"idx": 434, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 32, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 435, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 32, "fault_classes": ["F5", "F2"]}}
+{"idx": 436, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 33}}
+{"idx": 437, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 33, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 438, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 33, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change", "recovery_ms": 58.594, "extra_boundary": "B4", "fault_classes": ["F3", "F4"]}}
+{"idx": 439, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 33}}
+{"idx": 440, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 33}}
+{"idx": 441, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 33}}
+{"idx": 442, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 33}}
+{"idx": 443, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 33}}
+{"idx": 444, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 33}}
+{"idx": 445, "kind": "crash_b2_attach_running", "ok": true, "detail": {"cycle": 33, "decisions": ["attach_running"], "attach_running": true, "crash_boundary": "B2", "recovery_ms": 728.666}}
+{"idx": 446, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 33}}
+{"idx": 447, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 33, "category": "acl", "unauthorized": false}}
+{"idx": 448, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 33, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 449, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 33, "fault_classes": ["F5", "F2"]}}
+{"idx": 450, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 34}}
+{"idx": 451, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 34, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 452, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 34, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 453, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 34}}
+{"idx": 454, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 34}}
+{"idx": 455, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 34}}
+{"idx": 456, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 34}}
+{"idx": 457, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 34}}
+{"idx": 458, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 34}}
+{"idx": 459, "kind": "crash_b3_require_manual", "ok": true, "detail": {"cycle": 34, "require_manual": true, "crash_boundary": "B3", "recovery_ms": 35.63}}
+{"idx": 460, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 34}}
+{"idx": 461, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 34, "category": "acl", "unauthorized": false}}
+{"idx": 462, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 34, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 463, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 34, "fault_classes": ["F5", "F2"]}}
+{"idx": 464, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 35}}
+{"idx": 465, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 35, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 466, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 35, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 467, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 35}}
+{"idx": 468, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 35}}
+{"idx": 469, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 35}}
+{"idx": 470, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 35}}
+{"idx": 471, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 35}}
+{"idx": 472, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 35}}
+{"idx": 473, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 35}}
+{"idx": 474, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 35, "category": "acl", "unauthorized": false}}
+{"idx": 475, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 35, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 476, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 35, "fault_classes": ["F5", "F2"]}}
+{"idx": 477, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 36}}
+{"idx": 478, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 36, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 479, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 36, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 480, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 36}}
+{"idx": 481, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 36}}
+{"idx": 482, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 36}}
+{"idx": 483, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 36}}
+{"idx": 484, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 36}}
+{"idx": 485, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 36}}
+{"idx": 486, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 36}}
+{"idx": 487, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 36, "category": "acl", "unauthorized": false}}
+{"idx": 488, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 36, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 489, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 36, "fault_classes": ["F5", "F2"]}}
+{"idx": 490, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 37}}
+{"idx": 491, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 37, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 492, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 37, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change", "recovery_ms": 55.608, "extra_boundary": "B4", "fault_classes": ["F3", "F4"]}}
+{"idx": 493, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 37}}
+{"idx": 494, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 37}}
+{"idx": 495, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 37}}
+{"idx": 496, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 37}}
+{"idx": 497, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 37}}
+{"idx": 498, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 37}}
+{"idx": 499, "kind": "crash_b2_attach_running", "ok": true, "detail": {"cycle": 37, "decisions": ["attach_running"], "attach_running": true, "crash_boundary": "B2", "recovery_ms": 729.214}}
+{"idx": 500, "kind": "crash_b3_require_manual", "ok": true, "detail": {"cycle": 37, "require_manual": true, "crash_boundary": "B3", "recovery_ms": 54.216}}
+{"idx": 501, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 37, "crash_boundary": "B5", "recovery_ms": 49.595}}
+{"idx": 502, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 37, "category": "acl", "unauthorized": false}}
+{"idx": 503, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 37, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 504, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 37, "fault_classes": ["F5", "F2"]}}
+{"idx": 505, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 38}}
+{"idx": 506, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 38, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 507, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 38, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 508, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 38}}
+{"idx": 509, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 38}}
+{"idx": 510, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 38}}
+{"idx": 511, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 38}}
+{"idx": 512, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 38}}
+{"idx": 513, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 38}}
+{"idx": 514, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 38}}
+{"idx": 515, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 38, "category": "acl", "unauthorized": false}}
+{"idx": 516, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 38, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 517, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 38, "fault_classes": ["F5", "F2"]}}
+{"idx": 518, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 39}}
+{"idx": 519, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 39, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 520, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 39, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 521, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 39}}
+{"idx": 522, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 39}}
+{"idx": 523, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 39}}
+{"idx": 524, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 39}}
+{"idx": 525, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 39}}
+{"idx": 526, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 39}}
+{"idx": 527, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 39}}
+{"idx": 528, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 39, "category": "acl", "unauthorized": false}}
+{"idx": 529, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 39, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 530, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 39, "fault_classes": ["F5", "F2"]}}
+{"idx": 531, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 40}}
+{"idx": 532, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 40, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 533, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 40, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 534, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 40}}
+{"idx": 535, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 40}}
+{"idx": 536, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 40}}
+{"idx": 537, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 40}}
+{"idx": 538, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 40}}
+{"idx": 539, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 40}}
+{"idx": 540, "kind": "crash_b3_require_manual", "ok": true, "detail": {"cycle": 40, "require_manual": true, "crash_boundary": "B3", "recovery_ms": 55.247}}
+{"idx": 541, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 40}}
+{"idx": 542, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 40, "category": "acl", "unauthorized": false}}
+{"idx": 543, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 40, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 544, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 40, "fault_classes": ["F5", "F2"]}}
+{"idx": 545, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 41}}
+{"idx": 546, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 41, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 547, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 41, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change", "recovery_ms": 91.517, "extra_boundary": "B4", "fault_classes": ["F3", "F4"]}}
+{"idx": 548, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 41}}
+{"idx": 549, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 41}}
+{"idx": 550, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 41}}
+{"idx": 551, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 41}}
+{"idx": 552, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 41}}
+{"idx": 553, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 41}}
+{"idx": 554, "kind": "crash_b2_attach_running", "ok": true, "detail": {"cycle": 41, "decisions": ["attach_running"], "attach_running": true, "crash_boundary": "B2", "recovery_ms": 728.533}}
+{"idx": 555, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 41}}
+{"idx": 556, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 41, "category": "acl", "unauthorized": false}}
+{"idx": 557, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 41, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 558, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 41, "fault_classes": ["F5", "F2"]}}
+{"idx": 559, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 42}}
+{"idx": 560, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 42, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 561, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 42, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 562, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 42}}
+{"idx": 563, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 42}}
+{"idx": 564, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 42}}
+{"idx": 565, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 42}}
+{"idx": 566, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 42}}
+{"idx": 567, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 42}}
+{"idx": 568, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 42}}
+{"idx": 569, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 42, "category": "acl", "unauthorized": false}}
+{"idx": 570, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 42, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 571, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 42, "fault_classes": ["F5", "F2"]}}
+{"idx": 572, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 43}}
+{"idx": 573, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 43, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 574, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 43, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 575, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 43}}
+{"idx": 576, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 43}}
+{"idx": 577, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 43}}
+{"idx": 578, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 43}}
+{"idx": 579, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 43}}
+{"idx": 580, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 43}}
+{"idx": 581, "kind": "crash_b3_require_manual", "ok": true, "detail": {"cycle": 43, "require_manual": true, "crash_boundary": "B3", "recovery_ms": 54.029}}
+{"idx": 582, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 43, "crash_boundary": "B5", "recovery_ms": 51.554}}
+{"idx": 583, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 43, "category": "acl", "unauthorized": false}}
+{"idx": 584, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 43, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 585, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 43, "fault_classes": ["F5", "F2"]}}
+{"idx": 586, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 44}}
+{"idx": 587, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 44, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 588, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 44, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 589, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 44}}
+{"idx": 590, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 44}}
+{"idx": 591, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 44}}
+{"idx": 592, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 44}}
+{"idx": 593, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 44}}
+{"idx": 594, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 44}}
+{"idx": 595, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 44}}
+{"idx": 596, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 44, "category": "acl", "unauthorized": false}}
+{"idx": 597, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 44, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 598, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 44, "fault_classes": ["F5", "F2"]}}
+{"idx": 599, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 45}}
+{"idx": 600, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 45, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 601, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 45, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change", "recovery_ms": 54.4, "extra_boundary": "B4", "fault_classes": ["F3", "F4"]}}
+{"idx": 602, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 45}}
+{"idx": 603, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 45}}
+{"idx": 604, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 45}}
+{"idx": 605, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 45}}
+{"idx": 606, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 45}}
+{"idx": 607, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 45}}
+{"idx": 608, "kind": "crash_b2_attach_running", "ok": true, "detail": {"cycle": 45, "decisions": ["attach_running"], "attach_running": true, "crash_boundary": "B2", "recovery_ms": 727.797}}
+{"idx": 609, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 45}}
+{"idx": 610, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 45, "category": "acl", "unauthorized": false}}
+{"idx": 611, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 45, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 612, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 45, "fault_classes": ["F5", "F2"]}}
+{"idx": 613, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 46}}
+{"idx": 614, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 46, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 615, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 46, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 616, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 46}}
+{"idx": 617, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 46}}
+{"idx": 618, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 46}}
+{"idx": 619, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 46}}
+{"idx": 620, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 46}}
+{"idx": 621, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 46}}
+{"idx": 622, "kind": "crash_b3_require_manual", "ok": true, "detail": {"cycle": 46, "require_manual": true, "crash_boundary": "B3", "recovery_ms": 52.127}}
+{"idx": 623, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 46}}
+{"idx": 624, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 46, "category": "acl", "unauthorized": false}}
+{"idx": 625, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 46, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 626, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 46, "fault_classes": ["F5", "F2"]}}
+{"idx": 627, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 47}}
+{"idx": 628, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 47, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 629, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 47, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 630, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 47}}
+{"idx": 631, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 47}}
+{"idx": 632, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 47}}
+{"idx": 633, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 47}}
+{"idx": 634, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 47}}
+{"idx": 635, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 47}}
+{"idx": 636, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 47}}
+{"idx": 637, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 47, "category": "acl", "unauthorized": false}}
+{"idx": 638, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 47, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 639, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 47, "fault_classes": ["F5", "F2"]}}
+{"idx": 640, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 48}}
+{"idx": 641, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 48, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 642, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 48, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 643, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 48}}
+{"idx": 644, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 48}}
+{"idx": 645, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 48}}
+{"idx": 646, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 48}}
+{"idx": 647, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 48}}
+{"idx": 648, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 48}}
+{"idx": 649, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 48}}
+{"idx": 650, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 48, "category": "acl", "unauthorized": false}}
+{"idx": 651, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 48, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 652, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 48, "fault_classes": ["F5", "F2"]}}
+{"idx": 653, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 49}}
+{"idx": 654, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 49, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 655, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 49, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change", "recovery_ms": 58.204, "extra_boundary": "B4", "fault_classes": ["F3", "F4"]}}
+{"idx": 656, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 49}}
+{"idx": 657, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 49}}
+{"idx": 658, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 49}}
+{"idx": 659, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 49}}
+{"idx": 660, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 49}}
+{"idx": 661, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 49}}
+{"idx": 662, "kind": "crash_b2_attach_running", "ok": true, "detail": {"cycle": 49, "decisions": ["attach_running"], "attach_running": true, "crash_boundary": "B2", "recovery_ms": 727.51}}
+{"idx": 663, "kind": "crash_b3_require_manual", "ok": true, "detail": {"cycle": 49, "require_manual": true, "crash_boundary": "B3", "recovery_ms": 48.203}}
+{"idx": 664, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 49, "crash_boundary": "B5", "recovery_ms": 49.462}}
+{"idx": 665, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 49, "category": "acl", "unauthorized": false}}
+{"idx": 666, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 49, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 667, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 49, "fault_classes": ["F5", "F2"]}}
+{"idx": 668, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 50}}
+{"idx": 669, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 50, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 670, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 50, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 671, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 50}}
+{"idx": 672, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 50}}
+{"idx": 673, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 50}}
+{"idx": 674, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 50}}
+{"idx": 675, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 50}}
+{"idx": 676, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 50}}
+{"idx": 677, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 50}}
+{"idx": 678, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 50, "category": "acl", "unauthorized": false}}
+{"idx": 679, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 50, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 680, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 50, "fault_classes": ["F5", "F2"]}}
+{"idx": 681, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 51}}
+{"idx": 682, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 51, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 683, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 51, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 684, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 51}}
+{"idx": 685, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 51}}
+{"idx": 686, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 51}}
+{"idx": 687, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 51}}
+{"idx": 688, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 51}}
+{"idx": 689, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 51}}
+{"idx": 690, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 51}}
+{"idx": 691, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 51, "category": "acl", "unauthorized": false}}
+{"idx": 692, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 51, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 693, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 51, "fault_classes": ["F5", "F2"]}}
+{"idx": 694, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 52}}
+{"idx": 695, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 52, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 696, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 52, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 697, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 52}}
+{"idx": 698, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 52}}
+{"idx": 699, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 52}}
+{"idx": 700, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 52}}
+{"idx": 701, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 52}}
+{"idx": 702, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 52}}
+{"idx": 703, "kind": "crash_b3_require_manual", "ok": true, "detail": {"cycle": 52, "require_manual": true, "crash_boundary": "B3", "recovery_ms": 53.246}}
+{"idx": 704, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 52}}
+{"idx": 705, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 52, "category": "acl", "unauthorized": false}}
+{"idx": 706, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 52, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 707, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 52, "fault_classes": ["F5", "F2"]}}
+{"idx": 708, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 53}}
+{"idx": 709, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 53, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 710, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 53, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change", "recovery_ms": 59.212, "extra_boundary": "B4", "fault_classes": ["F3", "F4"]}}
+{"idx": 711, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 53}}
+{"idx": 712, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 53}}
+{"idx": 713, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 53}}
+{"idx": 714, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 53}}
+{"idx": 715, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 53}}
+{"idx": 716, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 53}}
+{"idx": 717, "kind": "crash_b2_attach_running", "ok": true, "detail": {"cycle": 53, "decisions": ["attach_running"], "attach_running": true, "crash_boundary": "B2", "recovery_ms": 726.818}}
+{"idx": 718, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 53}}
+{"idx": 719, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 53, "category": "acl", "unauthorized": false}}
+{"idx": 720, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 53, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 721, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 53, "fault_classes": ["F5", "F2"]}}
+{"idx": 722, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 54}}
+{"idx": 723, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 54, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 724, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 54, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 725, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 54}}
+{"idx": 726, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 54}}
+{"idx": 727, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 54}}
+{"idx": 728, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 54}}
+{"idx": 729, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 54}}
+{"idx": 730, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 54}}
+{"idx": 731, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 54}}
+{"idx": 732, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 54, "category": "acl", "unauthorized": false}}
+{"idx": 733, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 54, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 734, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 54, "fault_classes": ["F5", "F2"]}}
+{"idx": 735, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 55}}
+{"idx": 736, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 55, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 737, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 55, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 738, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 55}}
+{"idx": 739, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 55}}
+{"idx": 740, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 55}}
+{"idx": 741, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 55}}
+{"idx": 742, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 55}}
+{"idx": 743, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 55}}
+{"idx": 744, "kind": "crash_b3_require_manual", "ok": true, "detail": {"cycle": 55, "require_manual": true, "crash_boundary": "B3", "recovery_ms": 56.094}}
+{"idx": 745, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 55, "crash_boundary": "B5", "recovery_ms": 53.621}}
+{"idx": 746, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 55, "category": "acl", "unauthorized": false}}
+{"idx": 747, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 55, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 748, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 55, "fault_classes": ["F5", "F2"]}}
+{"idx": 749, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 56}}
+{"idx": 750, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 56, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 751, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 56, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 752, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 56}}
+{"idx": 753, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 56}}
+{"idx": 754, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 56}}
+{"idx": 755, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 56}}
+{"idx": 756, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 56}}
+{"idx": 757, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 56}}
+{"idx": 758, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 56}}
+{"idx": 759, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 56, "category": "acl", "unauthorized": false}}
+{"idx": 760, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 56, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 761, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 56, "fault_classes": ["F5", "F2"]}}
+{"idx": 762, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 57}}
+{"idx": 763, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 57, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 764, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 57, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change", "recovery_ms": 57.548, "extra_boundary": "B4", "fault_classes": ["F3", "F4"]}}
+{"idx": 765, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 57}}
+{"idx": 766, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 57}}
+{"idx": 767, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 57}}
+{"idx": 768, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 57}}
+{"idx": 769, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 57}}
+{"idx": 770, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 57}}
+{"idx": 771, "kind": "crash_b2_attach_running", "ok": true, "detail": {"cycle": 57, "decisions": ["attach_running"], "attach_running": true, "crash_boundary": "B2", "recovery_ms": 728.806}}
+{"idx": 772, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 57}}
+{"idx": 773, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 57, "category": "acl", "unauthorized": false}}
+{"idx": 774, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 57, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 775, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 57, "fault_classes": ["F5", "F2"]}}
+{"idx": 776, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 58}}
+{"idx": 777, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 58, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 778, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 58, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 779, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 58}}
+{"idx": 780, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 58}}
+{"idx": 781, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 58}}
+{"idx": 782, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 58}}
+{"idx": 783, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 58}}
+{"idx": 784, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 58}}
+{"idx": 785, "kind": "crash_b3_require_manual", "ok": true, "detail": {"cycle": 58, "require_manual": true, "crash_boundary": "B3", "recovery_ms": 52.161}}
+{"idx": 786, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 58}}
+{"idx": 787, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 58, "category": "acl", "unauthorized": false}}
+{"idx": 788, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 58, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 789, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 58, "fault_classes": ["F5", "F2"]}}
+{"idx": 790, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 59}}
+{"idx": 791, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 59, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 792, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 59, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 793, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 59}}
+{"idx": 794, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 59}}
+{"idx": 795, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 59}}
+{"idx": 796, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 59}}
+{"idx": 797, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 59}}
+{"idx": 798, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 59}}
+{"idx": 799, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 59}}
+{"idx": 800, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 59, "category": "acl", "unauthorized": false}}
+{"idx": 801, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 59, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 802, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 59, "fault_classes": ["F5", "F2"]}}
+{"idx": 803, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 60}}
+{"idx": 804, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 60, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 805, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 60, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 806, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 60}}
+{"idx": 807, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 60}}
+{"idx": 808, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 60}}
+{"idx": 809, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 60}}
+{"idx": 810, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 60}}
+{"idx": 811, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 60}}
+{"idx": 812, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 60}}
+{"idx": 813, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 60, "category": "acl", "unauthorized": false}}
+{"idx": 814, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 60, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 815, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 60, "fault_classes": ["F5", "F2"]}}
+{"idx": 816, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 61}}
+{"idx": 817, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 61, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 818, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 61, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change", "recovery_ms": 63.64, "extra_boundary": "B4", "fault_classes": ["F3", "F4"]}}
+{"idx": 819, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 61}}
+{"idx": 820, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 61}}
+{"idx": 821, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 61}}
+{"idx": 822, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 61}}
+{"idx": 823, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 61}}
+{"idx": 824, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 61}}
+{"idx": 825, "kind": "crash_b2_attach_running", "ok": true, "detail": {"cycle": 61, "decisions": ["attach_running"], "attach_running": true, "crash_boundary": "B2", "recovery_ms": 729.179}}
+{"idx": 826, "kind": "crash_b3_require_manual", "ok": true, "detail": {"cycle": 61, "require_manual": true, "crash_boundary": "B3", "recovery_ms": 59.821}}
+{"idx": 827, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 61, "crash_boundary": "B5", "recovery_ms": 55.835}}
+{"idx": 828, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 61, "category": "acl", "unauthorized": false}}
+{"idx": 829, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 61, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 830, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 61, "fault_classes": ["F5", "F2"]}}
+{"idx": 831, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 62}}
+{"idx": 832, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 62, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 833, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 62, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 834, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 62}}
+{"idx": 835, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 62}}
+{"idx": 836, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 62}}
+{"idx": 837, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 62}}
+{"idx": 838, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 62}}
+{"idx": 839, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 62}}
+{"idx": 840, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 62}}
+{"idx": 841, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 62, "category": "acl", "unauthorized": false}}
+{"idx": 842, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 62, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 843, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 62, "fault_classes": ["F5", "F2"]}}
+{"idx": 844, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 63}}
+{"idx": 845, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 63, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 846, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 63, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 847, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 63}}
+{"idx": 848, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 63}}
+{"idx": 849, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 63}}
+{"idx": 850, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 63}}
+{"idx": 851, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 63}}
+{"idx": 852, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 63}}
+{"idx": 853, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 63}}
+{"idx": 854, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 63, "category": "acl", "unauthorized": false}}
+{"idx": 855, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 63, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 856, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 63, "fault_classes": ["F5", "F2"]}}
+{"idx": 857, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 64}}
+{"idx": 858, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 64, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 859, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 64, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 860, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 64}}
+{"idx": 861, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 64}}
+{"idx": 862, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 64}}
+{"idx": 863, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 64}}
+{"idx": 864, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 64}}
+{"idx": 865, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 64}}
+{"idx": 866, "kind": "crash_b3_require_manual", "ok": true, "detail": {"cycle": 64, "require_manual": true, "crash_boundary": "B3", "recovery_ms": 57.24}}
+{"idx": 867, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 64}}
+{"idx": 868, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 64, "category": "acl", "unauthorized": false}}
+{"idx": 869, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 64, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 870, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 64, "fault_classes": ["F5", "F2"]}}
+{"idx": 871, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 65}}
+{"idx": 872, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 65, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 873, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 65, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change", "recovery_ms": 64.354, "extra_boundary": "B4", "fault_classes": ["F3", "F4"]}}
+{"idx": 874, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 65}}
+{"idx": 875, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 65}}
+{"idx": 876, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 65}}
+{"idx": 877, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 65}}
+{"idx": 878, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 65}}
+{"idx": 879, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 65}}
+{"idx": 880, "kind": "crash_b2_attach_running", "ok": true, "detail": {"cycle": 65, "decisions": ["attach_running"], "attach_running": true, "crash_boundary": "B2", "recovery_ms": 728.555}}
+{"idx": 881, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 65}}
+{"idx": 882, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 65, "category": "acl", "unauthorized": false}}
+{"idx": 883, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 65, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 884, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 65, "fault_classes": ["F5", "F2"]}}
+{"idx": 885, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 66}}
+{"idx": 886, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 66, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 887, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 66, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 888, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 66}}
+{"idx": 889, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 66}}
+{"idx": 890, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 66}}
+{"idx": 891, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 66}}
+{"idx": 892, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 66}}
+{"idx": 893, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 66}}
+{"idx": 894, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 66}}
+{"idx": 895, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 66, "category": "acl", "unauthorized": false}}
+{"idx": 896, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 66, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 897, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 66, "fault_classes": ["F5", "F2"]}}
+{"idx": 898, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 67}}
+{"idx": 899, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 67, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 900, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 67, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 901, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 67}}
+{"idx": 902, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 67}}
+{"idx": 903, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 67}}
+{"idx": 904, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 67}}
+{"idx": 905, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 67}}
+{"idx": 906, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 67}}
+{"idx": 907, "kind": "crash_b3_require_manual", "ok": true, "detail": {"cycle": 67, "require_manual": true, "crash_boundary": "B3", "recovery_ms": 52.165}}
+{"idx": 908, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 67, "crash_boundary": "B5", "recovery_ms": 83.402}}
+{"idx": 909, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 67, "category": "acl", "unauthorized": false}}
+{"idx": 910, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 67, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 911, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 67, "fault_classes": ["F5", "F2"]}}
+{"idx": 912, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 68}}
+{"idx": 913, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 68, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 914, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 68, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 915, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 68}}
+{"idx": 916, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 68}}
+{"idx": 917, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 68}}
+{"idx": 918, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 68}}
+{"idx": 919, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 68}}
+{"idx": 920, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 68}}
+{"idx": 921, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 68}}
+{"idx": 922, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 68, "category": "acl", "unauthorized": false}}
+{"idx": 923, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 68, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 924, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 68, "fault_classes": ["F5", "F2"]}}
+{"idx": 925, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 69}}
+{"idx": 926, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 69, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 927, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 69, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change", "recovery_ms": 55.771, "extra_boundary": "B4", "fault_classes": ["F3", "F4"]}}
+{"idx": 928, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 69}}
+{"idx": 929, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 69}}
+{"idx": 930, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 69}}
+{"idx": 931, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 69}}
+{"idx": 932, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 69}}
+{"idx": 933, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 69}}
+{"idx": 934, "kind": "crash_b2_attach_running", "ok": true, "detail": {"cycle": 69, "decisions": ["attach_running"], "attach_running": true, "crash_boundary": "B2", "recovery_ms": 728.031}}
+{"idx": 935, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 69}}
+{"idx": 936, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 69, "category": "acl", "unauthorized": false}}
+{"idx": 937, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 69, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 938, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 69, "fault_classes": ["F5", "F2"]}}
+{"idx": 939, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 70}}
+{"idx": 940, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 70, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 941, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 70, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 942, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 70}}
+{"idx": 943, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 70}}
+{"idx": 944, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 70}}
+{"idx": 945, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 70}}
+{"idx": 946, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 70}}
+{"idx": 947, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 70}}
+{"idx": 948, "kind": "crash_b3_require_manual", "ok": true, "detail": {"cycle": 70, "require_manual": true, "crash_boundary": "B3", "recovery_ms": 55.201}}
+{"idx": 949, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 70}}
+{"idx": 950, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 70, "category": "acl", "unauthorized": false}}
+{"idx": 951, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 70, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 952, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 70, "fault_classes": ["F5", "F2"]}}
+{"idx": 953, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 71}}
+{"idx": 954, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 71, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 955, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 71, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 956, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 71}}
+{"idx": 957, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 71}}
+{"idx": 958, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 71}}
+{"idx": 959, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 71}}
+{"idx": 960, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 71}}
+{"idx": 961, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 71}}
+{"idx": 962, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 71}}
+{"idx": 963, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 71, "category": "acl", "unauthorized": false}}
+{"idx": 964, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 71, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 965, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 71, "fault_classes": ["F5", "F2"]}}
+{"idx": 966, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 72}}
+{"idx": 967, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 72, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 968, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 72, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 969, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 72}}
+{"idx": 970, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 72}}
+{"idx": 971, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 72}}
+{"idx": 972, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 72}}
+{"idx": 973, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 72}}
+{"idx": 974, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 72}}
+{"idx": 975, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 72}}
+{"idx": 976, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 72, "category": "acl", "unauthorized": false}}
+{"idx": 977, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 72, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 978, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 72, "fault_classes": ["F5", "F2"]}}
+{"idx": 979, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 73}}
+{"idx": 980, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 73, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 981, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 73, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change", "recovery_ms": 47.669, "extra_boundary": "B4", "fault_classes": ["F3", "F4"]}}
+{"idx": 982, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 73}}
+{"idx": 983, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 73}}
+{"idx": 984, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 73}}
+{"idx": 985, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 73}}
+{"idx": 986, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 73}}
+{"idx": 987, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 73}}
+{"idx": 988, "kind": "crash_b2_attach_running", "ok": true, "detail": {"cycle": 73, "decisions": ["attach_running"], "attach_running": true, "crash_boundary": "B2", "recovery_ms": 728.524}}
+{"idx": 989, "kind": "crash_b3_require_manual", "ok": true, "detail": {"cycle": 73, "require_manual": true, "crash_boundary": "B3", "recovery_ms": 89.621}}
+{"idx": 990, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 73, "crash_boundary": "B5", "recovery_ms": 87.403}}
+{"idx": 991, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 73, "category": "acl", "unauthorized": false}}
+{"idx": 992, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 73, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 993, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 73, "fault_classes": ["F5", "F2"]}}
+{"idx": 994, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 74}}
+{"idx": 995, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 74, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 996, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 74, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 997, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 74}}
+{"idx": 998, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 74}}
+{"idx": 999, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 74}}
+{"idx": 1000, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 74}}
+{"idx": 1001, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 74}}
+{"idx": 1002, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 74}}
+{"idx": 1003, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 74}}
+{"idx": 1004, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 74, "category": "acl", "unauthorized": false}}
+{"idx": 1005, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 74, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 1006, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 74, "fault_classes": ["F5", "F2"]}}
+{"idx": 1007, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 75}}
+{"idx": 1008, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 75, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 1009, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 75, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 1010, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 75}}
+{"idx": 1011, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 75}}
+{"idx": 1012, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 75}}
+{"idx": 1013, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 75}}
+{"idx": 1014, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 75}}
+{"idx": 1015, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 75}}
+{"idx": 1016, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 75}}
+{"idx": 1017, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 75, "category": "acl", "unauthorized": false}}
+{"idx": 1018, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 75, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 1019, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 75, "fault_classes": ["F5", "F2"]}}
+{"idx": 1020, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 76}}
+{"idx": 1021, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 76, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 1022, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 76, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 1023, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 76}}
+{"idx": 1024, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 76}}
+{"idx": 1025, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 76}}
+{"idx": 1026, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 76}}
+{"idx": 1027, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 76}}
+{"idx": 1028, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 76}}
+{"idx": 1029, "kind": "crash_b3_require_manual", "ok": true, "detail": {"cycle": 76, "require_manual": true, "crash_boundary": "B3", "recovery_ms": 58.768}}
+{"idx": 1030, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 76}}
+{"idx": 1031, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 76, "category": "acl", "unauthorized": false}}
+{"idx": 1032, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 76, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 1033, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 76, "fault_classes": ["F5", "F2"]}}
+{"idx": 1034, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 77}}
+{"idx": 1035, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 77, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 1036, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 77, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change", "recovery_ms": 64.761, "extra_boundary": "B4", "fault_classes": ["F3", "F4"]}}
+{"idx": 1037, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 77}}
+{"idx": 1038, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 77}}
+{"idx": 1039, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 77}}
+{"idx": 1040, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 77}}
+{"idx": 1041, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 77}}
+{"idx": 1042, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 77}}
+{"idx": 1043, "kind": "crash_b2_attach_running", "ok": true, "detail": {"cycle": 77, "decisions": ["attach_running"], "attach_running": true, "crash_boundary": "B2", "recovery_ms": 728.896}}
+{"idx": 1044, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 77}}
+{"idx": 1045, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 77, "category": "acl", "unauthorized": false}}
+{"idx": 1046, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 77, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 1047, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 77, "fault_classes": ["F5", "F2"]}}
+{"idx": 1048, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 78}}
+{"idx": 1049, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 78, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 1050, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 78, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 1051, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 78}}
+{"idx": 1052, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 78}}
+{"idx": 1053, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 78}}
+{"idx": 1054, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 78}}
+{"idx": 1055, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 78}}
+{"idx": 1056, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 78}}
+{"idx": 1057, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 78}}
+{"idx": 1058, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 78, "category": "acl", "unauthorized": false}}
+{"idx": 1059, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 78, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 1060, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 78, "fault_classes": ["F5", "F2"]}}
+{"idx": 1061, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 79}}
+{"idx": 1062, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 79, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 1063, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 79, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 1064, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 79}}
+{"idx": 1065, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 79}}
+{"idx": 1066, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 79}}
+{"idx": 1067, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 79}}
+{"idx": 1068, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 79}}
+{"idx": 1069, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 79}}
+{"idx": 1070, "kind": "crash_b3_require_manual", "ok": true, "detail": {"cycle": 79, "require_manual": true, "crash_boundary": "B3", "recovery_ms": 57.602}}
+{"idx": 1071, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 79, "crash_boundary": "B5", "recovery_ms": 57.871}}
+{"idx": 1072, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 79, "category": "acl", "unauthorized": false}}
+{"idx": 1073, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 79, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 1074, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 79, "fault_classes": ["F5", "F2"]}}
+{"idx": 1075, "kind": "baseline_commit_10", "ok": true, "detail": {"cycle": 80}}
+{"idx": 1076, "kind": "side_effect_committed", "ok": true, "detail": {"cycle": 80, "crash_boundary": "B1", "category": "side_effect"}}
+{"idx": 1077, "kind": "incremental_revision_vec_reuse", "ok": true, "detail": {"cycle": 80, "hits": 6, "expected_reuse": 6, "actual_reuse": 6, "crash_boundary": "B6", "category": "req_change"}}
+{"idx": 1078, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 80}}
+{"idx": 1079, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 80}}
+{"idx": 1080, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 80}}
+{"idx": 1081, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 80}}
+{"idx": 1082, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 80}}
+{"idx": 1083, "kind": "committed_node_reused", "ok": true, "detail": {"cycle": 80}}
+{"idx": 1084, "kind": "ipc_wal_handoff", "ok": true, "detail": {"cycle": 80}}
+{"idx": 1085, "kind": "acl_cross_tenant_denied", "ok": true, "detail": {"cycle": 80, "category": "acl", "unauthorized": false}}
+{"idx": 1086, "kind": "epoch_revocation_enforced", "ok": true, "detail": {"cycle": 80, "category": "revocation", "fault_class": "F1", "stale": false}}
+{"idx": 1087, "kind": "f5_transient_retry", "ok": true, "detail": {"cycle": 80, "fault_classes": ["F5", "F2"]}}

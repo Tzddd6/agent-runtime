@@ -1,0 +1,31 @@
+{
+  "kind": "context_transport_scale_32",
+  "host": "C202612042310037",
+  "python": "3.12.15 (main, Oct 14 2026, 01:05:27) [Clang 23.1.3 ]",
+  "files_sha256": {
+    "/var/tmp/nn-bcae/repo-takeover/tools/nn/context_scale_32.py": "b19de9b7e5523489df161af0b458cd224787843eac0634dce3696f77584282ca",
+    "/var/tmp/nn-bcae/repo-takeover/benchmarks_v2/arena_fanout.py": "3cf73022db489ec6b346c773b4603698967aceec36db3e7fc9314254b0f8cce1",
+    "/var/tmp/nn-bcae/repo-takeover/benchmarks_v2/isolation.py": "702cd6bc35aad79fc61cb4b79f4511cf55af807452b1d5369b2e31b9363b2760",
+    "/var/tmp/nn-bcae/v2_formal/final-build/_aios_native.so": "2abeb67621c3aa363d2b6f26c701a4d853522918a2af03d1c8e8ee3bc10b91a9",
+    "/var/tmp/nn-bcae/v2_formal/final-build/aios-worker": "ce657d2fbacd62585a459859eb943079fe42369b1fc1d90d1af7ed66b48e83b7",
+    "/var/tmp/nn-bcae/v2_formal/final-build/aios-worker-v3": "1d348811488909e2244a4230718c16ed138cf2959f55d2fba852d87eb54400a9",
+    "/var/tmp/nn-bcae/v2_formal/final-build/SHA256SUMS": "b2ecd41800b19ae3d77b461b61de9580fbb35ab8377e1138091e6a695166391a"
+  },
+  "readers": [
+    1,
+    2,
+    4,
+    8,
+    16,
+    32
+  ],
+  "bytes_per_context": 8388608,
+  "context_sha256": "0d7cf1d2830e2b4e5ee581fd1735241ca7ad06880a287d0c1d7190ca96f5184c",
+  "arms": {
+    "A": "copy",
+    "B": "sealed"
+  },
+  "order": "ABBA",
+  "warmup_blocks": 1,
+  "measurement_blocks": 10
+}

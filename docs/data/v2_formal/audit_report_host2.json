@@ -1,0 +1,11 @@
+{
+  "root": "docs/data/v2_formal/host2_repro",
+  "prereg_version": "v2.3",
+  "host2_only": true,
+  "skip_binary_files": false,
+  "audited_targets": [
+    "host2_repro"
+  ],
+  "passed": true,
+  "failures": []
+}

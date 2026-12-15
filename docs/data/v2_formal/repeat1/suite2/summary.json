@@ -1,0 +1,1229 @@
+{
+  "kind": "context_transport_scale_32",
+  "total_runs": 264,
+  "groups": {
+    "1": {
+      "readers": 1,
+      "pss_processes": 2,
+      "payload_bytes": 8388608,
+      "copy": {
+        "runs": 20,
+        "pss_bytes": {
+          "median": 56107008.0,
+          "p95": 56215552,
+          "min": 56016896,
+          "max": 56260608,
+          "ci95": {
+            "low": 56080384.0,
+            "high": 56171520.0
+          }
+        },
+        "memory_peak_bytes": {
+          "median": 51943424.0,
+          "p95": 52461568,
+          "min": 51154944,
+          "max": 52994048,
+          "ci95": {
+            "low": 51937280.0,
+            "high": 52072448.0
+          }
+        },
+        "ipc_wire_bytes": {
+          "median": 8388616.0,
+          "p95": 8388616,
+          "min": 8388616,
+          "max": 8388616,
+          "ci95": {
+            "low": 8388616.0,
+            "high": 8388616.0
+          }
+        },
+        "ipc_receiver_control_bytes": {
+          "median": 8.0,
+          "p95": 8,
+          "min": 8,
+          "max": 8,
+          "ci95": {
+            "low": 8.0,
+            "high": 8.0
+          }
+        },
+        "application_payload_argument_bytes": {
+          "median": 8388608.0,
+          "p95": 8388608,
+          "min": 8388608,
+          "max": 8388608,
+          "ci95": {
+            "low": 8388608.0,
+            "high": 8388608.0
+          }
+        },
+        "latency_ns": {
+          "median": 79231523.0,
+          "p95": 100749252,
+          "min": 72549174,
+          "max": 122972278,
+          "ci95": {
+            "low": 76786642.5,
+            "high": 85475110.5
+          }
+        },
+        "last_verified_ns": {
+          "median": 79231523.0,
+          "p95": 100749252,
+          "min": 72549174,
+          "max": 122972278,
+          "ci95": {
+            "low": 76786642.5,
+            "high": 85475110.5
+          }
+        },
+        "last_handoff_ns": {
+          "median": 75858863.5,
+          "p95": 97488397,
+          "min": 69338653,
+          "max": 120028612,
+          "ci95": {
+            "low": 73686916.5,
+            "high": 82047603.5
+          }
+        },
+        "cpu_usage_usec": {
+          "median": 352017.5,
+          "p95": 400808,
+          "min": 318697,
+          "max": 401639,
+          "ci95": {
+            "low": 343410.5,
+            "high": 370701.5
+          }
+        }
+      },
+      "sealed": {
+        "runs": 20,
+        "pss_bytes": {
+          "median": 48030720.0,
+          "p95": 48104448,
+          "min": 47888384,
+          "max": 48140288,
+          "ci95": {
+            "low": 47964160.0,
+            "high": 48070656.0
+          }
+        },
+        "memory_peak_bytes": {
+          "median": 43579392.0,
+          "p95": 44077056,
+          "min": 42778624,
+          "max": 44601344,
+          "ci95": {
+            "low": 43292672.0,
+            "high": 43814912.0
+          }
+        },
+        "ipc_wire_bytes": {
+          "median": 281.0,
+          "p95": 281,
+          "min": 279,
+          "max": 281,
+          "ci95": {
+            "low": 281.0,
+            "high": 281.0
+          }
+        },
+        "ipc_receiver_control_bytes": {
+          "median": 281.0,
+          "p95": 281,
+          "min": 279,
+          "max": 281,
+          "ci95": {
+            "low": 281.0,
+            "high": 281.0
+          }
+        },
+        "application_payload_argument_bytes": {
+          "median": 0.0,
+          "p95": 0,
+          "min": 0,
+          "max": 0,
+          "ci95": {
+            "low": 0.0,
+            "high": 0.0
+          }
+        },
+        "latency_ns": {
+          "median": 68239934.5,
+          "p95": 85881116,
+          "min": 63003486,
+          "max": 89815909,
+          "ci95": {
+            "low": 66625544.0,
+            "high": 71064781.5
+          }
+        },
+        "last_verified_ns": {
+          "median": 68239934.5,
+          "p95": 85881116,
+          "min": 63003486,
+          "max": 89815909,
+          "ci95": {
+            "low": 66625544.0,
+            "high": 71064781.5
+          }
+        },
+        "last_handoff_ns": {
+          "median": 64698003.5,
+          "p95": 82855648,
+          "min": 59916771,
+          "max": 86038492,
+          "ci95": {
+            "low": 63156151.5,
+            "high": 67166465.5
+          }
+        },
+        "cpu_usage_usec": {
+          "median": 408020.5,
+          "p95": 447191,
+          "min": 382830,
+          "max": 474525,
+          "ci95": {
+            "low": 397318.0,
+            "high": 426957.5
+          }
+        }
+      },
+      "pss_bytes_saved": 8076288.0,
+      "pss_saving_pct": 14.394437144108629,
+      "memory_peak_bytes_saved": 8364032.0,
+      "memory_peak_saving_pct": 16.102196112447267,
+      "ipc_wire_bytes_saved": 8388335.0,
+      "ipc_wire_saving_pct": 99.99665022215822,
+      "latency_ns_saved": 10991588.5,
+      "latency_saving_pct": 13.87274670966504,
+      "last_verified_ns_saved": 10991588.5,
+      "last_verified_saving_pct": 13.87274670966504
+    },
+    "2": {
+      "readers": 2,
+      "pss_processes": 3,
+      "payload_bytes": 8388608,
+      "copy": {
+        "runs": 20,
+        "pss_bytes": {
+          "median": 73334784.0,
+          "p95": 73443328,
+          "min": 73208832,
+          "max": 73462784,
+          "ci95": {
+            "low": 73296384.0,
+            "high": 73388544.0
+          }
+        },
+        "memory_peak_bytes": {
+          "median": 69320704.0,
+          "p95": 69595136,
+          "min": 68546560,
+          "max": 70115328,
+          "ci95": {
+            "low": 69068800.0,
+            "high": 69330944.0
+          }
+        },
+        "ipc_wire_bytes": {
+          "median": 16777232.0,
+          "p95": 16777232,
+          "min": 16777232,
+          "max": 16777232,
+          "ci95": {
+            "low": 16777232.0,
+            "high": 16777232.0
+          }
+        },
+        "ipc_receiver_control_bytes": {
+          "median": 16.0,
+          "p95": 16,
+          "min": 16,
+          "max": 16,
+          "ci95": {
+            "low": 16.0,
+            "high": 16.0
+          }
+        },
+        "application_payload_argument_bytes": {
+          "median": 16777216.0,
+          "p95": 16777216,
+          "min": 16777216,
+          "max": 16777216,
+          "ci95": {
+            "low": 16777216.0,
+            "high": 16777216.0
+          }
+        },
+        "latency_ns": {
+          "median": 88433161.5,
+          "p95": 110824895.5,
+          "min": 82349411.0,
+          "max": 122599739.5,
+          "ci95": {
+            "low": 87064330.25,
+            "high": 92307216.0
+          }
+        },
+        "last_verified_ns": {
+          "median": 92195014.0,
+          "p95": 128747005.0,
+          "min": 83172647.0,
+          "max": 138527151.0,
+          "ci95": {
+            "low": 89373505.5,
+            "high": 97792952.5
+          }
+        },
+        "last_handoff_ns": {
+          "median": 88298592.0,
+          "p95": 125389828,
+          "min": 79357325,
+          "max": 134922454,
+          "ci95": {
+            "low": 85789392.5,
+            "high": 93828083.5
+          }
+        },
+        "cpu_usage_usec": {
+          "median": 437543.5,
+          "p95": 477723,
+          "min": 415936,
+          "max": 511847,
+          "ci95": {
+            "low": 430446.5,
+            "high": 463827.0
+          }
+        }
+      },
+      "sealed": {
+        "runs": 20,
+        "pss_bytes": {
+          "median": 48448000.0,
+          "p95": 48580608,
+          "min": 48328704,
+          "max": 48582656,
+          "ci95": {
+            "low": 48399872.0,
+            "high": 48483328.0
+          }
+        },
+        "memory_peak_bytes": {
+          "median": 44158976.0,
+          "p95": 44429312,
+          "min": 43372544,
+          "max": 44429312,
+          "ci95": {
+            "low": 43898880.0,
+            "high": 44163072.0
+          }
+        },
+        "ipc_wire_bytes": {
+          "median": 562.0,
+          "p95": 562,
+          "min": 560,
+          "max": 562,
+          "ci95": {
+            "low": 560.0,
+            "high": 562.0
+          }
+        },
+        "ipc_receiver_control_bytes": {
+          "median": 562.0,
+          "p95": 562,
+          "min": 560,
+          "max": 562,
+          "ci95": {
+            "low": 560.0,
+            "high": 562.0
+          }
+        },
+        "application_payload_argument_bytes": {
+          "median": 0.0,
+          "p95": 0,
+          "min": 0,
+          "max": 0,
+          "ci95": {
+            "low": 0.0,
+            "high": 0.0
+          }
+        },
+        "latency_ns": {
+          "median": 69235563.0,
+          "p95": 75062975.5,
+          "min": 63502825.5,
+          "max": 76122922.0,
+          "ci95": {
+            "low": 65490020.25,
+            "high": 72616785.75
+          }
+        },
+        "last_verified_ns": {
+          "median": 69993860.0,
+          "p95": 80091049.0,
+          "min": 63745192.0,
+          "max": 87787563.0,
+          "ci95": {
+            "low": 65661456.5,
+            "high": 76010472.5
+          }
+        },
+        "last_handoff_ns": {
+          "median": 64205062.5,
+          "p95": 76514153,
+          "min": 60430496,
+          "max": 84239357,
+          "ci95": {
+            "low": 62067956.0,
+            "high": 71874392.5
+          }
+        },
+        "cpu_usage_usec": {
+          "median": 480608.0,
+          "p95": 519677,
+          "min": 445851,
+          "max": 559602,
+          "ci95": {
+            "low": 468369.5,
+            "high": 490891.0
+          }
+        }
+      },
+      "pss_bytes_saved": 24886784.0,
+      "pss_saving_pct": 33.93585232350313,
+      "memory_peak_bytes_saved": 25161728.0,
+      "memory_peak_saving_pct": 36.2975655873316,
+      "ipc_wire_bytes_saved": 16776670.0,
+      "ipc_wire_saving_pct": 99.99665022215822,
+      "latency_ns_saved": 19197598.5,
+      "latency_saving_pct": 21.708596836719448,
+      "last_verified_ns_saved": 22201154.0,
+      "last_verified_saving_pct": 24.080644968501225
+    },
+    "4": {
+      "readers": 4,
+      "pss_processes": 5,
+      "payload_bytes": 8388608,
+      "copy": {
+        "runs": 20,
+        "pss_bytes": {
+          "median": 107489280.0,
+          "p95": 107566080,
+          "min": 107337728,
+          "max": 107572224,
+          "ci95": {
+            "low": 107459584.0,
+            "high": 107509248.0
+          }
+        },
+        "memory_peak_bytes": {
+          "median": 103839744.0,
+          "p95": 104112128,
+          "min": 103321600,
+          "max": 104116224,
+          "ci95": {
+            "low": 103583744.0,
+            "high": 103845888.0
+          }
+        },
+        "ipc_wire_bytes": {
+          "median": 33554464.0,
+          "p95": 33554464,
+          "min": 33554464,
+          "max": 33554464,
+          "ci95": {
+            "low": 33554464.0,
+            "high": 33554464.0
+          }
+        },
+        "ipc_receiver_control_bytes": {
+          "median": 32.0,
+          "p95": 32,
+          "min": 32,
+          "max": 32,
+          "ci95": {
+            "low": 32.0,
+            "high": 32.0
+          }
+        },
+        "application_payload_argument_bytes": {
+          "median": 33554432.0,
+          "p95": 33554432,
+          "min": 33554432,
+          "max": 33554432,
+          "ci95": {
+            "low": 33554432.0,
+            "high": 33554432.0
+          }
+        },
+        "latency_ns": {
+          "median": 99177312.0,
+          "p95": 109853067.0,
+          "min": 94481466.0,
+          "max": 125602049.0,
+          "ci95": {
+            "low": 97304728.25,
+            "high": 103508482.25
+          }
+        },
+        "last_verified_ns": {
+          "median": 104980832.0,
+          "p95": 121076735.0,
+          "min": 95180515.0,
+          "max": 143741279.0,
+          "ci95": {
+            "low": 99023410.5,
+            "high": 112684236.0
+          }
+        },
+        "last_handoff_ns": {
+          "median": 100415807.0,
+          "p95": 115892483,
+          "min": 90947654,
+          "max": 139609170,
+          "ci95": {
+            "low": 94486886.0,
+            "high": 108143157.0
+          }
+        },
+        "cpu_usage_usec": {
+          "median": 608647.5,
+          "p95": 668491,
+          "min": 570114,
+          "max": 712742,
+          "ci95": {
+            "low": 601893.5,
+            "high": 620578.0
+          }
+        }
+      },
+      "sealed": {
+        "runs": 20,
+        "pss_bytes": {
+          "median": 49032192.0,
+          "p95": 49148928,
+          "min": 48946176,
+          "max": 49152000,
+          "ci95": {
+            "low": 48997888.0,
+            "high": 49080832.0
+          }
+        },
+        "memory_peak_bytes": {
+          "median": 44857344.0,
+          "p95": 45113344,
+          "min": 44331008,
+          "max": 45121536,
+          "ci95": {
+            "low": 44595200.0,
+            "high": 44863488.0
+          }
+        },
+        "ipc_wire_bytes": {
+          "median": 1124.0,
+          "p95": 1124,
+          "min": 1120,
+          "max": 1124,
+          "ci95": {
+            "low": 1124.0,
+            "high": 1124.0
+          }
+        },
+        "ipc_receiver_control_bytes": {
+          "median": 1124.0,
+          "p95": 1124,
+          "min": 1120,
+          "max": 1124,
+          "ci95": {
+            "low": 1124.0,
+            "high": 1124.0
+          }
+        },
+        "application_payload_argument_bytes": {
+          "median": 0.0,
+          "p95": 0,
+          "min": 0,
+          "max": 0,
+          "ci95": {
+            "low": 0.0,
+            "high": 0.0
+          }
+        },
+        "latency_ns": {
+          "median": 67540608.0,
+          "p95": 91844253.5,
+          "min": 63691700.5,
+          "max": 92085655.0,
+          "ci95": {
+            "low": 65798154.5,
+            "high": 69926576.0
+          }
+        },
+        "last_verified_ns": {
+          "median": 78747266.5,
+          "p95": 116860518.0,
+          "min": 64231412.0,
+          "max": 116924998.0,
+          "ci95": {
+            "low": 69617872.5,
+            "high": 85607888.5
+          }
+        },
+        "last_handoff_ns": {
+          "median": 74196036.0,
+          "p95": 110077275,
+          "min": 59764047,
+          "max": 111656310,
+          "ci95": {
+            "low": 65141030.0,
+            "high": 80493104.0
+          }
+        },
+        "cpu_usage_usec": {
+          "median": 615716.5,
+          "p95": 698023,
+          "min": 564643,
+          "max": 698348,
+          "ci95": {
+            "low": 601770.0,
+            "high": 644651.0
+          }
+        }
+      },
+      "pss_bytes_saved": 58457088.0,
+      "pss_saving_pct": 54.38410974564161,
+      "memory_peak_bytes_saved": 58982400.0,
+      "memory_peak_saving_pct": 56.80137269984024,
+      "ipc_wire_bytes_saved": 33553340.0,
+      "ipc_wire_saving_pct": 99.99665022215822,
+      "latency_ns_saved": 31636704.0,
+      "latency_saving_pct": 31.89913435040466,
+      "last_verified_ns_saved": 26233565.5,
+      "last_verified_saving_pct": 24.988909880234136
+    },
+    "8": {
+      "readers": 8,
+      "pss_processes": 9,
+      "payload_bytes": 8388608,
+      "copy": {
+        "runs": 20,
+        "pss_bytes": {
+          "median": 175636992.0,
+          "p95": 175675392,
+          "min": 175540224,
+          "max": 175719424,
+          "ci95": {
+            "low": 175595520.0,
+            "high": 175661056.0
+          }
+        },
+        "memory_peak_bytes": {
+          "median": 171083776.0,
+          "p95": 171565056,
+          "min": 170516480,
+          "max": 171569152,
+          "ci95": {
+            "low": 170971136.0,
+            "high": 171298816.0
+          }
+        },
+        "ipc_wire_bytes": {
+          "median": 67108928.0,
+          "p95": 67108928,
+          "min": 67108928,
+          "max": 67108928,
+          "ci95": {
+            "low": 67108928.0,
+            "high": 67108928.0
+          }
+        },
+        "ipc_receiver_control_bytes": {
+          "median": 64.0,
+          "p95": 64,
+          "min": 64,
+          "max": 64,
+          "ci95": {
+            "low": 64.0,
+            "high": 64.0
+          }
+        },
+        "application_payload_argument_bytes": {
+          "median": 67108864.0,
+          "p95": 67108864,
+          "min": 67108864,
+          "max": 67108864,
+          "ci95": {
+            "low": 67108864.0,
+            "high": 67108864.0
+          }
+        },
+        "latency_ns": {
+          "median": 140101491.25,
+          "p95": 158553786.0,
+          "min": 124142658.5,
+          "max": 170833726.0,
+          "ci95": {
+            "low": 131250357.5,
+            "high": 144067663.5
+          }
+        },
+        "last_verified_ns": {
+          "median": 152203931.5,
+          "p95": 193522673.0,
+          "min": 130249673.0,
+          "max": 196473065.0,
+          "ci95": {
+            "low": 142484905.0,
+            "high": 169667595.0
+          }
+        },
+        "last_handoff_ns": {
+          "median": 145710848.5,
+          "p95": 186912320,
+          "min": 123722819,
+          "max": 190153579,
+          "ci95": {
+            "low": 135868174.0,
+            "high": 162782050.5
+          }
+        },
+        "cpu_usage_usec": {
+          "median": 995331.0,
+          "p95": 1125976,
+          "min": 900364,
+          "max": 1129552,
+          "ci95": {
+            "low": 949614.0,
+            "high": 1071859.0
+          }
+        }
+      },
+      "sealed": {
+        "runs": 20,
+        "pss_bytes": {
+          "median": 50056192.0,
+          "p95": 50128896,
+          "min": 49988608,
+          "max": 50162688,
+          "ci95": {
+            "low": 50015232.0,
+            "high": 50077696.0
+          }
+        },
+        "memory_peak_bytes": {
+          "median": 45301760.0,
+          "p95": 45891584,
+          "min": 43458560,
+          "max": 45899776,
+          "ci95": {
+            "low": 45203456.0,
+            "high": 45711360.0
+          }
+        },
+        "ipc_wire_bytes": {
+          "median": 2248.0,
+          "p95": 2248,
+          "min": 2240,
+          "max": 2248,
+          "ci95": {
+            "low": 2248.0,
+            "high": 2248.0
+          }
+        },
+        "ipc_receiver_control_bytes": {
+          "median": 2248.0,
+          "p95": 2248,
+          "min": 2240,
+          "max": 2248,
+          "ci95": {
+            "low": 2248.0,
+            "high": 2248.0
+          }
+        },
+        "application_payload_argument_bytes": {
+          "median": 0.0,
+          "p95": 0,
+          "min": 0,
+          "max": 0,
+          "ci95": {
+            "low": 0.0,
+            "high": 0.0
+          }
+        },
+        "latency_ns": {
+          "median": 72281364.75,
+          "p95": 85631365.0,
+          "min": 65377911.0,
+          "max": 102881126.0,
+          "ci95": {
+            "low": 70802146.5,
+            "high": 74638993.0
+          }
+        },
+        "last_verified_ns": {
+          "median": 97212047.0,
+          "p95": 120038143.0,
+          "min": 67259471.0,
+          "max": 131503210.0,
+          "ci95": {
+            "low": 85153000.0,
+            "high": 109268313.0
+          }
+        },
+        "last_handoff_ns": {
+          "median": 90120165.5,
+          "p95": 112680749,
+          "min": 60888362,
+          "max": 124782855,
+          "ci95": {
+            "low": 78482245.0,
+            "high": 101938470.0
+          }
+        },
+        "cpu_usage_usec": {
+          "median": 940365.5,
+          "p95": 1069607,
+          "min": 831697,
+          "max": 1076409,
+          "ci95": {
+            "low": 900079.0,
+            "high": 995476.5
+          }
+        }
+      },
+      "pss_bytes_saved": 125580800.0,
+      "pss_saving_pct": 71.50019968458581,
+      "memory_peak_bytes_saved": 125782016.0,
+      "memory_peak_saving_pct": 73.52071537163174,
+      "ipc_wire_bytes_saved": 67106680.0,
+      "ipc_wire_saving_pct": 99.99665022215822,
+      "latency_ns_saved": 67820126.5,
+      "latency_saving_pct": 48.40785483073864,
+      "last_verified_ns_saved": 54991884.5,
+      "last_verified_saving_pct": 36.1303968682307
+    },
+    "16": {
+      "readers": 16,
+      "pss_processes": 17,
+      "payload_bytes": 8388608,
+      "copy": {
+        "runs": 20,
+        "pss_bytes": {
+          "median": 303344640.0,
+          "p95": 311805952,
+          "min": 286461952,
+          "max": 311821312,
+          "ci95": {
+            "low": 299130368.0,
+            "high": 311706624.0
+          }
+        },
+        "memory_peak_bytes": {
+          "median": 298647552.0,
+          "p95": 307249152,
+          "min": 281812992,
+          "max": 307261440,
+          "ci95": {
+            "low": 294402048.0,
+            "high": 306980864.0
+          }
+        },
+        "ipc_wire_bytes": {
+          "median": 134217856.0,
+          "p95": 134217856,
+          "min": 134217856,
+          "max": 134217856,
+          "ci95": {
+            "low": 134217856.0,
+            "high": 134217856.0
+          }
+        },
+        "ipc_receiver_control_bytes": {
+          "median": 128.0,
+          "p95": 128,
+          "min": 128,
+          "max": 128,
+          "ci95": {
+            "low": 128.0,
+            "high": 128.0
+          }
+        },
+        "application_payload_argument_bytes": {
+          "median": 134217728.0,
+          "p95": 134217728,
+          "min": 134217728,
+          "max": 134217728,
+          "ci95": {
+            "low": 134217728.0,
+            "high": 134217728.0
+          }
+        },
+        "latency_ns": {
+          "median": 267295161.75,
+          "p95": 328106348.5,
+          "min": 237462928.0,
+          "max": 369167435.5,
+          "ci95": {
+            "low": 255835429.0,
+            "high": 298399068.0
+          }
+        },
+        "last_verified_ns": {
+          "median": 316395317.0,
+          "p95": 380862972.0,
+          "min": 287434493.0,
+          "max": 396709653.0,
+          "ci95": {
+            "low": 305315668.5,
+            "high": 323137606.5
+          }
+        },
+        "last_handoff_ns": {
+          "median": 304819861.5,
+          "p95": 369233870,
+          "min": 275512179,
+          "max": 384848886,
+          "ci95": {
+            "low": 294609973.0,
+            "high": 312235098.5
+          }
+        },
+        "cpu_usage_usec": {
+          "median": 1686428.5,
+          "p95": 1944192,
+          "min": 1628379,
+          "max": 2242782,
+          "ci95": {
+            "low": 1658253.5,
+            "high": 1750285.0
+          }
+        }
+      },
+      "sealed": {
+        "runs": 20,
+        "pss_bytes": {
+          "median": 51869184.0,
+          "p95": 51939328,
+          "min": 51775488,
+          "max": 51955712,
+          "ci95": {
+            "low": 51857408.0,
+            "high": 51904000.0
+          }
+        },
+        "memory_peak_bytes": {
+          "median": 46682112.0,
+          "p95": 46948352,
+          "min": 46174208,
+          "max": 47181824,
+          "ci95": {
+            "low": 46589952.0,
+            "high": 46690304.0
+          }
+        },
+        "ipc_wire_bytes": {
+          "median": 4496.0,
+          "p95": 4496,
+          "min": 4480,
+          "max": 4496,
+          "ci95": {
+            "low": 4496.0,
+            "high": 4496.0
+          }
+        },
+        "ipc_receiver_control_bytes": {
+          "median": 4496.0,
+          "p95": 4496,
+          "min": 4480,
+          "max": 4496,
+          "ci95": {
+            "low": 4496.0,
+            "high": 4496.0
+          }
+        },
+        "application_payload_argument_bytes": {
+          "median": 0.0,
+          "p95": 0,
+          "min": 0,
+          "max": 0,
+          "ci95": {
+            "low": 0.0,
+            "high": 0.0
+          }
+        },
+        "latency_ns": {
+          "median": 152829675.25,
+          "p95": 176093035.5,
+          "min": 127492954.5,
+          "max": 182164340.0,
+          "ci95": {
+            "low": 138214248.75,
+            "high": 154752714.0
+          }
+        },
+        "last_verified_ns": {
+          "median": 180864939.5,
+          "p95": 210696334.0,
+          "min": 154979908.0,
+          "max": 241964131.0,
+          "ci95": {
+            "low": 170525531.5,
+            "high": 190327947.0
+          }
+        },
+        "last_handoff_ns": {
+          "median": 168851030.5,
+          "p95": 199505051,
+          "min": 141706649,
+          "max": 230486088,
+          "ci95": {
+            "low": 158950368.0,
+            "high": 179528447.5
+          }
+        },
+        "cpu_usage_usec": {
+          "median": 1467351.5,
+          "p95": 1696569,
+          "min": 1355379,
+          "max": 1733629,
+          "ci95": {
+            "low": 1424236.5,
+            "high": 1546869.5
+          }
+        }
+      },
+      "pss_bytes_saved": 251475456.0,
+      "pss_saving_pct": 82.90090637500633,
+      "memory_peak_bytes_saved": 251965440.0,
+      "memory_peak_saving_pct": 84.36882817643186,
+      "ipc_wire_bytes_saved": 134213360.0,
+      "ipc_wire_saving_pct": 99.99665022215822,
+      "latency_ns_saved": 114465486.5,
+      "latency_saving_pct": 42.82362828813904,
+      "last_verified_ns_saved": 135530377.5,
+      "last_verified_saving_pct": 42.83577228167381
+    },
+    "32": {
+      "readers": 32,
+      "pss_processes": 33,
+      "payload_bytes": 8388608,
+      "copy": {
+        "runs": 20,
+        "pss_bytes": {
+          "median": 449291264.0,
+          "p95": 449325056,
+          "min": 449205248,
+          "max": 449326080,
+          "ci95": {
+            "low": 449261056.0,
+            "high": 449313792.0
+          }
+        },
+        "memory_peak_bytes": {
+          "median": 444178432.0,
+          "p95": 444694528,
+          "min": 443109376,
+          "max": 444936192,
+          "ci95": {
+            "low": 444045312.0,
+            "high": 444409856.0
+          }
+        },
+        "ipc_wire_bytes": {
+          "median": 268435712.0,
+          "p95": 268435712,
+          "min": 268435712,
+          "max": 268435712,
+          "ci95": {
+            "low": 268435712.0,
+            "high": 268435712.0
+          }
+        },
+        "ipc_receiver_control_bytes": {
+          "median": 256.0,
+          "p95": 256,
+          "min": 256,
+          "max": 256,
+          "ci95": {
+            "low": 256.0,
+            "high": 256.0
+          }
+        },
+        "application_payload_argument_bytes": {
+          "median": 268435456.0,
+          "p95": 268435456,
+          "min": 268435456,
+          "max": 268435456,
+          "ci95": {
+            "low": 268435456.0,
+            "high": 268435456.0
+          }
+        },
+        "latency_ns": {
+          "median": 422984037.5,
+          "p95": 474019446.0,
+          "min": 372040459.5,
+          "max": 543551244.0,
+          "ci95": {
+            "low": 407530230.5,
+            "high": 452728878.5
+          }
+        },
+        "last_verified_ns": {
+          "median": 533853768.0,
+          "p95": 589098841.0,
+          "min": 516738843.0,
+          "max": 656578944.0,
+          "ci95": {
+            "low": 527700706.5,
+            "high": 559435899.5
+          }
+        },
+        "last_handoff_ns": {
+          "median": 512011864.5,
+          "p95": 567960968,
+          "min": 497009178,
+          "max": 635603254,
+          "ci95": {
+            "low": 506786894.0,
+            "high": 539005038.0
+          }
+        },
+        "cpu_usage_usec": {
+          "median": 3078430.0,
+          "p95": 3336290,
+          "min": 2897805,
+          "max": 3956375,
+          "ci95": {
+            "low": 3039619.0,
+            "high": 3218839.5
+          }
+        }
+      },
+      "sealed": {
+        "runs": 20,
+        "pss_bytes": {
+          "median": 55242240.0,
+          "p95": 55332864,
+          "min": 55146496,
+          "max": 55344128,
+          "ci95": {
+            "low": 55194624.0,
+            "high": 55288320.0
+          }
+        },
+        "memory_peak_bytes": {
+          "median": 49758208.0,
+          "p95": 50163712,
+          "min": 49033216,
+          "max": 50335744,
+          "ci95": {
+            "low": 49526784.0,
+            "high": 49903616.0
+          }
+        },
+        "ipc_wire_bytes": {
+          "median": 8992.0,
+          "p95": 8992,
+          "min": 8960,
+          "max": 8992,
+          "ci95": {
+            "low": 8992.0,
+            "high": 8992.0
+          }
+        },
+        "ipc_receiver_control_bytes": {
+          "median": 8992.0,
+          "p95": 8992,
+          "min": 8960,
+          "max": 8992,
+          "ci95": {
+            "low": 8992.0,
+            "high": 8992.0
+          }
+        },
+        "application_payload_argument_bytes": {
+          "median": 0.0,
+          "p95": 0,
+          "min": 0,
+          "max": 0,
+          "ci95": {
+            "low": 0.0,
+            "high": 0.0
+          }
+        },
+        "latency_ns": {
+          "median": 299011650.0,
+          "p95": 327680957.0,
+          "min": 280764717.0,
+          "max": 366953412.0,
+          "ci95": {
+            "low": 291097570.5,
+            "high": 304404378.25
+          }
+        },
+        "last_verified_ns": {
+          "median": 346801234.5,
+          "p95": 368867476.0,
+          "min": 310366164.0,
+          "max": 414140671.0,
+          "ci95": {
+            "low": 330343799.0,
+            "high": 352894577.5
+          }
+        },
+        "last_handoff_ns": {
+          "median": 325339926.0,
+          "p95": 348030699,
+          "min": 289444162,
+          "max": 394662602,
+          "ci95": {
+            "low": 309024560.0,
+            "high": 331692505.5
+          }
+        },
+        "cpu_usage_usec": {
+          "median": 2521675.0,
+          "p95": 2678536,
+          "min": 2371879,
+          "max": 2984044,
+          "ci95": {
+            "low": 2479663.0,
+            "high": 2559674.0
+          }
+        }
+      },
+      "pss_bytes_saved": 394049024.0,
+      "pss_saving_pct": 87.7045817654714,
+      "memory_peak_bytes_saved": 394420224.0,
+      "memory_peak_saving_pct": 88.79769830877335,
+      "ipc_wire_bytes_saved": 268426720.0,
+      "ipc_wire_saving_pct": 99.99665022215822,
+      "latency_ns_saved": 123972387.5,
+      "latency_saving_pct": 29.308999042310194,
+      "last_verified_ns_saved": 187052533.5,
+      "last_verified_saving_pct": 35.03815926986208
+    }
+  },
+  "targets": {
+    "native_only": true,
+    "readers_32_sealed_pss_mib": 52.683,
+    "readers_32_rust_copy_pss_mib": 428.478,
+    "readers_32_copy_pss_mib": 428.478,
+    "sealed_vs_native_copy_saving_pct": 87.7,
+    "native_copy_ratio": 8.133,
+    "sealed_le_80_mib": true,
+    "saving_ge_80_pct": true,
+    "readers_32_python_copy_pss_mib": 0.0,
+    "sealed_vs_python_copy_saving_pct": 0.0,
+    "sealed_le_100_mib": true,
+    "copy_ge_500_mib": false,
+    "python_copy_ge_500_mib": false,
+    "acl_isolation_100pct": true,
+    "digest_integrity_100pct": true
+  }
+}

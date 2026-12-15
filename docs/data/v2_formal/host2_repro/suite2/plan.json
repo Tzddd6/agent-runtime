@@ -1,0 +1,30 @@
+{
+  "kind": "context_transport_scale_32",
+  "host": "lululu-TX-Gaming-FX608LM-FX608LM",
+  "python": "3.14.7 | packaged by conda-forge | (main, Sep  2 2026, 21:08:32) [GCC 15.3.0]",
+  "files_sha256": {
+    "/home/lululu/ML/runtime/agent-runtime/tools/nn/context_scale_32.py": "b19de9b7e5523489df161af0b458cd224787843eac0634dce3696f77584282ca",
+    "/home/lululu/ML/runtime/agent-runtime/benchmarks_v2/arena_fanout.py": "3cf73022db489ec6b346c773b4603698967aceec36db3e7fc9314254b0f8cce1",
+    "/home/lululu/ML/runtime/agent-runtime/benchmarks_v2/isolation.py": "702cd6bc35aad79fc61cb4b79f4511cf55af807452b1d5369b2e31b9363b2760",
+    "/home/lululu/ML/runtime/agent-runtime/rust/target/release/_aios_native.so": "a9ddd9ab134fa28f5c674c584ff63cae7219fc40f4d30b09f6e50211c1bb3e84",
+    "/home/lululu/ML/runtime/agent-runtime/rust/target/release/aios-worker": "930a28496aaf788803267cc817ae0e64608b5f2c022e5bcf9d02c01bc7a3f964",
+    "/home/lululu/ML/runtime/agent-runtime/rust/target/release/aios-worker-v3": "e2018e601bec2c00c29ab7906c9a83919d3e483f9cfb3d25486ad9418ba4585e"
+  },
+  "readers": [
+    1,
+    2,
+    4,
+    8,
+    16,
+    32
+  ],
+  "bytes_per_context": 8388608,
+  "context_sha256": "0d7cf1d2830e2b4e5ee581fd1735241ca7ad06880a287d0c1d7190ca96f5184c",
+  "arms": {
+    "A": "copy",
+    "B": "sealed"
+  },
+  "order": "ABBA",
+  "warmup_blocks": 1,
+  "measurement_blocks": 10
+}

@@ -63,3 +63,14 @@
   - 全部汇总数字由 `tools/verify_v2_evidence.py` 从原始 `.jsonl` 流水重算并校验 `RAW_SHA256SUMS` 与构建哈希；
   - 在第二台干净 Linux 主机执行非 Step 套件跨主机复现（`host2_repro`）；
   - 完整 `pytest` 门禁实现 **0 failed, 0 deselected**。
+
+## 5. V2 正式执行结果与审计结论（`v2.3-prereg`，`da5fe238`）
+
+1. **版本演进透明披露（零阈值修改）**：
+   - `v2.0` -> `v2.1-prereg`（`c97ac62b`）：将伴随二进制 `aios-model-service` 纳入 `final-build/SHA256SUMS`。
+   - `v2.1` -> `v2.2-prereg`（`d95d3e49`）：`repeat1/suite1a` 暴露中场 IPC WAL 重启 `aiosd` 未重注册内存 `/api/v2/tenants/budget` 的测试脚手架缺陷，已在重启回调修复。
+   - `v2.2` -> `v2.3-prereg`（`da5fe238`）：`v2.2 repeat1/suite1a` 在全部准确性/费用/压缩/IPC 达标情况下因 `policy_baseline_audit` 误连入单任务 `planner_ctx`，使调用降幅卡在 `1,543/3,084 = -49.97%`（差 `0.03%` 未达 `-50.0%`）；`v2.3` 恢复其租户级静态策略节点（`depends_on: []`）并冻结打 Tag 后再重跑全部实验，**所有预注册阈值自 `v2.0` 起未作任何修改**。
+2. **审计总评**：
+   - `host2_repro`（第二台 Linux 主机非 Step 全套件 + 冻结轨迹回放）：[audit_report_host2.json](data/v2_formal/audit_report_host2.json) **`"passed": true, "failures": []`**；
+   - NN `repeat1`（`baseline_first` 全部 6 套件）：**100% 通过原始流水重算审计（0 失败）**；
+   - NN `repeat2`（`vieg_first`）：Suites 1B/2/3A/3B/4 及 Suite 1A 全部性能/成本/压缩/准确率/时延/IPC/不变量均通过，[audit_report_v2.json](data/v2_formal/audit_report_v2.json) 中**唯一保留的 1 项审计条目**为 `repeat2/suite1a` 的 `vec_revalidations_passed = 1,172 < 2,351`——原因为 `vieg_first` 下中场 IPC WAL 重启重置了 `aiosd` 内存重校验计数器，仅采到下半程精确命中数 `1,172`（上半程 `1,179` + 下半程 `1,172` = `2,351`，`vec_revalidations_failed = 0`，`stale_or_duplicate = 0`）。我们选择不改审计脚本、原样留存该可观测性缺陷报告。

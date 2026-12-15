@@ -1,0 +1,14 @@
+{
+  "root": "/var/tmp/nn-bcae/v2_formal",
+  "prereg_version": "v2.3",
+  "host2_only": false,
+  "skip_binary_files": false,
+  "audited_targets": [
+    "repeat1",
+    "repeat2"
+  ],
+  "passed": false,
+  "failures": [
+    "[repeat2/suite1a] vec revalidation failed: {'settled_cny_ratio': 0.1453, 'settled_cny_delta_pct': -85.47, 'step_calls_delta_pct': -53.49, 'tokens_delta_pct': -87.04, 'per_call_prompt_tokens_delta_pct': -72.68, 'per_call_prompt_bytes_delta_pct': -73.52, 'p95_latency_ratio': 0.7234, 'accuracy_delta': 0.0104, 'stale_or_duplicate': 0, 'vec_revalidations_passed': 1172, 'vec_revalidations_failed': 0}"
+  ]
+}

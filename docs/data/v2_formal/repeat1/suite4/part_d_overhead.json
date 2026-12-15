@@ -1,0 +1,10 @@
+{
+  "blocks": 10,
+  "no_sandbox_median_ms": 56.065,
+  "default_sandbox_median_ms": 55.907,
+  "overhead_pct": -0.28,
+  "overhead_ci95_pct": {
+    "low": -0.736,
+    "high": 0.376
+  }
+}

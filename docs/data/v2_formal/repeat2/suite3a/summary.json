@@ -1,0 +1,51 @@
+{
+  "kind": "fault_recovery_1000",
+  "v2_functional_only": true,
+  "total_events": 1087,
+  "recovered_ok": 1087,
+  "duplicate_side_effects": 0,
+  "duplicate_publishes": 0,
+  "stale_results": 0,
+  "unauthorized_accesses": 0,
+  "committed_nodes_expected_reuse": 480,
+  "committed_nodes_actual_reuse": 480,
+  "attach_running_count": 20,
+  "require_manual_count": 27,
+  "crash_boundaries": {
+    "B1": 80,
+    "B2": 20,
+    "B3": 27,
+    "B4": 20,
+    "B5": 14,
+    "B6": 80
+  },
+  "fault_classes": {
+    "F1": 80,
+    "F2": 80,
+    "F3": 20,
+    "F4": 20,
+    "F5": 80
+  },
+  "categories": {
+    "req_change": 80,
+    "revocation": 80,
+    "side_effect": 80,
+    "acl": 80
+  },
+  "recovery_rate": 1.0,
+  "committed_node_reuse_rate": 1.0,
+  "recovery_latency_ms": {
+    "samples": 81,
+    "median": 66.17,
+    "p95": 725.59,
+    "ci95": {
+      "low": 165.752,
+      "high": 291.347
+    }
+  },
+  "post_crash_efficiency": {
+    "baseline_cpu_ms": 955.97,
+    "vieg_cpu_ms": 582.66,
+    "cpu_delta_pct": -39.05
+  }
+}

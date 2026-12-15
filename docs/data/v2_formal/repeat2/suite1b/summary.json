@@ -1,0 +1,41 @@
+{
+  "suite": "1b",
+  "model": "step-5",
+  "arm_order": "vieg_first",
+  "duration_sec": 491.07,
+  "unique_tasks": 32,
+  "stages": 3,
+  "baseline": {
+    "tasks": 32,
+    "stage_runs": 96,
+    "calls": 290,
+    "prompt_tokens": 204799,
+    "total_tokens": 212191,
+    "prompt_bytes": 657313,
+    "avg_prompt_tokens_per_call": 706.203,
+    "accuracy": 1.0,
+    "vec_hits": 0,
+    "settled_cny": 1.1349
+  },
+  "vieg": {
+    "tasks": 32,
+    "stage_runs": 96,
+    "calls": 209,
+    "prompt_tokens": 52833,
+    "total_tokens": 58265,
+    "prompt_bytes": 165803,
+    "avg_prompt_tokens_per_call": 252.789,
+    "accuracy": 1.0,
+    "vec_hits": 136,
+    "settled_cny": 0.4205
+  },
+  "comparison": {
+    "step_calls_delta_pct": -27.93,
+    "tokens_delta_pct": -72.54,
+    "settled_cny_ratio": 0.3705,
+    "accuracy_delta": 0.0,
+    "epoch_invalidation_rejections": 8,
+    "invalidated_subset_verified": 8,
+    "stale_or_duplicate": 0
+  }
+}

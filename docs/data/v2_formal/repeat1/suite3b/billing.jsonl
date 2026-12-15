@@ -1,0 +1,2 @@
+{"arm": "baseline", "order_idx": 0, "start_cny": 884.4987, "end_cny": 884.8315, "settled_cny": 0.3328, "settled": true, "polls": [{"ts": 1797310482.307, "used_cny": 884.8315}, {"ts": 1797310498.085, "used_cny": 884.8315}]}
+{"arm": "vieg", "order_idx": 1, "start_cny": 884.8315, "end_cny": 884.9692, "settled_cny": 0.1377, "settled": true, "polls": [{"ts": 1797310695.156, "used_cny": 884.9692}, {"ts": 1797310710.985, "used_cny": 884.9692}]}

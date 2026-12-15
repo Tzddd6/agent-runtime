@@ -1,0 +1,29 @@
+{
+  "suite": "suite4",
+  "ts": 1797314807.728,
+  "hostname": "C202612042310037",
+  "sysname": "Linux",
+  "release": "6.6.0-28.0.0.34.oe2403.x86_64",
+  "machine": "x86_64",
+  "cpu_count": 8,
+  "mem_total_bytes": 8059596800,
+  "python": "3.12.15",
+  "cgroup": {
+    "cgroup_rel_path": "/user.slice/user-1000.slice/user@1000.service/app.slice/run-u2299.service",
+    "cpu_max": "200000 100000",
+    "cpu_quota_pct": 200.0,
+    "memory_max_bytes": 1073741824,
+    "enforced_2vcpu_1gib": true
+  },
+  "parts": [
+    "a",
+    "b",
+    "c",
+    "d"
+  ],
+  "seeds": 8,
+  "time_scale": 1.0,
+  "fuzz_probes": 100,
+  "replay_trace": "/var/tmp/nn-bcae/v2_formal/repeat1/suite1a/trace.json",
+  "replay_trace_sha256": "c2e11e3372fa9330da95d296fb7bcc44abc5faa43ea351d1d8503660cdd01fc0"
+}

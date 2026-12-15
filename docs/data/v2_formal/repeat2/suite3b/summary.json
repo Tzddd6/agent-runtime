@@ -1,0 +1,25 @@
+{
+  "suite": "3b",
+  "model": "step-5",
+  "arm_order": "vieg_first",
+  "duration_sec": 492.22,
+  "workflows": 24,
+  "total_crash_events": 48,
+  "recovery_rate": 1.0,
+  "committed_nodes_expected_reuse": 72,
+  "committed_nodes_actual_reuse": 72,
+  "committed_node_reuse_rate": 1.0,
+  "duplicate_side_effects": 0,
+  "recovery_latency_ms": {
+    "p95": 37.61,
+    "median": 31.98
+  },
+  "post_crash_step": {
+    "baseline_calls": 96,
+    "vieg_calls": 25,
+    "calls_delta_pct": -73.96,
+    "baseline_tokens": 46423,
+    "vieg_tokens": 5704,
+    "tokens_delta_pct": -87.71
+  }
+}

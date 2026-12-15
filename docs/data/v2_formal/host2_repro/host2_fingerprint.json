@@ -1,0 +1,8 @@
+{
+  "hostname": "lululu-TX-Gaming-FX608LM-FX608LM",
+  "sysname": "Linux",
+  "release": "7.0.0-48-generic",
+  "machine": "x86_64",
+  "cpu_count": 20,
+  "python": "3.14.7"
+}

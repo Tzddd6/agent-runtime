@@ -20,7 +20,16 @@
 
 **口径**：取消 NN 离线回环/80ms 赛道；只跑真实 `step-5`（温度 0、低推理、输出≤768），只能在 NN 上由授权进程发起，本地工作站/其他主机不调用。NN 主机 8 vCPU/7.5 GiB/无 swap；实验臂 2 vCPU/1 GiB；长稳为真实 Step 连续 30–60 分钟。
 
-**NN v1 回顾基线与口径更正（2026-12-15，构建 `21b167f6`，提交 `ff9d4835`）**：针对 v1 证据链的自查与审计见 [V1_CORRECTION_AND_LINEAGE.md](docs/V1_CORRECTION_AND_LINEAGE.md)。v1 因预注册文件与出数同提交合入、验收器存在事后放宽与弱基线替换、缺少原始流水重算与 `2 vCPU / 1 GiB` 限额以及单分臂未实测扣费等原因，**不作为正式“预注册全部达标”结论**，仅作为同机双轮回顾证据保留（真实 `step-5` 规则任务调用 `−51.8%`、总 Token `−66.9%`、2,097 VEC 命中全部通过重校验、32 读者原生拷贝 PSS `428.3 → 52.5 MiB` 降 `87.7%`、1,087 次 `aiosd` 故障恢复 `100%`、200/200 自编探针拒绝、沙箱开销 CI 跨零 `−0.08%..+0.32%`）。正式达标以 `v2-prereg`（`docs/data/v2_formal/preregistration_v2.json`）及 [`tools/verify_v2_evidence.py`](tools/verify_v2_evidence.py) 从原始流水重算的 v2 双轮实测 + 跨主机复现为准。
+**NN v1 回顾基线与口径更正（`ff9d4835`）**：针对 v1 证据链的自查与纠正见 [V1_CORRECTION_AND_LINEAGE.md](docs/V1_CORRECTION_AND_LINEAGE.md)（v1 仅作为同机回顾原型基线保留，不主张“预注册全部通过 / 独立复跑 / 独立审计”）。
+
+**V2 正式预注册双轮实验与跨主机复现（`v2.3-prereg` `da5fe238`，2026-12-15）**：预注册清单 [preregistration_v2.json](docs/data/v2_formal/preregistration_v2.json) 严格先于实验冻结提交并打 `v2.3-prereg` Tag（全部核心实验运行于 `CPUQuota=200% MemoryMax=1G` cgroup 包络内），由 [`tools/verify_v2_evidence.py`](tools/verify_v2_evidence.py) 直接从原始 `.jsonl` 流水重算指标并核验 `RAW_SHA256SUMS`。结果按 `repeat1`（`baseline_first`）/ `repeat2`（`vieg_first`）及第二台 Linux 主机 `host2_repro`：
+- **Tier 1（真实 `step-5` 与 OS 实测）**：
+  - **Suite 1A**（128 规则任务 × 3 阶段 × `52m / 54m`）：真实分臂独立结算 **`23.34 → 3.48 CNY`（`−85.11%`，`0.1489×`）/ `22.95 → 3.33 CNY`（`−85.47%`，`0.1453×`）**；调用 **`−53.72% / −53.49%`**；总 Token **`−86.97% / −87.04%`**；单次执行调用净压缩 Prompt Token **`−72.41% / −72.68%`**、字节 **`−73.39% / −73.52%`**；阶段 `P95` **`0.7507× / 0.7234×`**；准确率 **`1.0 vs 1.0`** / **`0.9896 → 1.0`**；`stale/duplicate = 0`；嵌入式 IPC `1,537/1,537`（`100%`，`P95 2.95 / 3.29 ms`，断连恢复 `100%`）。注：`repeat1` VEC 重校验 `2,351/2,351` 全通过；`repeat2`（`vieg_first`）因中场 IPC WAL 重启重置了内存重校验计数，仅计及重启后下半程 `1,172/1,172`（`failed = 0`、`stale = 0`），已在 [audit_report_v2.json](docs/data/v2_formal/audit_report_v2.json) 原样保留。
+  - **Suite 1B**（32 组真实多模块 Python 代码修复 + 隔离单元测试子进程 + `epoch` 显式失效）：调用 **`−27.78% / −27.93%`**、Token **`−72.56% / −72.54%`**、真实分臂结算 **`0.3507× / 0.3705×`**、准确率 **`1.0 vs 1.0`**、`8/8` epoch 失效拦截验证、`stale/duplicate = 0`。
+  - **Suite 2**（32 读者 × 8 MiB × 10 ABBA 块，原生 Rust 主基线）：NN 为 `52.68 / 52.64 MiB` vs 原生 Rust **`428.48 / 428.44 MiB`（`−87.70% / −87.71%`，`8.13× / 8.14×`）**；`host2_repro` 为 **`57.97 MiB` vs `433.86 MiB`（`−86.64%`，`7.49×`）**，ACL/SHA-256 100%。
+  - **Suite 3A & 3B**：Suite 3A `1,087` 次真实 `aiosd` 故障恢复 **100%**（`480/480` 复用、`AttachRunning=20`、`RequireManual=27`、`P95 725.6 ms`、OS CPU **`−41.31% / −39.05%`**；`host2_repro` 100% 恢复、CPU **`−48.78%`**）；Suite 3B `24` 组真实 `step-5` 崩溃恢复：崩溃后调用 **`−75.00% / −73.96%`**、Token **`−87.36% / −87.71%`**、恢复 100%、`0` 重复副作用。
+  - **Suite 4C / 4D**：`200` 结构化 + `100` 模糊自测安全探针 = **`300/300` 拒绝**（`0` 逃逸/泄漏）；NN 沙箱未测得明显额外开销（`−0.28% / +0.24%`，95% CI 均跨零），Ubuntu `host2_repro` 为 **`+6.65%`**（`≤10%`）。
+- **Tier 2（冻结真实 `step-5` 轨迹回放模型） & Tier 3（合成到达模型）**：Suite 4B 回放冻结 Suite 1A 轨迹 `full_vieg` 相比 `no_cache` 按时 **`+85.71% / +87.36%`**（`host2_repro` `+85.16%`）、成本 **`−74.58% / −74.70%`**（`host2_repro` `−74.51%`）；Suite 4A 同信息 8 策略 `joint2` 按时 `220/576`（#1，vs FIFO `+20.88%`，vs EDF `+10.00%`，迟到 `−75.0%`，Jain `0.9352`，长包无饥饿）。跨主机 `host2_repro` 审计完全通过（[audit_report_host2.json](docs/data/v2_formal/audit_report_host2.json)，`"passed": true`）。
 ## 赛题对照（A 级：面向多智能体的操作系统级执行时）
 
 | 条款 | 赛题要求 | 当前对应 |
