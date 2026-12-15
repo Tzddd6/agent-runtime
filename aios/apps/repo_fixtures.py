@@ -415,7 +415,7 @@ REPOS: Dict[str, Dict[str, Any]] = {
         "stage1_spec": (
             "1) tokens.py: refill_tokens caps at burst_cap; consume_tokens rejects cost <= 0 and returns (False, balance) without mutating when insufficient.\n"
             "2) policy.py: effective_burst_cap(base_cap, tier, congested) doubles cap for 'enterprise' unless congested (then 1x), and keeps 1x for 'standard' (min 1).\n"
-            "3) router.py: route_request picks first healthy backend whose queue_depth < max_queue, calls consume_tokens against policy burst cap, and returns {'backend': name, 'remaining': new_bal} or {'backend': None, 'reason': ...}."
+            "3) router.py: route_request picks first healthy backend whose queue_depth < max_queue, calls consume_tokens against policy burst cap, and returns {'backend': name, 'remaining': new_bal}, or {'backend': None, 'reason': 'no_healthy_backend', 'remaining': updated} when no backend is healthy/available, or {'backend': None, 'reason': 'rate_limited', 'remaining': updated} when tokens are insufficient."
         ),
         "stage2_spec": (
             "Requirement revision (policy only): 'enterprise' uncongested burst multiplier increases from 2x to 3x base_cap. tokens.py and router.py stay untouched."
