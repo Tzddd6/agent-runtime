@@ -1,0 +1,12 @@
+{
+  "root": "/home/lululu/ML/runtime/agent-runtime/docs/data/v3_formal",
+  "prereg_version": "v3.0",
+  "skip_binary_files": true,
+  "audited_targets": [
+    "nn_v3_controlled"
+  ],
+  "passed": true,
+  "failures": [],
+  "evidence_tier": "tier2_controlled_mock_llm_real_os_nn_openeuler",
+  "live_step_api_blocker": "HTTP 403 on /v1/chat/completions: API Key is disabled. Please ask an administrator to enable this API Key."
+}

@@ -26,15 +26,16 @@ SDK 在调用前预扣次数和 token，收到有效用量后只校正 token。�
 
 | 路径 | 生效条件与限制 |
 | --- | --- |
-| 通用原生 worker | 默认策略启用 `no_new_privs` 和 rlimit，关闭 Landlock 和命名空间。 |
-| Python 补丁判题 | 启动器尝试限制 CPU、文件大小和文件描述符数。分进程运行仍可能访问同一文件系统和网络。 |
-| ZIP 复验 | 委派模式默认要求[严格 Landlock](../rust/crates/aios-cgroup/src/linux/sandbox.rs)。仅当 `AIOS_PROJECT_ZIP_ALLOW_LANDLOCK_ENOSYS=1` 且 ABI 查询返回 `ENOSYS` 时，改用命名空间、只读根和 seccomp。 |
+| 通用原生 worker | `sandbox_for` 在 Linux 默认启用工作区级 `SandboxPolicy`（`no_new_privs`、`rlimits`、工作区读写白名单、非 `web.fetch` 零出网、seccomp-BPF；`verify_zip` 保持 Landlock `strict=true`）。 |
+| Python 补丁判题与多文件单测 | 通过 `aios-worker --sandbox-exec <workspace> <python>` 执行：Ubuntu 启用内核 Landlock（仅工作区可写、禁止非白名单宿主机读写与 TCP 出网），NN openEuler 触发 `ENOSYS` 时自动切换 `zip_namespace::restrict`（独立 netns/mntns/userns + 只读 `/` + 能力清空 + seccomp-BPF）；Python fallback 路径 (`worker.py` / `PYTHON_RUNNER_SOURCE`) 同步拦截非 `web.fetch` 的 `socket.socket`。 |
+| ZIP 复验 | 委派模式默认要求[严格 Landlock](../rust/crates/aios-cgroup/src/linux/sandbox.rs)。`ENOSYS` 时自动应用命名空间、只读根与 seccomp 隔离。 |
 | 可信模板 | 默认冷启动。委派模式下，`AIOS_NN_LIBPYTHON` 指定共享库绝对路径，`AIOS_NN_ONESHOT` 可选 `judge`、`zip` 或 `both`。模板只预载可信代码，每次派生新进程。放行前启动失败须确认执行组已空，才可回退冷启动。 |
 
 ## 重启与恢复
 
 - **工程服务**　启动时先检查委派根，发现未知组就停止清理。对识别出的遗留组执行 `cgroup.kill`，等组空后删除。队列从持久化记录重建。显式恢复按工程阶段对账，已发起但结果未知的在线补丁调用禁止自动重放。
-- **工作流**　引擎将租约写入预写日志（WAL）。当前 `worker_pid` 和 `cgroup_path` 均为空，[对账器](../rust/crates/aios-workflow/src/reconciler.rs)据此判定上次执行已退出。租约标记幂等且恢复时仍允许重放才重试，否则记失败。发现存活进程时，`AttachRunning` 阻止恢复，尚未实现接管。
+- **工作流与孤儿进程自治接管**　引擎将租约（含 `worker_pid`、`cgroup_path` 与 `lease_result_path`）写入 WAL。`subprocess` 节点默认在退出前原子写入 `<checkpoint_dir>/lease_results/<lease_id>.result.json`（`pdeathsig=false`），重连期间 `reconcile_live`（`resume=true` 时默认开启）通过 `pidfd_open`（含 cgroup v2 与可验证 cmdline 标记的 `process_group://` 模式）`AttachRunning` 等待存活孤儿进程正常退出后，直接校验并接纳结果产物且原子提交受管 `SideEffectLedger` 到 `Succeeded`，无需重放或人工干预。`RequireManual` 严格保留给未写出有效回执的不确定崩溃场景。
+- **受管副作用边界（Managed At-Most-Once）**　[side_effect_ledger.rs](../rust/crates/aios-storage/src/side_effect_ledger.rs) 仅对已登记 `side_effect_key` 的受管外部动作（如 ZIP 交付物发布）通过 `Prepare → Committed / Uncertain` 保证至多一次，未登记的第三方网络/状态调用超出账本覆盖范围，遇到不确定状态 fail-closed 进入 `RequireManual`。
 
 [F5](../benchmarks_v2/fault_matrix.py) 在首个节点追加文件并提交结果后终止 Python 工作流协调进程，核对 8 个可重放摘要分支和文件写入次数。[守护进程探针](../benchmarks_v2/verify_daemon_recovery.py)在第二次回环调用期间终止 `aiosd`，记录重启后的恢复响应。两项测试均未验证跨重启预算或任意外部操作去重。
 
@@ -42,7 +43,7 @@ SDK 在调用前预扣次数和 token，收到有效用量后只校正 token。�
 
 **压力反馈**　获得委派后，服务尝试监听 Linux 资源压力（PSI）事件。`AIOS_PSI_TRIGGER=0` 可禁用监听。冻结控制器只短时冻结后台权重组，等待内核确认，超时撤销。触发、确认和恢复分别计数。B2 使用独立进程池与控制器。两核在 200 ms 内最多提供 400 CPU·ms，同批 16 件平均每件 25 CPU·ms。
 
-**共享上下文**　[上下文存储](../rust/crates/aios-storage/src/context_store.rs)每次共享前检查读者 ACL。Linux 通过 `SCM_RIGHTS` 传递密封 memfd。接收端校验密封位、长度和摘要后读取只读映射。撤权后已发出的描述符仍有效。
+**共享上下文与动态撤权**　[上下文存储](../rust/crates/aios-storage/src/context_store.rs)每次共享前检查读者 ACL，Linux 通过 `SharedArena` 密封 `memfd` 只读映射供下游读取，主应用流经 `/api/v2/ipc/send` `refs` 传递上下文句柄并经 `/api/v2/context/open-shared-lease` 打开租约。受限于 POSIX 文件描述符语义，撤权无法从内核层面单方面抽回未关闭的纯 fd 引用，但 `/api/v2/context/revoke-lease` 会同步回收 `ContextStore` ACL（后续 `get/view/open-shared-lease` 返回 `403`）并通过 `ViegRevokeHook` 立即终止并回收（`kill_pid` / `cgroup.kill` + `wait_pid`）绑定于该租约的存活读者进程，从而及时释放其打开的 `memfd` 描述符。
 
 Python 发布端默认先复制到堆。Linux 上设置 `AIOS_NN_SHARED_PUT=1`，缓存有空间时可把至少 128 KiB 的原生 `bytes` 直接写入 memfd 后密封。精简 SDK 和专用读者需另行启用。[专项实验](IMPACT.md)分别报告整树 PSS、IPC 字节和模型 token。
 
@@ -53,3 +54,7 @@ Python 发布端默认先复制到堆。Linux 上设置 `AIOS_NN_SHARED_PUT=1`�
 - **VEC、独立重校验与副作用账本**：[vec_store.rs](../rust/crates/aios-storage/src/vec_store.rs) 命中必须经过 `ViegVerifier` 校验当前 epoch 与上下文摘要；[side_effect_ledger.rs](../rust/crates/aios-storage/src/side_effect_ledger.rs) 记录 `Prepare → Committed / Uncertain`，配合 `reconciler.rs` 的 `pidfd` `AttachRunning` 与 `RequireManual` 协调防止崩溃重放产生重复副作用。
 - **持久 IPC 与能力撤权**：[aios-ipc](../rust/crates/aios-ipc/src/lib.rs) 以 WAL 持久化邮箱消息、发布与撤权记录；[cgroup_v2.rs](../rust/crates/aios-cgroup/src/linux/cgroup_v2.rs) 在通用 VIEG 路径启用 `OrphanPolicy::PreserveLive` 保留存活孤儿进程组供接管。
 - **NN 环境沙箱与跨主机对比**：openEuler 24.03 LTS 内核触发 Landlock `ENOSYS` 时自动回退 namespace + 只读根 + 严格 seccomp 策略（v2.3 `200 结构化 + 100 随机模糊 = 300/300` 自测探针全部拦截；NN 上默认沙箱对比纯进程内执行未测得明显额外开销，`−0.28%` 至 `+0.24%`，95% CI 跨零；第二台 Linux 主机 `host2_repro` 上实测沙箱开销 **`+6.65%`**，`≤ 10%`）。
+- **V3.0 运行时与持久审计演进（`v3.0-prereg`）**：
+  - `vec_store.rs` 在 SQLite `vec_meta` 与 `vec_audit_log` 中持久化所有 7 项 VEC 计数器与逐次事件日志（`/api/v2/vec/audit-log`），并持久化 `tenant_budgets.sqlite3`，跨 `SIGKILL` 重启不归零；
+  - `invalidate_tenant_epoch` 改为软撤权（`revoked = 1`），`lookup_verified` 对撤权/低 epoch 命中真正执行失效拒绝并累计 `stale_rejections`；
+  - `vieg_api.rs` 新增 LLM 驱动运行时动态 DAG 生成（`dynamic_plan: true` + 安全白名单校验）及直接接入 `aios-scheduler` `joint2`/DRF/EDF/FIFO 的在线准入端点 `/api/v2/workflows/admit-batch`。

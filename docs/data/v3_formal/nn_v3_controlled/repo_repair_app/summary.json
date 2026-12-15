@@ -1,0 +1,2400 @@
+{
+  "campaign": "v3_repo_repair_and_gaps",
+  "model": "step-5",
+  "repos": {
+    "order_service": {
+      "repo": "order_service",
+      "tenant_id": "app_order_service_4050e3",
+      "stage1": {
+        "repo": "order_service",
+        "stage": 1,
+        "workflow_id": "repo_order_service_s1_74c675",
+        "tenant_id": "app_order_service_4050e3",
+        "epoch": 1,
+        "min_valid_epoch": 1,
+        "handoff": {
+          "ctx_id": "ctx_a6a6ead67cb280365b1666fd491b0b6a50cc577c05193834f7aaa2655f1e8cc0",
+          "ipc_message_id": "msg_c476a11aa4b7",
+          "ipc_refs_received": [
+            "ctx_a6a6ead67cb280365b1666fd491b0b6a50cc577c05193834f7aaa2655f1e8cc0"
+          ],
+          "shared_memfd": true,
+          "lease_id": "shm_9ef0bf5a933e",
+          "budget_view_raw_bytes": 3124,
+          "budget_view_truncated": true
+        },
+        "dynamic_spawn_count": 3,
+        "vec_hits": [],
+        "vec_stats": {
+          "commits": 5,
+          "conflict_rejections": 0,
+          "hits": 0,
+          "misses": 0,
+          "revalidations_failed": 0,
+          "revalidations_passed": 0,
+          "stale_rejections": 0,
+          "stored_entries": 5
+        },
+        "vec_audit_log_count": 5,
+        "retries_used": 0,
+        "tests_passed": true,
+        "test_report": {
+          "success": true,
+          "public": {
+            "suite": "tests/test_public.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 2,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_pricing_and_free_shipping (tests.test_public.TestOrderServicePublic.test_pricing_and_free_shipping) ... ok\ntest_refund_proration_and_shipping (tests.test_public.TestOrderServicePublic.test_refund_proration_and_shipping) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "heldout": {
+            "suite": "tests/test_hidden.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 2,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_floor_at_zero_and_weight_shipping (tests.test_hidden.TestOrderServiceHidden.test_floor_at_zero_and_weight_shipping) ... ok\ntest_refund_caps_and_errors (tests.test_hidden.TestOrderServiceHidden.test_refund_caps_and_errors) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "sandbox_backend": "aios_worker_sandbox_exec"
+        },
+        "sandbox_backend": "aios_worker_sandbox_exec",
+        "unified_diff": "--- a/src/order_service/pricing.py\n+++ b/src/order_service/pricing.py\n@@ -2,5 +2,5 @@\n     if unit_cents < 0 or quantity <= 0 or tier_discount_pct < 0 or tier_discount_pct > 100 or coupon_cents < 0:\n         raise ValueError(\"invalid pricing input\")\n     gross = unit_cents * quantity\n-    # BUG: applies coupon before percentage tier discount and allows negative subtotal\n-    return ((gross - coupon_cents) * (100 - tier_discount_pct)) // 100\n+    after_tier = (gross * (100 - tier_discount_pct)) // 100\n+    return max(0, after_tier - coupon_cents)\n\n--- a/src/order_service/shipping.py\n+++ b/src/order_service/shipping.py\n@@ -1,8 +1,8 @@\n def calculate_shipping_cents(subtotal_cents, weight_grams, is_remote):\n     if subtotal_cents < 0 or weight_grams <= 0:\n         raise ValueError(\"invalid shipping input\")\n-    # BUG: uses > 5000 instead of >= 5000 and waives remote surcharge\n-    if subtotal_cents > 5000:\n-        return 0\n+    remote_fee = 300 if is_remote else 0\n+    if subtotal_cents >= 5000:\n+        return remote_fee\n     extra_kg = max(0, (weight_grams - 1000 + 999) // 1000)\n-    return 500 + extra_kg * 200 + (300 if is_remote else 0)\n+    return 500 + extra_kg * 200 + remote_fee\n\n--- a/src/order_service/refunds.py\n+++ b/src/order_service/refunds.py\n@@ -16,5 +16,10 @@\n         raise ValueError(\"invalid refund input\")\n     subtotal = line_subtotal_cents(unit_cents, total_qty, tier_discount_pct, coupon_cents)\n     shipping = calculate_shipping_cents(subtotal, weight_grams, is_remote)\n-    # BUG: loses fractional cents, ignores unshipped shipping refund, ignores already_refunded_cents\n-    return (subtotal // total_qty) * returned_qty + (0 if shipping >= 0 else 0)\n+    total_paid = subtotal + shipping\n+    if already_refunded_cents > total_paid:\n+        raise ValueError(\"invalid refund input\")\n+    item_refund = (subtotal * returned_qty) // total_qty\n+    shipping_refund = shipping if (not shipped and returned_qty == total_qty) else 0\n+    remaining = max(0, total_paid - already_refunded_cents)\n+    return min(item_refund + shipping_refund, remaining)\n",
+        "zip_deliverable": {
+          "workflow_id": "repo_order_service_s1_74c675",
+          "repo": "order_service",
+          "zip_path": "/tmp/aios-v3-app-xg5l5qsi/repos/order_service/deliverables/order_service_stage1.zip",
+          "zip_sha256": "e051272b963453818404630b07c0367ab8076ab68c44850fdb52d2fbf0d13140",
+          "zip_bytes": 8668,
+          "source_tree_sha256": "147aca310c0a06267767abcadcc12f2e239e575a728f3a78602cca2cb751b691",
+          "zip_retest_passed": true,
+          "zip_retest": {
+            "success": true,
+            "public": {
+              "suite": "tests/test_public.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 2,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_pricing_and_free_shipping (tests.test_public.TestOrderServicePublic.test_pricing_and_free_shipping) ... ok\ntest_refund_proration_and_shipping (tests.test_public.TestOrderServicePublic.test_refund_proration_and_shipping) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "heldout": {
+              "suite": "tests/test_hidden.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 2,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_floor_at_zero_and_weight_shipping (tests.test_hidden.TestOrderServiceHidden.test_floor_at_zero_and_weight_shipping) ... ok\ntest_refund_caps_and_errors (tests.test_hidden.TestOrderServiceHidden.test_refund_caps_and_errors) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "sandbox_backend": "aios_worker_sandbox_exec"
+          }
+        },
+        "side_effect_status": "committed",
+        "wall_seconds": 0.679
+      },
+      "stage2_prime": {
+        "repo": "order_service",
+        "stage": 2,
+        "workflow_id": "repo_order_service_s2_b13c56",
+        "tenant_id": "app_order_service_4050e3",
+        "epoch": 1,
+        "min_valid_epoch": 1,
+        "handoff": {
+          "ctx_id": "ctx_abd28379f6ab26497531a41048f5723eae3da02011df6d3f68b7e5e73400df5a",
+          "ipc_message_id": "msg_4eff29f9389b",
+          "ipc_refs_received": [
+            "ctx_abd28379f6ab26497531a41048f5723eae3da02011df6d3f68b7e5e73400df5a"
+          ],
+          "shared_memfd": true,
+          "lease_id": "shm_09e54a44eaee",
+          "budget_view_raw_bytes": 3124,
+          "budget_view_truncated": true
+        },
+        "dynamic_spawn_count": 0,
+        "vec_hits": [],
+        "vec_stats": {
+          "commits": 10,
+          "conflict_rejections": 0,
+          "hits": 0,
+          "misses": 6,
+          "revalidations_failed": 0,
+          "revalidations_passed": 0,
+          "stale_rejections": 0,
+          "stored_entries": 10
+        },
+        "vec_audit_log_count": 10,
+        "retries_used": 0,
+        "tests_passed": true,
+        "test_report": {
+          "success": true,
+          "public": {
+            "suite": "tests/test_public.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 2,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_pricing_and_free_shipping (tests.test_public.TestOrderServicePublic.test_pricing_and_free_shipping) ... ok\ntest_refund_proration_and_shipping (tests.test_public.TestOrderServicePublic.test_refund_proration_and_shipping) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "heldout": {
+            "suite": "tests/test_hidden.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 2,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_floor_at_zero_and_weight_shipping (tests.test_hidden.TestOrderServiceHidden.test_floor_at_zero_and_weight_shipping) ... ok\ntest_refund_caps_and_errors (tests.test_hidden.TestOrderServiceHidden.test_refund_caps_and_errors) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "sandbox_backend": "aios_worker_sandbox_exec"
+        },
+        "sandbox_backend": "aios_worker_sandbox_exec",
+        "unified_diff": "--- a/src/order_service/pricing.py\n+++ b/src/order_service/pricing.py\n@@ -2,5 +2,5 @@\n     if unit_cents < 0 or quantity <= 0 or tier_discount_pct < 0 or tier_discount_pct > 100 or coupon_cents < 0:\n         raise ValueError(\"invalid pricing input\")\n     gross = unit_cents * quantity\n-    # BUG: applies coupon before percentage tier discount and allows negative subtotal\n-    return ((gross - coupon_cents) * (100 - tier_discount_pct)) // 100\n+    after_tier = (gross * (100 - tier_discount_pct)) // 100\n+    return max(0, after_tier - coupon_cents)\n\n--- a/src/order_service/shipping.py\n+++ b/src/order_service/shipping.py\n@@ -1,8 +1,8 @@\n def calculate_shipping_cents(subtotal_cents, weight_grams, is_remote):\n     if subtotal_cents < 0 or weight_grams <= 0:\n         raise ValueError(\"invalid shipping input\")\n-    # BUG: uses > 5000 instead of >= 5000 and waives remote surcharge\n-    if subtotal_cents > 5000:\n-        return 0\n+    remote_fee = 300 if is_remote else 0\n+    if subtotal_cents >= 5000:\n+        return remote_fee\n     extra_kg = max(0, (weight_grams - 1000 + 999) // 1000)\n-    return 500 + extra_kg * 200 + (300 if is_remote else 0)\n+    return 500 + extra_kg * 200 + remote_fee\n\n--- a/src/order_service/refunds.py\n+++ b/src/order_service/refunds.py\n@@ -16,5 +16,10 @@\n         raise ValueError(\"invalid refund input\")\n     subtotal = line_subtotal_cents(unit_cents, total_qty, tier_discount_pct, coupon_cents)\n     shipping = calculate_shipping_cents(subtotal, weight_grams, is_remote)\n-    # BUG: loses fractional cents, ignores unshipped shipping refund, ignores already_refunded_cents\n-    return (subtotal // total_qty) * returned_qty + (0 if shipping >= 0 else 0)\n+    total_paid = subtotal + shipping\n+    if already_refunded_cents > total_paid:\n+        raise ValueError(\"invalid refund input\")\n+    item_refund = (subtotal * returned_qty) // total_qty\n+    shipping_refund = shipping if (not shipped and returned_qty == total_qty) else 0\n+    remaining = max(0, total_paid - already_refunded_cents)\n+    return min(item_refund + shipping_refund, remaining)\n",
+        "zip_deliverable": {
+          "workflow_id": "repo_order_service_s2_b13c56",
+          "repo": "order_service",
+          "zip_path": "/tmp/aios-v3-app-xg5l5qsi/repos/order_service/deliverables/order_service_stage2.zip",
+          "zip_sha256": "e051272b963453818404630b07c0367ab8076ab68c44850fdb52d2fbf0d13140",
+          "zip_bytes": 8668,
+          "source_tree_sha256": "147aca310c0a06267767abcadcc12f2e239e575a728f3a78602cca2cb751b691",
+          "zip_retest_passed": true,
+          "zip_retest": {
+            "success": true,
+            "public": {
+              "suite": "tests/test_public.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 2,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_pricing_and_free_shipping (tests.test_public.TestOrderServicePublic.test_pricing_and_free_shipping) ... ok\ntest_refund_proration_and_shipping (tests.test_public.TestOrderServicePublic.test_refund_proration_and_shipping) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "heldout": {
+              "suite": "tests/test_hidden.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 2,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_floor_at_zero_and_weight_shipping (tests.test_hidden.TestOrderServiceHidden.test_floor_at_zero_and_weight_shipping) ... ok\ntest_refund_caps_and_errors (tests.test_hidden.TestOrderServiceHidden.test_refund_caps_and_errors) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "sandbox_backend": "aios_worker_sandbox_exec"
+          }
+        },
+        "side_effect_status": "committed",
+        "wall_seconds": 0.603
+      },
+      "stage2": {
+        "repo": "order_service",
+        "stage": 2,
+        "workflow_id": "repo_order_service_s2_a67989",
+        "tenant_id": "app_order_service_4050e3",
+        "epoch": 2,
+        "min_valid_epoch": 1,
+        "handoff": {
+          "ctx_id": "ctx_ea52853b4d3bc42ca19af504d938ec7cfb759a0657e1ee03321a16d5cbeb22ca",
+          "ipc_message_id": "msg_da50f52ace39",
+          "ipc_refs_received": [
+            "ctx_ea52853b4d3bc42ca19af504d938ec7cfb759a0657e1ee03321a16d5cbeb22ca"
+          ],
+          "shared_memfd": true,
+          "lease_id": "shm_c951057ec8ec",
+          "budget_view_raw_bytes": 3250,
+          "budget_view_truncated": true
+        },
+        "dynamic_spawn_count": 0,
+        "vec_hits": [
+          "repo_inspector",
+          "patch_pricing",
+          "patch_refunds"
+        ],
+        "vec_stats": {
+          "commits": 12,
+          "conflict_rejections": 0,
+          "hits": 3,
+          "misses": 9,
+          "revalidations_failed": 0,
+          "revalidations_passed": 3,
+          "stale_rejections": 0,
+          "stored_entries": 12
+        },
+        "vec_audit_log_count": 18,
+        "retries_used": 0,
+        "tests_passed": true,
+        "test_report": {
+          "success": true,
+          "public": {
+            "suite": "tests/test_public.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 2,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_refund_uses_new_shipping (tests.test_public.TestOrderServiceStage2Public.test_refund_uses_new_shipping) ... ok\ntest_updated_7500_threshold (tests.test_public.TestOrderServiceStage2Public.test_updated_7500_threshold) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "heldout": {
+            "suite": "tests/test_hidden.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 1,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_boundary_7499_vs_7500 (tests.test_hidden.TestOrderServiceStage2Hidden.test_boundary_7499_vs_7500) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "sandbox_backend": "aios_worker_sandbox_exec"
+        },
+        "sandbox_backend": "aios_worker_sandbox_exec",
+        "unified_diff": "--- a/src/order_service/shipping.py\n+++ b/src/order_service/shipping.py\n@@ -2,7 +2,7 @@\n     if subtotal_cents < 0 or weight_grams <= 0:\n         raise ValueError(\"invalid shipping input\")\n     remote_fee = 300 if is_remote else 0\n-    if subtotal_cents >= 5000:\n+    if subtotal_cents >= 7500:\n         return remote_fee\n     extra_kg = max(0, (weight_grams - 1000 + 999) // 1000)\n     return 500 + extra_kg * 200 + remote_fee\n",
+        "zip_deliverable": {
+          "workflow_id": "repo_order_service_s2_a67989",
+          "repo": "order_service",
+          "zip_path": "/tmp/aios-v3-app-xg5l5qsi/repos/order_service/deliverables/order_service_stage2.zip",
+          "zip_sha256": "7c55a80ebd93267dd5e1815c572f843c34d17c572ed273b8c521c187836b40c7",
+          "zip_bytes": 6719,
+          "source_tree_sha256": "53760bcfda2d102b46f11c51f9cd7f7a60143b76d87f68042cc540a85bc4b4c1",
+          "zip_retest_passed": true,
+          "zip_retest": {
+            "success": true,
+            "public": {
+              "suite": "tests/test_public.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 2,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_refund_uses_new_shipping (tests.test_public.TestOrderServiceStage2Public.test_refund_uses_new_shipping) ... ok\ntest_updated_7500_threshold (tests.test_public.TestOrderServiceStage2Public.test_updated_7500_threshold) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "heldout": {
+              "suite": "tests/test_hidden.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 1,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_boundary_7499_vs_7500 (tests.test_hidden.TestOrderServiceStage2Hidden.test_boundary_7499_vs_7500) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "sandbox_backend": "aios_worker_sandbox_exec"
+          }
+        },
+        "side_effect_status": "committed",
+        "wall_seconds": 0.631
+      },
+      "epoch_revoke": {
+        "context_revoked": 3,
+        "handles": [
+          {
+            "agent": "file_patcher",
+            "created_at": 1797341251.9668112,
+            "epoch": 1,
+            "handle_id": "repo_order_service_s1_74c675:patch_refunds:1",
+            "memfd_ids": [
+              "ctx_8b50fff92c6ece1184f6a29a7fa90982d41829446f2bcc4dce713b8bd1b5f745"
+            ],
+            "revoked": true,
+            "tenant_id": "app_order_service_4050e3"
+          },
+          {
+            "agent": "dynamic_planner",
+            "created_at": 1797341251.9612656,
+            "epoch": 1,
+            "handle_id": "repo_order_service_s1_74c675:dynamic_planner:1",
+            "memfd_ids": [
+              "ctx_1c7d23d3607fe4970d9b7e174a70fdef2d3bb1e18955823cb2593d07d5962263"
+            ],
+            "revoked": true,
+            "tenant_id": "app_order_service_4050e3"
+          },
+          {
+            "agent": "dynamic_planner",
+            "created_at": 1797341251.9570246,
+            "epoch": 1,
+            "handle_id": "shm_9ef0bf5a933e",
+            "memfd_ids": [
+              "ctx_a6a6ead67cb280365b1666fd491b0b6a50cc577c05193834f7aaa2655f1e8cc0"
+            ],
+            "revoked": true,
+            "tenant_id": "app_order_service_4050e3"
+          },
+          {
+            "agent": "file_patcher",
+            "created_at": 1797341251.9665353,
+            "epoch": 1,
+            "handle_id": "repo_order_service_s1_74c675:patch_shipping:1",
+            "memfd_ids": [
+              "ctx_8b50fff92c6ece1184f6a29a7fa90982d41829446f2bcc4dce713b8bd1b5f745"
+            ],
+            "revoked": true,
+            "tenant_id": "app_order_service_4050e3"
+          },
+          {
+            "agent": "code_reviewer",
+            "created_at": 1797341252.6348693,
+            "epoch": 1,
+            "handle_id": "repo_order_service_s2_b13c56:code_reviewer:1",
+            "memfd_ids": [
+              "ctx_70a8e34a3d9f2aac72bb15f4fd0b1a1dc6d776161761c4944f1622ceebd9ccfd",
+              "ctx_4587da74dcd359c2a8c52376595553d6d908fac14ddbd3e5560d66884c563a78",
+              "ctx_d84ede52291e393ef16ffd2aa7a8b686a73ce1f3cd1d864d3a1d55b1cedb52d6"
+            ],
+            "revoked": true,
+            "tenant_id": "app_order_service_4050e3"
+          },
+          {
+            "agent": "file_patcher",
+            "created_at": 1797341252.628298,
+            "epoch": 1,
+            "handle_id": "repo_order_service_s2_b13c56:patch_pricing:1",
+            "memfd_ids": [
+              "ctx_1934e6dd6fdc03782547085a30172f14b1c06e4ff89d186117745b9428da905a"
+            ],
+            "revoked": true,
+            "tenant_id": "app_order_service_4050e3"
+          },
+          {
+            "agent": "code_reviewer",
+            "created_at": 1797341251.97336,
+            "epoch": 1,
+            "handle_id": "repo_order_service_s1_74c675:code_reviewer:1",
+            "memfd_ids": [
+              "ctx_8b50fff92c6ece1184f6a29a7fa90982d41829446f2bcc4dce713b8bd1b5f745",
+              "ctx_0c586dd4b28c690720fc6339bf42772c3e983e13a519c97d4d47005aef2bce8b",
+              "ctx_4639c727ea17aab8338196ce5a85235163cf881daa82c39152d40947b91d6a49",
+              "ctx_80fde3c01b3cff6b58e2c4991f92d7b18a35c8e1d5390fa117c13473b32dd00f"
+            ],
+            "revoked": true,
+            "tenant_id": "app_order_service_4050e3"
+          },
+          {
+            "agent": "file_patcher",
+            "created_at": 1797341251.9662228,
+            "epoch": 1,
+            "handle_id": "repo_order_service_s1_74c675:patch_pricing:1",
+            "memfd_ids": [
+              "ctx_8b50fff92c6ece1184f6a29a7fa90982d41829446f2bcc4dce713b8bd1b5f745"
+            ],
+            "revoked": true,
+            "tenant_id": "app_order_service_4050e3"
+          },
+          {
+            "agent": "repo_inspector",
+            "created_at": 1797341252.6270437,
+            "epoch": 1,
+            "handle_id": "repo_order_service_s2_b13c56:repo_inspector:1",
+            "memfd_ids": [],
+            "revoked": true,
+            "tenant_id": "app_order_service_4050e3"
+          },
+          {
+            "agent": "dynamic_planner",
+            "created_at": 1797341253.2103665,
+            "epoch": 2,
+            "handle_id": "shm_c951057ec8ec",
+            "memfd_ids": [
+              "ctx_ea52853b4d3bc42ca19af504d938ec7cfb759a0657e1ee03321a16d5cbeb22ca"
+            ],
+            "revoked": true,
+            "tenant_id": "app_order_service_4050e3"
+          },
+          {
+            "agent": "file_patcher",
+            "created_at": 1797341252.628556,
+            "epoch": 1,
+            "handle_id": "repo_order_service_s2_b13c56:patch_refunds:1",
+            "memfd_ids": [
+              "ctx_1934e6dd6fdc03782547085a30172f14b1c06e4ff89d186117745b9428da905a"
+            ],
+            "revoked": true,
+            "tenant_id": "app_order_service_4050e3"
+          },
+          {
+            "agent": "release_publisher",
+            "created_at": 1797341253.2222311,
+            "epoch": 2,
+            "handle_id": "repo_order_service_s2_a67989:release_publisher:1",
+            "memfd_ids": [
+              "ctx_34f788da6ecb373a3621c01e6ff1ee1664b8d2c790b92576f64489b4be608b72"
+            ],
+            "revoked": true,
+            "tenant_id": "app_order_service_4050e3"
+          },
+          {
+            "agent": "code_reviewer",
+            "created_at": 1797341253.2188895,
+            "epoch": 2,
+            "handle_id": "repo_order_service_s2_a67989:code_reviewer:1",
+            "memfd_ids": [
+              "ctx_70a8e34a3d9f2aac72bb15f4fd0b1a1dc6d776161761c4944f1622ceebd9ccfd",
+              "ctx_f962180f78b2aaff182377600b1db01a82e7e3f7e8253503a01067b52819f23d",
+              "ctx_d84ede52291e393ef16ffd2aa7a8b686a73ce1f3cd1d864d3a1d55b1cedb52d6"
+            ],
+            "revoked": true,
+            "tenant_id": "app_order_service_4050e3"
+          },
+          {
+            "agent": "file_patcher",
+            "created_at": 1797341253.2149746,
+            "epoch": 2,
+            "handle_id": "repo_order_service_s2_a67989:patch_shipping:1",
+            "memfd_ids": [
+              "ctx_1934e6dd6fdc03782547085a30172f14b1c06e4ff89d186117745b9428da905a"
+            ],
+            "revoked": true,
+            "tenant_id": "app_order_service_4050e3"
+          },
+          {
+            "agent": "release_publisher",
+            "created_at": 1797341251.9765434,
+            "epoch": 1,
+            "handle_id": "repo_order_service_s1_74c675:release_publisher:1",
+            "memfd_ids": [
+              "ctx_86465afe2745a5abab877fc48e379d50736f2bcad0214a1716b7feeb595ddee7"
+            ],
+            "revoked": true,
+            "tenant_id": "app_order_service_4050e3"
+          },
+          {
+            "agent": "file_patcher",
+            "created_at": 1797341252.628435,
+            "epoch": 1,
+            "handle_id": "repo_order_service_s2_b13c56:patch_shipping:1",
+            "memfd_ids": [
+              "ctx_1934e6dd6fdc03782547085a30172f14b1c06e4ff89d186117745b9428da905a"
+            ],
+            "revoked": true,
+            "tenant_id": "app_order_service_4050e3"
+          },
+          {
+            "agent": "repo_inspector",
+            "created_at": 1797341251.959927,
+            "epoch": 1,
+            "handle_id": "repo_order_service_s1_74c675:repo_inspector:1",
+            "memfd_ids": [],
+            "revoked": true,
+            "tenant_id": "app_order_service_4050e3"
+          },
+          {
+            "agent": "release_publisher",
+            "created_at": 1797341252.638097,
+            "epoch": 1,
+            "handle_id": "repo_order_service_s2_b13c56:release_publisher:1",
+            "memfd_ids": [
+              "ctx_3f8685989b4a0bcea1d04498dc75b190801b2e767faa2690aca222d2c5ad6ac1"
+            ],
+            "revoked": true,
+            "tenant_id": "app_order_service_4050e3"
+          },
+          {
+            "agent": "dynamic_planner",
+            "created_at": 1797341252.623868,
+            "epoch": 1,
+            "handle_id": "shm_09e54a44eaee",
+            "memfd_ids": [
+              "ctx_abd28379f6ab26497531a41048f5723eae3da02011df6d3f68b7e5e73400df5a"
+            ],
+            "revoked": true,
+            "tenant_id": "app_order_service_4050e3"
+          }
+        ],
+        "max_epoch": 2,
+        "revoked_capabilities": 19,
+        "tenant_id": "app_order_service_4050e3",
+        "vec_invalidated": 12
+      },
+      "stage3": {
+        "repo": "order_service",
+        "stage": 3,
+        "workflow_id": "repo_order_service_s3_6fdf02",
+        "tenant_id": "app_order_service_4050e3",
+        "epoch": 3,
+        "min_valid_epoch": 3,
+        "handoff": {
+          "ctx_id": "ctx_cddc2f6d54c1394453744958578ee867777c11e9579c2f8b2e997c91f5b0d200",
+          "ipc_message_id": "msg_78bd272fe844",
+          "ipc_refs_received": [
+            "ctx_cddc2f6d54c1394453744958578ee867777c11e9579c2f8b2e997c91f5b0d200"
+          ],
+          "shared_memfd": true,
+          "lease_id": "shm_47d652e25d53",
+          "budget_view_raw_bytes": 3250,
+          "budget_view_truncated": true
+        },
+        "dynamic_spawn_count": 0,
+        "vec_hits": [],
+        "vec_stats": {
+          "commits": 17,
+          "conflict_rejections": 0,
+          "hits": 3,
+          "misses": 10,
+          "revalidations_failed": 0,
+          "revalidations_passed": 3,
+          "stale_rejections": 5,
+          "stored_entries": 5
+        },
+        "vec_audit_log_count": 29,
+        "retries_used": 0,
+        "tests_passed": true,
+        "test_report": {
+          "success": true,
+          "public": {
+            "suite": "tests/test_public.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 2,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_refund_uses_new_shipping (tests.test_public.TestOrderServiceStage2Public.test_refund_uses_new_shipping) ... ok\ntest_updated_7500_threshold (tests.test_public.TestOrderServiceStage2Public.test_updated_7500_threshold) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "heldout": {
+            "suite": "tests/test_hidden.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 1,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_boundary_7499_vs_7500 (tests.test_hidden.TestOrderServiceStage2Hidden.test_boundary_7499_vs_7500) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "sandbox_backend": "aios_worker_sandbox_exec"
+        },
+        "sandbox_backend": "aios_worker_sandbox_exec",
+        "unified_diff": "--- a/src/order_service/shipping.py\n+++ b/src/order_service/shipping.py\n@@ -2,7 +2,7 @@\n     if subtotal_cents < 0 or weight_grams <= 0:\n         raise ValueError(\"invalid shipping input\")\n     remote_fee = 300 if is_remote else 0\n-    if subtotal_cents >= 5000:\n+    if subtotal_cents >= 7500:\n         return remote_fee\n     extra_kg = max(0, (weight_grams - 1000 + 999) // 1000)\n     return 500 + extra_kg * 200 + remote_fee\n",
+        "zip_deliverable": {
+          "workflow_id": "repo_order_service_s3_6fdf02",
+          "repo": "order_service",
+          "zip_path": "/tmp/aios-v3-app-xg5l5qsi/repos/order_service/deliverables/order_service_stage3.zip",
+          "zip_sha256": "7c55a80ebd93267dd5e1815c572f843c34d17c572ed273b8c521c187836b40c7",
+          "zip_bytes": 6719,
+          "source_tree_sha256": "53760bcfda2d102b46f11c51f9cd7f7a60143b76d87f68042cc540a85bc4b4c1",
+          "zip_retest_passed": true,
+          "zip_retest": {
+            "success": true,
+            "public": {
+              "suite": "tests/test_public.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 2,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_refund_uses_new_shipping (tests.test_public.TestOrderServiceStage2Public.test_refund_uses_new_shipping) ... ok\ntest_updated_7500_threshold (tests.test_public.TestOrderServiceStage2Public.test_updated_7500_threshold) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "heldout": {
+              "suite": "tests/test_hidden.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 1,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_boundary_7499_vs_7500 (tests.test_hidden.TestOrderServiceStage2Hidden.test_boundary_7499_vs_7500) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "sandbox_backend": "aios_worker_sandbox_exec"
+          }
+        },
+        "side_effect_status": "committed",
+        "wall_seconds": 0.587
+      }
+    },
+    "inventory_ledger": {
+      "repo": "inventory_ledger",
+      "tenant_id": "app_inventory_ledger_137584",
+      "stage1": {
+        "repo": "inventory_ledger",
+        "stage": 1,
+        "workflow_id": "repo_inventory_ledger_s1_f764c6",
+        "tenant_id": "app_inventory_ledger_137584",
+        "epoch": 1,
+        "min_valid_epoch": 1,
+        "handoff": {
+          "ctx_id": "ctx_409925b985160663ef1bd820b561797c798511345611e1eccbfdecba70b8b751",
+          "ipc_message_id": "msg_4d0fd73768d6",
+          "ipc_refs_received": [
+            "ctx_409925b985160663ef1bd820b561797c798511345611e1eccbfdecba70b8b751"
+          ],
+          "shared_memfd": true,
+          "lease_id": "shm_304d8927cb3d",
+          "budget_view_raw_bytes": 2600,
+          "budget_view_truncated": true
+        },
+        "dynamic_spawn_count": 3,
+        "vec_hits": [],
+        "vec_stats": {
+          "commits": 22,
+          "conflict_rejections": 0,
+          "hits": 3,
+          "misses": 10,
+          "revalidations_failed": 0,
+          "revalidations_passed": 3,
+          "stale_rejections": 5,
+          "stored_entries": 10
+        },
+        "vec_audit_log_count": 5,
+        "retries_used": 0,
+        "tests_passed": true,
+        "test_report": {
+          "success": true,
+          "public": {
+            "suite": "tests/test_public.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 1,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_stock_and_holds (tests.test_public.TestInventoryPublic.test_stock_and_holds) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "heldout": {
+            "suite": "tests/test_hidden.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 1,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_clamp_and_errors (tests.test_hidden.TestInventoryHidden.test_clamp_and_errors) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "sandbox_backend": "aios_worker_sandbox_exec"
+        },
+        "sandbox_backend": "aios_worker_sandbox_exec",
+        "unified_diff": "--- a/src/inventory_ledger/stock.py\n+++ b/src/inventory_ledger/stock.py\n@@ -1,14 +1,12 @@\n def available_units(on_hand, reserved, damaged):\n     if on_hand < 0 or reserved < 0 or damaged < 0:\n         raise ValueError(\"negative stock count\")\n-    # BUG: forgets damaged and returns negative instead of clamping at 0\n-    return on_hand - reserved\n+    return max(0, on_hand - reserved - damaged)\n \n def reserve_units(on_hand, reserved, damaged, qty):\n     if qty <= 0:\n         raise ValueError(\"qty must be positive\")\n     avail = available_units(on_hand, reserved, damaged)\n-    # BUG: allows reserving more than available when ==\n-    if qty >= avail:\n+    if qty > avail:\n         raise ValueError(\"insufficient stock\")\n     return reserved + qty\n\n--- a/src/inventory_ledger/reservations.py\n+++ b/src/inventory_ledger/reservations.py\n@@ -1,9 +1,13 @@\n def is_expired_hold(created_at, ttl_secs, now_ts, grace_secs=0, extended=False):\n     if created_at < 0 or ttl_secs < 0 or now_ts < 0 or grace_secs < 0:\n         raise ValueError(\"invalid hold timestamp\")\n-    # BUG: strict > misses exact boundary and ignores grace_secs\n-    return now_ts > created_at + ttl_secs\n+    return now_ts >= created_at + ttl_secs + grace_secs\n \n def active_reserved_total(holds, now_ts, grace_secs=0):\n-    # BUG: counts released and expired holds\n-    return sum(int(h['qty']) for h in holds)\n+    total = 0\n+    for h in holds:\n+        if h.get('released'):\n+            continue\n+        if not is_expired_hold(h['created_at'], h['ttl_secs'], now_ts, grace_secs=grace_secs, extended=bool(h.get('extended', False))):\n+            total += int(h['qty'])\n+    return total\n\n--- a/src/inventory_ledger/reconcile.py\n+++ b/src/inventory_ledger/reconcile.py\n@@ -4,8 +4,8 @@\n def physical_drift(on_hand, damaged, counted_physical):\n     if on_hand < 0 or damaged < 0 or counted_physical < 0:\n         raise ValueError(\"negative count\")\n-    # BUG: compares against on_hand without subtracting damaged\n-    return counted_physical - on_hand\n+    expected = max(0, on_hand - damaged)\n+    return counted_physical - expected\n \n def net_sellable(on_hand, damaged, holds, now_ts, grace_secs=0):\n     reserved = active_reserved_total(holds, now_ts, grace_secs=grace_secs)\n",
+        "zip_deliverable": {
+          "workflow_id": "repo_inventory_ledger_s1_f764c6",
+          "repo": "inventory_ledger",
+          "zip_path": "/tmp/aios-v3-app-xg5l5qsi/repos/inventory_ledger/deliverables/inventory_ledger_stage1.zip",
+          "zip_sha256": "0faf69a820f4767f10e15db32aab25409bdd2c42594cf8c0438c01b8d1092236",
+          "zip_bytes": 8411,
+          "source_tree_sha256": "fe2c57d12140cc3262846a16751e2d1b336ced12e17209798939091beb7705fc",
+          "zip_retest_passed": true,
+          "zip_retest": {
+            "success": true,
+            "public": {
+              "suite": "tests/test_public.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 1,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_stock_and_holds (tests.test_public.TestInventoryPublic.test_stock_and_holds) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "heldout": {
+              "suite": "tests/test_hidden.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 1,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_clamp_and_errors (tests.test_hidden.TestInventoryHidden.test_clamp_and_errors) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "sandbox_backend": "aios_worker_sandbox_exec"
+          }
+        },
+        "side_effect_status": "committed",
+        "wall_seconds": 0.576
+      },
+      "stage2_prime": {
+        "repo": "inventory_ledger",
+        "stage": 2,
+        "workflow_id": "repo_inventory_ledger_s2_746695",
+        "tenant_id": "app_inventory_ledger_137584",
+        "epoch": 1,
+        "min_valid_epoch": 1,
+        "handoff": {
+          "ctx_id": "ctx_dd1a097e3a42006f659991ba2cbd5596b25be74fa801756f8e4953e076ccbdeb",
+          "ipc_message_id": "msg_441f132f7749",
+          "ipc_refs_received": [
+            "ctx_dd1a097e3a42006f659991ba2cbd5596b25be74fa801756f8e4953e076ccbdeb"
+          ],
+          "shared_memfd": true,
+          "lease_id": "shm_61ef43f8d72d",
+          "budget_view_raw_bytes": 2600,
+          "budget_view_truncated": true
+        },
+        "dynamic_spawn_count": 0,
+        "vec_hits": [],
+        "vec_stats": {
+          "commits": 27,
+          "conflict_rejections": 0,
+          "hits": 3,
+          "misses": 16,
+          "revalidations_failed": 0,
+          "revalidations_passed": 3,
+          "stale_rejections": 5,
+          "stored_entries": 15
+        },
+        "vec_audit_log_count": 10,
+        "retries_used": 0,
+        "tests_passed": true,
+        "test_report": {
+          "success": true,
+          "public": {
+            "suite": "tests/test_public.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 1,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_stock_and_holds (tests.test_public.TestInventoryPublic.test_stock_and_holds) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "heldout": {
+            "suite": "tests/test_hidden.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 1,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_clamp_and_errors (tests.test_hidden.TestInventoryHidden.test_clamp_and_errors) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "sandbox_backend": "aios_worker_sandbox_exec"
+        },
+        "sandbox_backend": "aios_worker_sandbox_exec",
+        "unified_diff": "--- a/src/inventory_ledger/stock.py\n+++ b/src/inventory_ledger/stock.py\n@@ -1,14 +1,12 @@\n def available_units(on_hand, reserved, damaged):\n     if on_hand < 0 or reserved < 0 or damaged < 0:\n         raise ValueError(\"negative stock count\")\n-    # BUG: forgets damaged and returns negative instead of clamping at 0\n-    return on_hand - reserved\n+    return max(0, on_hand - reserved - damaged)\n \n def reserve_units(on_hand, reserved, damaged, qty):\n     if qty <= 0:\n         raise ValueError(\"qty must be positive\")\n     avail = available_units(on_hand, reserved, damaged)\n-    # BUG: allows reserving more than available when ==\n-    if qty >= avail:\n+    if qty > avail:\n         raise ValueError(\"insufficient stock\")\n     return reserved + qty\n\n--- a/src/inventory_ledger/reservations.py\n+++ b/src/inventory_ledger/reservations.py\n@@ -1,9 +1,13 @@\n def is_expired_hold(created_at, ttl_secs, now_ts, grace_secs=0, extended=False):\n     if created_at < 0 or ttl_secs < 0 or now_ts < 0 or grace_secs < 0:\n         raise ValueError(\"invalid hold timestamp\")\n-    # BUG: strict > misses exact boundary and ignores grace_secs\n-    return now_ts > created_at + ttl_secs\n+    return now_ts >= created_at + ttl_secs + grace_secs\n \n def active_reserved_total(holds, now_ts, grace_secs=0):\n-    # BUG: counts released and expired holds\n-    return sum(int(h['qty']) for h in holds)\n+    total = 0\n+    for h in holds:\n+        if h.get('released'):\n+            continue\n+        if not is_expired_hold(h['created_at'], h['ttl_secs'], now_ts, grace_secs=grace_secs, extended=bool(h.get('extended', False))):\n+            total += int(h['qty'])\n+    return total\n\n--- a/src/inventory_ledger/reconcile.py\n+++ b/src/inventory_ledger/reconcile.py\n@@ -4,8 +4,8 @@\n def physical_drift(on_hand, damaged, counted_physical):\n     if on_hand < 0 or damaged < 0 or counted_physical < 0:\n         raise ValueError(\"negative count\")\n-    # BUG: compares against on_hand without subtracting damaged\n-    return counted_physical - on_hand\n+    expected = max(0, on_hand - damaged)\n+    return counted_physical - expected\n \n def net_sellable(on_hand, damaged, holds, now_ts, grace_secs=0):\n     reserved = active_reserved_total(holds, now_ts, grace_secs=grace_secs)\n",
+        "zip_deliverable": {
+          "workflow_id": "repo_inventory_ledger_s2_746695",
+          "repo": "inventory_ledger",
+          "zip_path": "/tmp/aios-v3-app-xg5l5qsi/repos/inventory_ledger/deliverables/inventory_ledger_stage2.zip",
+          "zip_sha256": "0faf69a820f4767f10e15db32aab25409bdd2c42594cf8c0438c01b8d1092236",
+          "zip_bytes": 8411,
+          "source_tree_sha256": "fe2c57d12140cc3262846a16751e2d1b336ced12e17209798939091beb7705fc",
+          "zip_retest_passed": true,
+          "zip_retest": {
+            "success": true,
+            "public": {
+              "suite": "tests/test_public.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 1,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_stock_and_holds (tests.test_public.TestInventoryPublic.test_stock_and_holds) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "heldout": {
+              "suite": "tests/test_hidden.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 1,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_clamp_and_errors (tests.test_hidden.TestInventoryHidden.test_clamp_and_errors) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "sandbox_backend": "aios_worker_sandbox_exec"
+          }
+        },
+        "side_effect_status": "committed",
+        "wall_seconds": 0.62
+      },
+      "stage2": {
+        "repo": "inventory_ledger",
+        "stage": 2,
+        "workflow_id": "repo_inventory_ledger_s2_364da9",
+        "tenant_id": "app_inventory_ledger_137584",
+        "epoch": 2,
+        "min_valid_epoch": 1,
+        "handoff": {
+          "ctx_id": "ctx_369c39a7afd839cc80fdd95826ee0df4bc47c863fb44dcfebcd065cebba12936",
+          "ipc_message_id": "msg_f56a6f88f8a0",
+          "ipc_refs_received": [
+            "ctx_369c39a7afd839cc80fdd95826ee0df4bc47c863fb44dcfebcd065cebba12936"
+          ],
+          "shared_memfd": true,
+          "lease_id": "shm_e713889f59aa",
+          "budget_view_raw_bytes": 2659,
+          "budget_view_truncated": true
+        },
+        "dynamic_spawn_count": 0,
+        "vec_hits": [
+          "repo_inspector",
+          "patch_stock",
+          "patch_reconcile"
+        ],
+        "vec_stats": {
+          "commits": 29,
+          "conflict_rejections": 0,
+          "hits": 6,
+          "misses": 19,
+          "revalidations_failed": 0,
+          "revalidations_passed": 6,
+          "stale_rejections": 5,
+          "stored_entries": 17
+        },
+        "vec_audit_log_count": 18,
+        "retries_used": 0,
+        "tests_passed": true,
+        "test_report": {
+          "success": true,
+          "public": {
+            "suite": "tests/test_public.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 1,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_extended_cooldown (tests.test_public.TestInventoryStage2Public.test_extended_cooldown) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "heldout": {
+            "suite": "tests/test_hidden.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 1,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_exact_extended_boundary (tests.test_hidden.TestInventoryStage2Hidden.test_exact_extended_boundary) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "sandbox_backend": "aios_worker_sandbox_exec"
+        },
+        "sandbox_backend": "aios_worker_sandbox_exec",
+        "unified_diff": "--- a/src/inventory_ledger/reservations.py\n+++ b/src/inventory_ledger/reservations.py\n@@ -1,7 +1,8 @@\n def is_expired_hold(created_at, ttl_secs, now_ts, grace_secs=0, extended=False):\n     if created_at < 0 or ttl_secs < 0 or now_ts < 0 or grace_secs < 0:\n         raise ValueError(\"invalid hold timestamp\")\n-    return now_ts >= created_at + ttl_secs + grace_secs\n+    bonus = 60 if extended else 0\n+    return now_ts >= created_at + ttl_secs + grace_secs + bonus\n \n def active_reserved_total(holds, now_ts, grace_secs=0):\n     total = 0\n",
+        "zip_deliverable": {
+          "workflow_id": "repo_inventory_ledger_s2_364da9",
+          "repo": "inventory_ledger",
+          "zip_path": "/tmp/aios-v3-app-xg5l5qsi/repos/inventory_ledger/deliverables/inventory_ledger_stage2.zip",
+          "zip_sha256": "e702483bbb562df08395aa51810eb31043f668db3b6489288078b0bd34c666f8",
+          "zip_bytes": 6599,
+          "source_tree_sha256": "62d845c056246c87de75ff8c941763306668d290057976a977022c13dfcfc162",
+          "zip_retest_passed": true,
+          "zip_retest": {
+            "success": true,
+            "public": {
+              "suite": "tests/test_public.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 1,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_extended_cooldown (tests.test_public.TestInventoryStage2Public.test_extended_cooldown) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "heldout": {
+              "suite": "tests/test_hidden.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 1,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_exact_extended_boundary (tests.test_hidden.TestInventoryStage2Hidden.test_exact_extended_boundary) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "sandbox_backend": "aios_worker_sandbox_exec"
+          }
+        },
+        "side_effect_status": "committed",
+        "wall_seconds": 0.585
+      },
+      "epoch_revoke": {
+        "context_revoked": 3,
+        "handles": [
+          {
+            "agent": "repo_inspector",
+            "created_at": 1797341255.009714,
+            "epoch": 1,
+            "handle_id": "repo_inventory_ledger_s2_746695:repo_inspector:1",
+            "memfd_ids": [],
+            "revoked": true,
+            "tenant_id": "app_inventory_ledger_137584"
+          },
+          {
+            "agent": "code_reviewer",
+            "created_at": 1797341255.6027071,
+            "epoch": 2,
+            "handle_id": "repo_inventory_ledger_s2_364da9:code_reviewer:1",
+            "memfd_ids": [
+              "ctx_2b3c854c8010a256a555a495fb931c8274562e1d872f798357165d26c007f372",
+              "ctx_ba9bf2a3d77171996cb96da32321ea95023ded5b71b83608e41694199890986a",
+              "ctx_5ff3319e7c7ae821332c917f87289b5c3265fc4024c15a46dcd3576bc85f4d0e"
+            ],
+            "revoked": true,
+            "tenant_id": "app_inventory_ledger_137584"
+          },
+          {
+            "agent": "file_patcher",
+            "created_at": 1797341255.0109107,
+            "epoch": 1,
+            "handle_id": "repo_inventory_ledger_s2_746695:patch_reservations:1",
+            "memfd_ids": [
+              "ctx_67151da77faca49fee617f2efba99e34c6625a243f94fdfdf23af0c4085509c8"
+            ],
+            "revoked": true,
+            "tenant_id": "app_inventory_ledger_137584"
+          },
+          {
+            "agent": "file_patcher",
+            "created_at": 1797341255.0108187,
+            "epoch": 1,
+            "handle_id": "repo_inventory_ledger_s2_746695:patch_stock:1",
+            "memfd_ids": [
+              "ctx_67151da77faca49fee617f2efba99e34c6625a243f94fdfdf23af0c4085509c8"
+            ],
+            "revoked": true,
+            "tenant_id": "app_inventory_ledger_137584"
+          },
+          {
+            "agent": "file_patcher",
+            "created_at": 1797341254.4393985,
+            "epoch": 1,
+            "handle_id": "repo_inventory_ledger_s1_f764c6:patch_stock:1",
+            "memfd_ids": [
+              "ctx_e36cad53c7edd52bfd98bff2c9ef61096832a48a57dbb051cf3887a5852adc83"
+            ],
+            "revoked": true,
+            "tenant_id": "app_inventory_ledger_137584"
+          },
+          {
+            "agent": "dynamic_planner",
+            "created_at": 1797341255.593438,
+            "epoch": 2,
+            "handle_id": "shm_e713889f59aa",
+            "memfd_ids": [
+              "ctx_369c39a7afd839cc80fdd95826ee0df4bc47c863fb44dcfebcd065cebba12936"
+            ],
+            "revoked": true,
+            "tenant_id": "app_inventory_ledger_137584"
+          },
+          {
+            "agent": "release_publisher",
+            "created_at": 1797341255.6063612,
+            "epoch": 2,
+            "handle_id": "repo_inventory_ledger_s2_364da9:release_publisher:1",
+            "memfd_ids": [
+              "ctx_20ebbb2038f4c7754fad6900a5b66c806df536278f42491f53661029fe9b0987"
+            ],
+            "revoked": true,
+            "tenant_id": "app_inventory_ledger_137584"
+          },
+          {
+            "agent": "dynamic_planner",
+            "created_at": 1797341255.0068185,
+            "epoch": 1,
+            "handle_id": "shm_61ef43f8d72d",
+            "memfd_ids": [
+              "ctx_dd1a097e3a42006f659991ba2cbd5596b25be74fa801756f8e4953e076ccbdeb"
+            ],
+            "revoked": true,
+            "tenant_id": "app_inventory_ledger_137584"
+          },
+          {
+            "agent": "release_publisher",
+            "created_at": 1797341254.448237,
+            "epoch": 1,
+            "handle_id": "repo_inventory_ledger_s1_f764c6:release_publisher:1",
+            "memfd_ids": [
+              "ctx_2adbd564de7a6c16047953ae2f86a3efe34a2dc661f0ab24b721486f7c851e4f"
+            ],
+            "revoked": true,
+            "tenant_id": "app_inventory_ledger_137584"
+          },
+          {
+            "agent": "dynamic_planner",
+            "created_at": 1797341254.4298527,
+            "epoch": 1,
+            "handle_id": "shm_304d8927cb3d",
+            "memfd_ids": [
+              "ctx_409925b985160663ef1bd820b561797c798511345611e1eccbfdecba70b8b751"
+            ],
+            "revoked": true,
+            "tenant_id": "app_inventory_ledger_137584"
+          },
+          {
+            "agent": "release_publisher",
+            "created_at": 1797341255.0210676,
+            "epoch": 1,
+            "handle_id": "repo_inventory_ledger_s2_746695:release_publisher:1",
+            "memfd_ids": [
+              "ctx_d6c1f627a86e36718e32c4062b505a459cadd0bee7b9a1cabb53b16a256f99bb"
+            ],
+            "revoked": true,
+            "tenant_id": "app_inventory_ledger_137584"
+          },
+          {
+            "agent": "file_patcher",
+            "created_at": 1797341255.5982077,
+            "epoch": 2,
+            "handle_id": "repo_inventory_ledger_s2_364da9:patch_reservations:1",
+            "memfd_ids": [
+              "ctx_67151da77faca49fee617f2efba99e34c6625a243f94fdfdf23af0c4085509c8"
+            ],
+            "revoked": true,
+            "tenant_id": "app_inventory_ledger_137584"
+          },
+          {
+            "agent": "dynamic_planner",
+            "created_at": 1797341254.434506,
+            "epoch": 1,
+            "handle_id": "repo_inventory_ledger_s1_f764c6:dynamic_planner:1",
+            "memfd_ids": [
+              "ctx_e12d0e12b9546a8553aa903ca1a0692c0feb358ac27538331733a45ff515d92d"
+            ],
+            "revoked": true,
+            "tenant_id": "app_inventory_ledger_137584"
+          },
+          {
+            "agent": "repo_inspector",
+            "created_at": 1797341254.433129,
+            "epoch": 1,
+            "handle_id": "repo_inventory_ledger_s1_f764c6:repo_inspector:1",
+            "memfd_ids": [],
+            "revoked": true,
+            "tenant_id": "app_inventory_ledger_137584"
+          },
+          {
+            "agent": "file_patcher",
+            "created_at": 1797341254.4401383,
+            "epoch": 1,
+            "handle_id": "repo_inventory_ledger_s1_f764c6:patch_reconcile:1",
+            "memfd_ids": [
+              "ctx_e36cad53c7edd52bfd98bff2c9ef61096832a48a57dbb051cf3887a5852adc83"
+            ],
+            "revoked": true,
+            "tenant_id": "app_inventory_ledger_137584"
+          },
+          {
+            "agent": "code_reviewer",
+            "created_at": 1797341254.4449613,
+            "epoch": 1,
+            "handle_id": "repo_inventory_ledger_s1_f764c6:code_reviewer:1",
+            "memfd_ids": [
+              "ctx_e36cad53c7edd52bfd98bff2c9ef61096832a48a57dbb051cf3887a5852adc83",
+              "ctx_7756e2c427851edba05135645ef28b68ca952ce62976a04d7d3da89c5ab12901",
+              "ctx_1fbc690055371c46fd9bfd74e19fcec2c50aa164823b5c2f581bfb50a75d639f",
+              "ctx_d0938aa02051022bd4974f5b2730fb011f8bb9215cd1e302021ccfba4e67092f"
+            ],
+            "revoked": true,
+            "tenant_id": "app_inventory_ledger_137584"
+          },
+          {
+            "agent": "code_reviewer",
+            "created_at": 1797341255.0174797,
+            "epoch": 1,
+            "handle_id": "repo_inventory_ledger_s2_746695:code_reviewer:1",
+            "memfd_ids": [
+              "ctx_2b3c854c8010a256a555a495fb931c8274562e1d872f798357165d26c007f372",
+              "ctx_1bfc1dab6c00c56128167a578c994d8615d6fb993ca097086b49cdee390e6f43",
+              "ctx_5ff3319e7c7ae821332c917f87289b5c3265fc4024c15a46dcd3576bc85f4d0e"
+            ],
+            "revoked": true,
+            "tenant_id": "app_inventory_ledger_137584"
+          },
+          {
+            "agent": "file_patcher",
+            "created_at": 1797341254.4397743,
+            "epoch": 1,
+            "handle_id": "repo_inventory_ledger_s1_f764c6:patch_reservations:1",
+            "memfd_ids": [
+              "ctx_e36cad53c7edd52bfd98bff2c9ef61096832a48a57dbb051cf3887a5852adc83"
+            ],
+            "revoked": true,
+            "tenant_id": "app_inventory_ledger_137584"
+          },
+          {
+            "agent": "file_patcher",
+            "created_at": 1797341255.0110219,
+            "epoch": 1,
+            "handle_id": "repo_inventory_ledger_s2_746695:patch_reconcile:1",
+            "memfd_ids": [
+              "ctx_67151da77faca49fee617f2efba99e34c6625a243f94fdfdf23af0c4085509c8"
+            ],
+            "revoked": true,
+            "tenant_id": "app_inventory_ledger_137584"
+          }
+        ],
+        "max_epoch": 2,
+        "revoked_capabilities": 19,
+        "tenant_id": "app_inventory_ledger_137584",
+        "vec_invalidated": 12
+      },
+      "stage3": {
+        "repo": "inventory_ledger",
+        "stage": 3,
+        "workflow_id": "repo_inventory_ledger_s3_04e225",
+        "tenant_id": "app_inventory_ledger_137584",
+        "epoch": 3,
+        "min_valid_epoch": 3,
+        "handoff": {
+          "ctx_id": "ctx_b59403375a95e68d473e4fe5f3b46871450d1c00bd980d3b06ff16bab35bc5c0",
+          "ipc_message_id": "msg_2ad2171396c1",
+          "ipc_refs_received": [
+            "ctx_b59403375a95e68d473e4fe5f3b46871450d1c00bd980d3b06ff16bab35bc5c0"
+          ],
+          "shared_memfd": true,
+          "lease_id": "shm_5254c1a3f622",
+          "budget_view_raw_bytes": 2659,
+          "budget_view_truncated": true
+        },
+        "dynamic_spawn_count": 0,
+        "vec_hits": [],
+        "vec_stats": {
+          "commits": 34,
+          "conflict_rejections": 0,
+          "hits": 6,
+          "misses": 20,
+          "revalidations_failed": 0,
+          "revalidations_passed": 6,
+          "stale_rejections": 10,
+          "stored_entries": 10
+        },
+        "vec_audit_log_count": 29,
+        "retries_used": 0,
+        "tests_passed": true,
+        "test_report": {
+          "success": true,
+          "public": {
+            "suite": "tests/test_public.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 1,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_extended_cooldown (tests.test_public.TestInventoryStage2Public.test_extended_cooldown) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "heldout": {
+            "suite": "tests/test_hidden.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 1,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_exact_extended_boundary (tests.test_hidden.TestInventoryStage2Hidden.test_exact_extended_boundary) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "sandbox_backend": "aios_worker_sandbox_exec"
+        },
+        "sandbox_backend": "aios_worker_sandbox_exec",
+        "unified_diff": "--- a/src/inventory_ledger/reservations.py\n+++ b/src/inventory_ledger/reservations.py\n@@ -1,7 +1,8 @@\n def is_expired_hold(created_at, ttl_secs, now_ts, grace_secs=0, extended=False):\n     if created_at < 0 or ttl_secs < 0 or now_ts < 0 or grace_secs < 0:\n         raise ValueError(\"invalid hold timestamp\")\n-    return now_ts >= created_at + ttl_secs + grace_secs\n+    bonus = 60 if extended else 0\n+    return now_ts >= created_at + ttl_secs + grace_secs + bonus\n \n def active_reserved_total(holds, now_ts, grace_secs=0):\n     total = 0\n",
+        "zip_deliverable": {
+          "workflow_id": "repo_inventory_ledger_s3_04e225",
+          "repo": "inventory_ledger",
+          "zip_path": "/tmp/aios-v3-app-xg5l5qsi/repos/inventory_ledger/deliverables/inventory_ledger_stage3.zip",
+          "zip_sha256": "e702483bbb562df08395aa51810eb31043f668db3b6489288078b0bd34c666f8",
+          "zip_bytes": 6599,
+          "source_tree_sha256": "62d845c056246c87de75ff8c941763306668d290057976a977022c13dfcfc162",
+          "zip_retest_passed": true,
+          "zip_retest": {
+            "success": true,
+            "public": {
+              "suite": "tests/test_public.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 1,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_extended_cooldown (tests.test_public.TestInventoryStage2Public.test_extended_cooldown) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "heldout": {
+              "suite": "tests/test_hidden.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 1,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_exact_extended_boundary (tests.test_hidden.TestInventoryStage2Hidden.test_exact_extended_boundary) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "sandbox_backend": "aios_worker_sandbox_exec"
+          }
+        },
+        "side_effect_status": "committed",
+        "wall_seconds": 0.548
+      }
+    },
+    "rate_gateway": {
+      "repo": "rate_gateway",
+      "tenant_id": "app_rate_gateway_0e5556",
+      "stage1": {
+        "repo": "rate_gateway",
+        "stage": 1,
+        "workflow_id": "repo_rate_gateway_s1_9a19bb",
+        "tenant_id": "app_rate_gateway_0e5556",
+        "epoch": 1,
+        "min_valid_epoch": 1,
+        "handoff": {
+          "ctx_id": "ctx_c1fabbf69c248b18db817789d3e0b24966397ddcc5209ce532b8e1b75843f625",
+          "ipc_message_id": "msg_0f5e1f66ded9",
+          "ipc_refs_received": [
+            "ctx_c1fabbf69c248b18db817789d3e0b24966397ddcc5209ce532b8e1b75843f625"
+          ],
+          "shared_memfd": true,
+          "lease_id": "shm_1fb094c2d78b",
+          "budget_view_raw_bytes": 2757,
+          "budget_view_truncated": true
+        },
+        "dynamic_spawn_count": 3,
+        "vec_hits": [],
+        "vec_stats": {
+          "commits": 39,
+          "conflict_rejections": 0,
+          "hits": 6,
+          "misses": 20,
+          "revalidations_failed": 0,
+          "revalidations_passed": 6,
+          "stale_rejections": 10,
+          "stored_entries": 15
+        },
+        "vec_audit_log_count": 5,
+        "retries_used": 0,
+        "tests_passed": true,
+        "test_report": {
+          "success": true,
+          "public": {
+            "suite": "tests/test_public.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 2,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_routing (tests.test_public.TestRateGatewayPublic.test_routing) ... ok\ntest_tokens_and_policy (tests.test_public.TestRateGatewayPublic.test_tokens_and_policy) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "heldout": {
+            "suite": "tests/test_hidden.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 1,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_congested_and_rate_limit (tests.test_hidden.TestRateGatewayHidden.test_congested_and_rate_limit) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "sandbox_backend": "aios_worker_sandbox_exec"
+        },
+        "sandbox_backend": "aios_worker_sandbox_exec",
+        "unified_diff": "--- a/src/rate_gateway/tokens.py\n+++ b/src/rate_gateway/tokens.py\n@@ -1,11 +1,11 @@\n def refill_tokens(balance, elapsed_secs, rate_per_sec, burst_cap):\n     if balance < 0 or elapsed_secs < 0 or rate_per_sec < 0 or burst_cap <= 0:\n         raise ValueError(\"invalid token parameters\")\n-    # BUG: fails to clamp added tokens to burst_cap\n-    return balance + int(elapsed_secs * rate_per_sec)\n+    return min(burst_cap, balance + int(elapsed_secs * rate_per_sec))\n \n def consume_tokens(balance, cost):\n     if cost <= 0 or balance < 0:\n         raise ValueError(\"invalid consume request\")\n-    # BUG: allows negative overdraft balance\n+    if cost > balance:\n+        return False, balance\n     return True, balance - cost\n\n--- a/src/rate_gateway/policy.py\n+++ b/src/rate_gateway/policy.py\n@@ -1,5 +1,6 @@\n def effective_burst_cap(base_cap, tier, congested):\n     if base_cap <= 0:\n         raise ValueError(\"invalid base_cap\")\n-    # BUG: always returns base_cap even for uncongested enterprise\n+    if tier == 'enterprise' and not congested:\n+        return base_cap * 2\n     return base_cap\n\n--- a/src/rate_gateway/router.py\n+++ b/src/rate_gateway/router.py\n@@ -2,9 +2,13 @@\n from .tokens import refill_tokens, consume_tokens\n \n def route_request(balance, elapsed_secs, rate_per_sec, base_cap, tier, cost, backends):\n-    cap = effective_burst_cap(base_cap, tier, congested=False)\n+    healthy = [b for b in backends if b.get('healthy') and b.get('queue_depth', 0) < b.get('max_queue', 1)]\n+    congested = len(healthy) == 0\n+    cap = effective_burst_cap(base_cap, tier, congested=congested)\n     updated = refill_tokens(balance, elapsed_secs, rate_per_sec, cap)\n-    # BUG: picks unhealthy backend and forgets to deduct cost\n-    if not backends:\n-        return {'backend': None, 'reason': 'no_backend', 'remaining': updated}\n-    return {'backend': backends[0]['name'], 'remaining': updated}\n+    if not healthy:\n+        return {'backend': None, 'reason': 'no_healthy_backend', 'remaining': updated}\n+    allowed, remaining = consume_tokens(updated, cost)\n+    if not allowed:\n+        return {'backend': None, 'reason': 'rate_limited', 'remaining': updated}\n+    return {'backend': healthy[0]['name'], 'remaining': remaining}\n",
+        "zip_deliverable": {
+          "workflow_id": "repo_rate_gateway_s1_9a19bb",
+          "repo": "rate_gateway",
+          "zip_path": "/tmp/aios-v3-app-xg5l5qsi/repos/rate_gateway/deliverables/rate_gateway_stage1.zip",
+          "zip_sha256": "791e89d404a2d07fe2ace156795c420cde0a5c7f859ea5406bb52060ef434a82",
+          "zip_bytes": 8226,
+          "source_tree_sha256": "454098cdd8516c59bff8e99b26db177333c06da266334904bf2668ca8aaa555b",
+          "zip_retest_passed": true,
+          "zip_retest": {
+            "success": true,
+            "public": {
+              "suite": "tests/test_public.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 2,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_routing (tests.test_public.TestRateGatewayPublic.test_routing) ... ok\ntest_tokens_and_policy (tests.test_public.TestRateGatewayPublic.test_tokens_and_policy) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "heldout": {
+              "suite": "tests/test_hidden.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 1,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_congested_and_rate_limit (tests.test_hidden.TestRateGatewayHidden.test_congested_and_rate_limit) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "sandbox_backend": "aios_worker_sandbox_exec"
+          }
+        },
+        "side_effect_status": "committed",
+        "wall_seconds": 0.648
+      },
+      "stage2_prime": {
+        "repo": "rate_gateway",
+        "stage": 2,
+        "workflow_id": "repo_rate_gateway_s2_1875d6",
+        "tenant_id": "app_rate_gateway_0e5556",
+        "epoch": 1,
+        "min_valid_epoch": 1,
+        "handoff": {
+          "ctx_id": "ctx_5622253b7600262a8742e4d8b9a1e0e8bc0d8e74136712304f27d45ad94d0343",
+          "ipc_message_id": "msg_d675fd12b39b",
+          "ipc_refs_received": [
+            "ctx_5622253b7600262a8742e4d8b9a1e0e8bc0d8e74136712304f27d45ad94d0343"
+          ],
+          "shared_memfd": true,
+          "lease_id": "shm_b0bf9256d581",
+          "budget_view_raw_bytes": 2757,
+          "budget_view_truncated": true
+        },
+        "dynamic_spawn_count": 0,
+        "vec_hits": [],
+        "vec_stats": {
+          "commits": 44,
+          "conflict_rejections": 0,
+          "hits": 6,
+          "misses": 26,
+          "revalidations_failed": 0,
+          "revalidations_passed": 6,
+          "stale_rejections": 10,
+          "stored_entries": 20
+        },
+        "vec_audit_log_count": 10,
+        "retries_used": 0,
+        "tests_passed": true,
+        "test_report": {
+          "success": true,
+          "public": {
+            "suite": "tests/test_public.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 2,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_routing (tests.test_public.TestRateGatewayPublic.test_routing) ... ok\ntest_tokens_and_policy (tests.test_public.TestRateGatewayPublic.test_tokens_and_policy) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "heldout": {
+            "suite": "tests/test_hidden.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 1,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_congested_and_rate_limit (tests.test_hidden.TestRateGatewayHidden.test_congested_and_rate_limit) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "sandbox_backend": "aios_worker_sandbox_exec"
+        },
+        "sandbox_backend": "aios_worker_sandbox_exec",
+        "unified_diff": "--- a/src/rate_gateway/tokens.py\n+++ b/src/rate_gateway/tokens.py\n@@ -1,11 +1,11 @@\n def refill_tokens(balance, elapsed_secs, rate_per_sec, burst_cap):\n     if balance < 0 or elapsed_secs < 0 or rate_per_sec < 0 or burst_cap <= 0:\n         raise ValueError(\"invalid token parameters\")\n-    # BUG: fails to clamp added tokens to burst_cap\n-    return balance + int(elapsed_secs * rate_per_sec)\n+    return min(burst_cap, balance + int(elapsed_secs * rate_per_sec))\n \n def consume_tokens(balance, cost):\n     if cost <= 0 or balance < 0:\n         raise ValueError(\"invalid consume request\")\n-    # BUG: allows negative overdraft balance\n+    if cost > balance:\n+        return False, balance\n     return True, balance - cost\n\n--- a/src/rate_gateway/policy.py\n+++ b/src/rate_gateway/policy.py\n@@ -1,5 +1,6 @@\n def effective_burst_cap(base_cap, tier, congested):\n     if base_cap <= 0:\n         raise ValueError(\"invalid base_cap\")\n-    # BUG: always returns base_cap even for uncongested enterprise\n+    if tier == 'enterprise' and not congested:\n+        return base_cap * 2\n     return base_cap\n\n--- a/src/rate_gateway/router.py\n+++ b/src/rate_gateway/router.py\n@@ -2,9 +2,13 @@\n from .tokens import refill_tokens, consume_tokens\n \n def route_request(balance, elapsed_secs, rate_per_sec, base_cap, tier, cost, backends):\n-    cap = effective_burst_cap(base_cap, tier, congested=False)\n+    healthy = [b for b in backends if b.get('healthy') and b.get('queue_depth', 0) < b.get('max_queue', 1)]\n+    congested = len(healthy) == 0\n+    cap = effective_burst_cap(base_cap, tier, congested=congested)\n     updated = refill_tokens(balance, elapsed_secs, rate_per_sec, cap)\n-    # BUG: picks unhealthy backend and forgets to deduct cost\n-    if not backends:\n-        return {'backend': None, 'reason': 'no_backend', 'remaining': updated}\n-    return {'backend': backends[0]['name'], 'remaining': updated}\n+    if not healthy:\n+        return {'backend': None, 'reason': 'no_healthy_backend', 'remaining': updated}\n+    allowed, remaining = consume_tokens(updated, cost)\n+    if not allowed:\n+        return {'backend': None, 'reason': 'rate_limited', 'remaining': updated}\n+    return {'backend': healthy[0]['name'], 'remaining': remaining}\n",
+        "zip_deliverable": {
+          "workflow_id": "repo_rate_gateway_s2_1875d6",
+          "repo": "rate_gateway",
+          "zip_path": "/tmp/aios-v3-app-xg5l5qsi/repos/rate_gateway/deliverables/rate_gateway_stage2.zip",
+          "zip_sha256": "791e89d404a2d07fe2ace156795c420cde0a5c7f859ea5406bb52060ef434a82",
+          "zip_bytes": 8226,
+          "source_tree_sha256": "454098cdd8516c59bff8e99b26db177333c06da266334904bf2668ca8aaa555b",
+          "zip_retest_passed": true,
+          "zip_retest": {
+            "success": true,
+            "public": {
+              "suite": "tests/test_public.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 2,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_routing (tests.test_public.TestRateGatewayPublic.test_routing) ... ok\ntest_tokens_and_policy (tests.test_public.TestRateGatewayPublic.test_tokens_and_policy) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "heldout": {
+              "suite": "tests/test_hidden.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 1,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_congested_and_rate_limit (tests.test_hidden.TestRateGatewayHidden.test_congested_and_rate_limit) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "sandbox_backend": "aios_worker_sandbox_exec"
+          }
+        },
+        "side_effect_status": "committed",
+        "wall_seconds": 0.605
+      },
+      "stage2": {
+        "repo": "rate_gateway",
+        "stage": 2,
+        "workflow_id": "repo_rate_gateway_s2_b4714b",
+        "tenant_id": "app_rate_gateway_0e5556",
+        "epoch": 2,
+        "min_valid_epoch": 1,
+        "handoff": {
+          "ctx_id": "ctx_561a430688bd3598dc87090a2882af0384a9a86ec2ee964937845914a8baaa07",
+          "ipc_message_id": "msg_9a23ea18ec82",
+          "ipc_refs_received": [
+            "ctx_561a430688bd3598dc87090a2882af0384a9a86ec2ee964937845914a8baaa07"
+          ],
+          "shared_memfd": true,
+          "lease_id": "shm_006f2bb18165",
+          "budget_view_raw_bytes": 2515,
+          "budget_view_truncated": true
+        },
+        "dynamic_spawn_count": 0,
+        "vec_hits": [
+          "repo_inspector",
+          "patch_tokens",
+          "patch_router"
+        ],
+        "vec_stats": {
+          "commits": 46,
+          "conflict_rejections": 0,
+          "hits": 9,
+          "misses": 29,
+          "revalidations_failed": 0,
+          "revalidations_passed": 9,
+          "stale_rejections": 10,
+          "stored_entries": 22
+        },
+        "vec_audit_log_count": 18,
+        "retries_used": 0,
+        "tests_passed": true,
+        "test_report": {
+          "success": true,
+          "public": {
+            "suite": "tests/test_public.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 1,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_enterprise_3x_burst (tests.test_public.TestRateGatewayStage2Public.test_enterprise_3x_burst) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "heldout": {
+            "suite": "tests/test_hidden.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 1,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_standard_and_congested_unchanged (tests.test_hidden.TestRateGatewayStage2Hidden.test_standard_and_congested_unchanged) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "sandbox_backend": "aios_worker_sandbox_exec"
+        },
+        "sandbox_backend": "aios_worker_sandbox_exec",
+        "unified_diff": "--- a/src/rate_gateway/policy.py\n+++ b/src/rate_gateway/policy.py\n@@ -2,5 +2,5 @@\n     if base_cap <= 0:\n         raise ValueError(\"invalid base_cap\")\n     if tier == 'enterprise' and not congested:\n-        return base_cap * 2\n+        return base_cap * 3\n     return base_cap\n",
+        "zip_deliverable": {
+          "workflow_id": "repo_rate_gateway_s2_b4714b",
+          "repo": "rate_gateway",
+          "zip_path": "/tmp/aios-v3-app-xg5l5qsi/repos/rate_gateway/deliverables/rate_gateway_stage2.zip",
+          "zip_sha256": "bfcea2cd79039f50a81134eba06ad20d9f39231e19a48503c89bf4a90f7c59cb",
+          "zip_bytes": 5810,
+          "source_tree_sha256": "e7d8f4f18fe17785aab9af0cb9bbb973387b212018ed31838d0f0660d6cdd621",
+          "zip_retest_passed": true,
+          "zip_retest": {
+            "success": true,
+            "public": {
+              "suite": "tests/test_public.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 1,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_enterprise_3x_burst (tests.test_public.TestRateGatewayStage2Public.test_enterprise_3x_burst) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "heldout": {
+              "suite": "tests/test_hidden.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 1,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_standard_and_congested_unchanged (tests.test_hidden.TestRateGatewayStage2Hidden.test_standard_and_congested_unchanged) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "sandbox_backend": "aios_worker_sandbox_exec"
+          }
+        },
+        "side_effect_status": "committed",
+        "wall_seconds": 0.514
+      },
+      "epoch_revoke": {
+        "context_revoked": 3,
+        "handles": [
+          {
+            "agent": "release_publisher",
+            "created_at": 1797341257.9782844,
+            "epoch": 2,
+            "handle_id": "repo_rate_gateway_s2_b4714b:release_publisher:1",
+            "memfd_ids": [
+              "ctx_75d6ac5af96e9b50a8ee8b4fa83bf90a4a6bbba76c7b105bd6da46e41fd61586"
+            ],
+            "revoked": true,
+            "tenant_id": "app_rate_gateway_0e5556"
+          },
+          {
+            "agent": "file_patcher",
+            "created_at": 1797341256.7618296,
+            "epoch": 1,
+            "handle_id": "repo_rate_gateway_s1_9a19bb:patch_router:1",
+            "memfd_ids": [
+              "ctx_1d16ef78d96c7a6d6db9debcd5dbc5bd53314d71202c2d91a9d10ee7bab85eb8"
+            ],
+            "revoked": true,
+            "tenant_id": "app_rate_gateway_0e5556"
+          },
+          {
+            "agent": "code_reviewer",
+            "created_at": 1797341256.768412,
+            "epoch": 1,
+            "handle_id": "repo_rate_gateway_s1_9a19bb:code_reviewer:1",
+            "memfd_ids": [
+              "ctx_1d16ef78d96c7a6d6db9debcd5dbc5bd53314d71202c2d91a9d10ee7bab85eb8",
+              "ctx_9dce7fe4f2eb54eee76d3afd45d1a4364c75731869da876621a14b031446b4e7",
+              "ctx_ccd66584ecd2021c66f7e3fd769aabc1f11197217613c3603bb6856e23584b52",
+              "ctx_cba9b753a7b1605c208db63cd1931174f29b74ab28331c4a6f6de44cfd5dec90"
+            ],
+            "revoked": true,
+            "tenant_id": "app_rate_gateway_0e5556"
+          },
+          {
+            "agent": "file_patcher",
+            "created_at": 1797341256.7607503,
+            "epoch": 1,
+            "handle_id": "repo_rate_gateway_s1_9a19bb:patch_tokens:1",
+            "memfd_ids": [
+              "ctx_1d16ef78d96c7a6d6db9debcd5dbc5bd53314d71202c2d91a9d10ee7bab85eb8"
+            ],
+            "revoked": true,
+            "tenant_id": "app_rate_gateway_0e5556"
+          },
+          {
+            "agent": "file_patcher",
+            "created_at": 1797341257.3736775,
+            "epoch": 1,
+            "handle_id": "repo_rate_gateway_s2_1875d6:patch_policy:1",
+            "memfd_ids": [
+              "ctx_f43b9eab746229fb1df46d6bb213087d13357ea0c3d87f345e2c5c6213cc4b32"
+            ],
+            "revoked": true,
+            "tenant_id": "app_rate_gateway_0e5556"
+          },
+          {
+            "agent": "release_publisher",
+            "created_at": 1797341256.7720282,
+            "epoch": 1,
+            "handle_id": "repo_rate_gateway_s1_9a19bb:release_publisher:1",
+            "memfd_ids": [
+              "ctx_642bba030fa10807f58211d759f1fb9356f442011f503c3e5d151772d3bfcf79"
+            ],
+            "revoked": true,
+            "tenant_id": "app_rate_gateway_0e5556"
+          },
+          {
+            "agent": "repo_inspector",
+            "created_at": 1797341256.7538428,
+            "epoch": 1,
+            "handle_id": "repo_rate_gateway_s1_9a19bb:repo_inspector:1",
+            "memfd_ids": [],
+            "revoked": true,
+            "tenant_id": "app_rate_gateway_0e5556"
+          },
+          {
+            "agent": "code_reviewer",
+            "created_at": 1797341257.3794813,
+            "epoch": 1,
+            "handle_id": "repo_rate_gateway_s2_1875d6:code_reviewer:1",
+            "memfd_ids": [
+              "ctx_65120041754e53402a9c387afaa78dc747ed9af3bb33e5fa577d4642c90cefb7",
+              "ctx_ace8a644add50b298f01fdba30ab23ae0396e0aa5e1e6f8a80a2c50ae5cfe5c1",
+              "ctx_a18a3e4dc85f20a3133df5430d3d210c6616c9a49ac71177e44ae20e3bad3b89"
+            ],
+            "revoked": true,
+            "tenant_id": "app_rate_gateway_0e5556"
+          },
+          {
+            "agent": "release_publisher",
+            "created_at": 1797341257.3830543,
+            "epoch": 1,
+            "handle_id": "repo_rate_gateway_s2_1875d6:release_publisher:1",
+            "memfd_ids": [
+              "ctx_758bddb4ed414b758f202ac4b7f6393041e3f9ebba4e37cdc38db828c9bd79fd"
+            ],
+            "revoked": true,
+            "tenant_id": "app_rate_gateway_0e5556"
+          },
+          {
+            "agent": "dynamic_planner",
+            "created_at": 1797341257.36935,
+            "epoch": 1,
+            "handle_id": "shm_b0bf9256d581",
+            "memfd_ids": [
+              "ctx_5622253b7600262a8742e4d8b9a1e0e8bc0d8e74136712304f27d45ad94d0343"
+            ],
+            "revoked": true,
+            "tenant_id": "app_rate_gateway_0e5556"
+          },
+          {
+            "agent": "file_patcher",
+            "created_at": 1797341257.373558,
+            "epoch": 1,
+            "handle_id": "repo_rate_gateway_s2_1875d6:patch_tokens:1",
+            "memfd_ids": [
+              "ctx_f43b9eab746229fb1df46d6bb213087d13357ea0c3d87f345e2c5c6213cc4b32"
+            ],
+            "revoked": true,
+            "tenant_id": "app_rate_gateway_0e5556"
+          },
+          {
+            "agent": "file_patcher",
+            "created_at": 1797341256.7612808,
+            "epoch": 1,
+            "handle_id": "repo_rate_gateway_s1_9a19bb:patch_policy:1",
+            "memfd_ids": [
+              "ctx_1d16ef78d96c7a6d6db9debcd5dbc5bd53314d71202c2d91a9d10ee7bab85eb8"
+            ],
+            "revoked": true,
+            "tenant_id": "app_rate_gateway_0e5556"
+          },
+          {
+            "agent": "dynamic_planner",
+            "created_at": 1797341256.7555342,
+            "epoch": 1,
+            "handle_id": "repo_rate_gateway_s1_9a19bb:dynamic_planner:1",
+            "memfd_ids": [
+              "ctx_5c46f9e16a0cf21c3338e101c205835a2b4bcadf83e0ff3eaa74c74b192fb1d8"
+            ],
+            "revoked": true,
+            "tenant_id": "app_rate_gateway_0e5556"
+          },
+          {
+            "agent": "file_patcher",
+            "created_at": 1797341257.373798,
+            "epoch": 1,
+            "handle_id": "repo_rate_gateway_s2_1875d6:patch_router:1",
+            "memfd_ids": [
+              "ctx_f43b9eab746229fb1df46d6bb213087d13357ea0c3d87f345e2c5c6213cc4b32"
+            ],
+            "revoked": true,
+            "tenant_id": "app_rate_gateway_0e5556"
+          },
+          {
+            "agent": "repo_inspector",
+            "created_at": 1797341257.3724225,
+            "epoch": 1,
+            "handle_id": "repo_rate_gateway_s2_1875d6:repo_inspector:1",
+            "memfd_ids": [],
+            "revoked": true,
+            "tenant_id": "app_rate_gateway_0e5556"
+          },
+          {
+            "agent": "code_reviewer",
+            "created_at": 1797341257.9751997,
+            "epoch": 2,
+            "handle_id": "repo_rate_gateway_s2_b4714b:code_reviewer:1",
+            "memfd_ids": [
+              "ctx_65120041754e53402a9c387afaa78dc747ed9af3bb33e5fa577d4642c90cefb7",
+              "ctx_1325d26b93511c232ba18378fb70ffd71ce3b7a1b63be8b69718015cf2d9599c",
+              "ctx_a18a3e4dc85f20a3133df5430d3d210c6616c9a49ac71177e44ae20e3bad3b89"
+            ],
+            "revoked": true,
+            "tenant_id": "app_rate_gateway_0e5556"
+          },
+          {
+            "agent": "dynamic_planner",
+            "created_at": 1797341256.7507343,
+            "epoch": 1,
+            "handle_id": "shm_1fb094c2d78b",
+            "memfd_ids": [
+              "ctx_c1fabbf69c248b18db817789d3e0b24966397ddcc5209ce532b8e1b75843f625"
+            ],
+            "revoked": true,
+            "tenant_id": "app_rate_gateway_0e5556"
+          },
+          {
+            "agent": "file_patcher",
+            "created_at": 1797341257.9713242,
+            "epoch": 2,
+            "handle_id": "repo_rate_gateway_s2_b4714b:patch_policy:1",
+            "memfd_ids": [
+              "ctx_f43b9eab746229fb1df46d6bb213087d13357ea0c3d87f345e2c5c6213cc4b32"
+            ],
+            "revoked": true,
+            "tenant_id": "app_rate_gateway_0e5556"
+          },
+          {
+            "agent": "dynamic_planner",
+            "created_at": 1797341257.9671907,
+            "epoch": 2,
+            "handle_id": "shm_006f2bb18165",
+            "memfd_ids": [
+              "ctx_561a430688bd3598dc87090a2882af0384a9a86ec2ee964937845914a8baaa07"
+            ],
+            "revoked": true,
+            "tenant_id": "app_rate_gateway_0e5556"
+          }
+        ],
+        "max_epoch": 2,
+        "revoked_capabilities": 19,
+        "tenant_id": "app_rate_gateway_0e5556",
+        "vec_invalidated": 12
+      },
+      "stage3": {
+        "repo": "rate_gateway",
+        "stage": 3,
+        "workflow_id": "repo_rate_gateway_s3_ad6f2b",
+        "tenant_id": "app_rate_gateway_0e5556",
+        "epoch": 3,
+        "min_valid_epoch": 3,
+        "handoff": {
+          "ctx_id": "ctx_658f7762e26bc9e6aa5f8eadde0a02a2943ad05a878ed44b84af8c32120a86d3",
+          "ipc_message_id": "msg_f9e18c8b1bbe",
+          "ipc_refs_received": [
+            "ctx_658f7762e26bc9e6aa5f8eadde0a02a2943ad05a878ed44b84af8c32120a86d3"
+          ],
+          "shared_memfd": true,
+          "lease_id": "shm_aa9238022fba",
+          "budget_view_raw_bytes": 2515,
+          "budget_view_truncated": true
+        },
+        "dynamic_spawn_count": 0,
+        "vec_hits": [],
+        "vec_stats": {
+          "commits": 51,
+          "conflict_rejections": 0,
+          "hits": 9,
+          "misses": 30,
+          "revalidations_failed": 0,
+          "revalidations_passed": 9,
+          "stale_rejections": 15,
+          "stored_entries": 15
+        },
+        "vec_audit_log_count": 29,
+        "retries_used": 0,
+        "tests_passed": true,
+        "test_report": {
+          "success": true,
+          "public": {
+            "suite": "tests/test_public.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 1,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_enterprise_3x_burst (tests.test_public.TestRateGatewayStage2Public.test_enterprise_3x_burst) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "heldout": {
+            "suite": "tests/test_hidden.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 1,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_standard_and_congested_unchanged (tests.test_hidden.TestRateGatewayStage2Hidden.test_standard_and_congested_unchanged) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "sandbox_backend": "aios_worker_sandbox_exec"
+        },
+        "sandbox_backend": "aios_worker_sandbox_exec",
+        "unified_diff": "--- a/src/rate_gateway/policy.py\n+++ b/src/rate_gateway/policy.py\n@@ -2,5 +2,5 @@\n     if base_cap <= 0:\n         raise ValueError(\"invalid base_cap\")\n     if tier == 'enterprise' and not congested:\n-        return base_cap * 2\n+        return base_cap * 3\n     return base_cap\n",
+        "zip_deliverable": {
+          "workflow_id": "repo_rate_gateway_s3_ad6f2b",
+          "repo": "rate_gateway",
+          "zip_path": "/tmp/aios-v3-app-xg5l5qsi/repos/rate_gateway/deliverables/rate_gateway_stage3.zip",
+          "zip_sha256": "bfcea2cd79039f50a81134eba06ad20d9f39231e19a48503c89bf4a90f7c59cb",
+          "zip_bytes": 5810,
+          "source_tree_sha256": "e7d8f4f18fe17785aab9af0cb9bbb973387b212018ed31838d0f0660d6cdd621",
+          "zip_retest_passed": true,
+          "zip_retest": {
+            "success": true,
+            "public": {
+              "suite": "tests/test_public.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 1,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_enterprise_3x_burst (tests.test_public.TestRateGatewayStage2Public.test_enterprise_3x_burst) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "heldout": {
+              "suite": "tests/test_hidden.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 1,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_standard_and_congested_unchanged (tests.test_hidden.TestRateGatewayStage2Hidden.test_standard_and_congested_unchanged) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "sandbox_backend": "aios_worker_sandbox_exec"
+          }
+        },
+        "side_effect_status": "committed",
+        "wall_seconds": 0.567
+      }
+    },
+    "invoice_engine": {
+      "repo": "invoice_engine",
+      "tenant_id": "app_invoice_engine_dab725",
+      "stage1": {
+        "repo": "invoice_engine",
+        "stage": 1,
+        "workflow_id": "repo_invoice_engine_s1_e7286e",
+        "tenant_id": "app_invoice_engine_dab725",
+        "epoch": 1,
+        "min_valid_epoch": 1,
+        "handoff": {
+          "ctx_id": "ctx_5748b195e6a2506fd626f91c4d8b44299815d8a645d57c4c4a363dd51957c60f",
+          "ipc_message_id": "msg_184653d49d2b",
+          "ipc_refs_received": [
+            "ctx_5748b195e6a2506fd626f91c4d8b44299815d8a645d57c4c4a363dd51957c60f"
+          ],
+          "shared_memfd": true,
+          "lease_id": "shm_8edd36d0291e",
+          "budget_view_raw_bytes": 2656,
+          "budget_view_truncated": true
+        },
+        "dynamic_spawn_count": 3,
+        "vec_hits": [],
+        "vec_stats": {
+          "commits": 56,
+          "conflict_rejections": 0,
+          "hits": 9,
+          "misses": 30,
+          "revalidations_failed": 0,
+          "revalidations_passed": 9,
+          "stale_rejections": 15,
+          "stored_entries": 20
+        },
+        "vec_audit_log_count": 5,
+        "retries_used": 0,
+        "tests_passed": true,
+        "test_report": {
+          "success": true,
+          "public": {
+            "suite": "tests/test_public.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 2,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_breakdown (tests.test_public.TestInvoicePublic.test_breakdown) ... ok\ntest_tax_and_discounts (tests.test_public.TestInvoicePublic.test_tax_and_discounts) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "heldout": {
+            "suite": "tests/test_hidden.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 1,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_discount_cap_and_rounding_edge (tests.test_hidden.TestInvoiceHidden.test_discount_cap_and_rounding_edge) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "sandbox_backend": "aios_worker_sandbox_exec"
+        },
+        "sandbox_backend": "aios_worker_sandbox_exec",
+        "unified_diff": "--- a/src/invoice_engine/tax.py\n+++ b/src/invoice_engine/tax.py\n@@ -1,5 +1,4 @@\n def compute_tax_cents(net_cents, rate_bps, tax_exempt=False):\n     if net_cents < 0 or rate_bps < 0 or rate_bps > 10000:\n         raise ValueError(\"invalid tax input\")\n-    # BUG: floors instead of half-up rounding\n-    return (net_cents * rate_bps) // 10000\n+    return (net_cents * rate_bps + 5000) // 10000\n\n--- a/src/invoice_engine/discounts.py\n+++ b/src/invoice_engine/discounts.py\n@@ -1,6 +1,11 @@\n def apply_stacked_discounts(gross_cents, pct_list, max_discount_bps=5000):\n     if gross_cents < 0 or max_discount_bps < 0 or max_discount_bps > 10000:\n         raise ValueError(\"invalid discount input\")\n-    # BUG: sums percentages instead of sequential application and lacks cap\n-    total_pct = sum(pct_list)\n-    return max(0, gross_cents - (gross_cents * total_pct) // 100)\n+    current = gross_cents\n+    for pct in pct_list:\n+        if pct < 0 or pct > 100:\n+            raise ValueError(\"invalid pct\")\n+        current = (current * (100 - pct)) // 100\n+    max_off = (gross_cents * max_discount_bps) // 10000\n+    floor_net = gross_cents - max_off\n+    return max(floor_net, current)\n\n--- a/src/invoice_engine/totals.py\n+++ b/src/invoice_engine/totals.py\n@@ -2,7 +2,12 @@\n from .tax import compute_tax_cents\n \n def invoice_breakdown(gross_cents, pct_list, rate_bps, max_discount_bps=5000):\n-    # BUG: calculates tax on gross_cents instead of net_cents\n     net = apply_stacked_discounts(gross_cents, pct_list, max_discount_bps=max_discount_bps)\n-    tax = compute_tax_cents(gross_cents, rate_bps)\n-    return {'gross_cents': gross_cents, 'discount_cents': gross_cents - net, 'net_cents': net, 'tax_cents': tax, 'total_cents': net + tax}\n+    tax = compute_tax_cents(net, rate_bps)\n+    return {\n+        'gross_cents': gross_cents,\n+        'discount_cents': gross_cents - net,\n+        'net_cents': net,\n+        'tax_cents': tax,\n+        'total_cents': net + tax,\n+    }\n",
+        "zip_deliverable": {
+          "workflow_id": "repo_invoice_engine_s1_e7286e",
+          "repo": "invoice_engine",
+          "zip_path": "/tmp/aios-v3-app-xg5l5qsi/repos/invoice_engine/deliverables/invoice_engine_stage1.zip",
+          "zip_sha256": "636aec4453cf4b677509df51825240b29a124a6cf378659c72ae462ad68ba026",
+          "zip_bytes": 7627,
+          "source_tree_sha256": "ef8652f91ceff5817d74e2eff114f43c973663e3e689836e3b4975a1cf889b8f",
+          "zip_retest_passed": true,
+          "zip_retest": {
+            "success": true,
+            "public": {
+              "suite": "tests/test_public.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 2,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_breakdown (tests.test_public.TestInvoicePublic.test_breakdown) ... ok\ntest_tax_and_discounts (tests.test_public.TestInvoicePublic.test_tax_and_discounts) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "heldout": {
+              "suite": "tests/test_hidden.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 1,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_discount_cap_and_rounding_edge (tests.test_hidden.TestInvoiceHidden.test_discount_cap_and_rounding_edge) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "sandbox_backend": "aios_worker_sandbox_exec"
+          }
+        },
+        "side_effect_status": "committed",
+        "wall_seconds": 0.563
+      },
+      "stage2_prime": {
+        "repo": "invoice_engine",
+        "stage": 2,
+        "workflow_id": "repo_invoice_engine_s2_b3435f",
+        "tenant_id": "app_invoice_engine_dab725",
+        "epoch": 1,
+        "min_valid_epoch": 1,
+        "handoff": {
+          "ctx_id": "ctx_816ddddc16c454d1d79fed7de4ffea4ead092f96abc5e5879d284fe8fc822771",
+          "ipc_message_id": "msg_3d6d34ccc3b4",
+          "ipc_refs_received": [
+            "ctx_816ddddc16c454d1d79fed7de4ffea4ead092f96abc5e5879d284fe8fc822771"
+          ],
+          "shared_memfd": true,
+          "lease_id": "shm_a6bd226d1082",
+          "budget_view_raw_bytes": 2656,
+          "budget_view_truncated": true
+        },
+        "dynamic_spawn_count": 0,
+        "vec_hits": [],
+        "vec_stats": {
+          "commits": 61,
+          "conflict_rejections": 0,
+          "hits": 9,
+          "misses": 36,
+          "revalidations_failed": 0,
+          "revalidations_passed": 9,
+          "stale_rejections": 15,
+          "stored_entries": 25
+        },
+        "vec_audit_log_count": 10,
+        "retries_used": 0,
+        "tests_passed": true,
+        "test_report": {
+          "success": true,
+          "public": {
+            "suite": "tests/test_public.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 2,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_breakdown (tests.test_public.TestInvoicePublic.test_breakdown) ... ok\ntest_tax_and_discounts (tests.test_public.TestInvoicePublic.test_tax_and_discounts) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "heldout": {
+            "suite": "tests/test_hidden.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 1,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_discount_cap_and_rounding_edge (tests.test_hidden.TestInvoiceHidden.test_discount_cap_and_rounding_edge) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "sandbox_backend": "aios_worker_sandbox_exec"
+        },
+        "sandbox_backend": "aios_worker_sandbox_exec",
+        "unified_diff": "--- a/src/invoice_engine/tax.py\n+++ b/src/invoice_engine/tax.py\n@@ -1,5 +1,6 @@\n def compute_tax_cents(net_cents, rate_bps, tax_exempt=False):\n     if net_cents < 0 or rate_bps < 0 or rate_bps > 10000:\n         raise ValueError(\"invalid tax input\")\n-    # BUG: floors instead of half-up rounding\n-    return (net_cents * rate_bps) // 10000\n+    if tax_exempt:\n+        return 0\n+    return (net_cents * rate_bps + 5000) // 10000\n\n--- a/src/invoice_engine/discounts.py\n+++ b/src/invoice_engine/discounts.py\n@@ -1,6 +1,11 @@\n def apply_stacked_discounts(gross_cents, pct_list, max_discount_bps=5000):\n     if gross_cents < 0 or max_discount_bps < 0 or max_discount_bps > 10000:\n         raise ValueError(\"invalid discount input\")\n-    # BUG: sums percentages instead of sequential application and lacks cap\n-    total_pct = sum(pct_list)\n-    return max(0, gross_cents - (gross_cents * total_pct) // 100)\n+    current = gross_cents\n+    for pct in pct_list:\n+        if pct < 0 or pct > 100:\n+            raise ValueError(\"invalid pct\")\n+        current = (current * (100 - pct)) // 100\n+    max_off = (gross_cents * max_discount_bps) // 10000\n+    floor_net = gross_cents - max_off\n+    return max(floor_net, current)\n\n--- a/src/invoice_engine/totals.py\n+++ b/src/invoice_engine/totals.py\n@@ -2,7 +2,12 @@\n from .tax import compute_tax_cents\n \n def invoice_breakdown(gross_cents, pct_list, rate_bps, max_discount_bps=5000):\n-    # BUG: calculates tax on gross_cents instead of net_cents\n     net = apply_stacked_discounts(gross_cents, pct_list, max_discount_bps=max_discount_bps)\n-    tax = compute_tax_cents(gross_cents, rate_bps)\n-    return {'gross_cents': gross_cents, 'discount_cents': gross_cents - net, 'net_cents': net, 'tax_cents': tax, 'total_cents': net + tax}\n+    tax = compute_tax_cents(net, rate_bps)\n+    return {\n+        'gross_cents': gross_cents,\n+        'discount_cents': gross_cents - net,\n+        'net_cents': net,\n+        'tax_cents': tax,\n+        'total_cents': net + tax,\n+    }\n",
+        "zip_deliverable": {
+          "workflow_id": "repo_invoice_engine_s2_b3435f",
+          "repo": "invoice_engine",
+          "zip_path": "/tmp/aios-v3-app-xg5l5qsi/repos/invoice_engine/deliverables/invoice_engine_stage2.zip",
+          "zip_sha256": "6a653097f706284bff71ef42e472c5b3c92095768a6c6b665274e56ea5543908",
+          "zip_bytes": 7701,
+          "source_tree_sha256": "95bd993f7494ef84d90887f02a03c6d90cf16994576a25932a3c63255394c441",
+          "zip_retest_passed": true,
+          "zip_retest": {
+            "success": true,
+            "public": {
+              "suite": "tests/test_public.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 2,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_breakdown (tests.test_public.TestInvoicePublic.test_breakdown) ... ok\ntest_tax_and_discounts (tests.test_public.TestInvoicePublic.test_tax_and_discounts) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "heldout": {
+              "suite": "tests/test_hidden.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 1,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_discount_cap_and_rounding_edge (tests.test_hidden.TestInvoiceHidden.test_discount_cap_and_rounding_edge) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "sandbox_backend": "aios_worker_sandbox_exec"
+          }
+        },
+        "side_effect_status": "committed",
+        "wall_seconds": 0.573
+      },
+      "stage2": {
+        "repo": "invoice_engine",
+        "stage": 2,
+        "workflow_id": "repo_invoice_engine_s2_93dd3c",
+        "tenant_id": "app_invoice_engine_dab725",
+        "epoch": 2,
+        "min_valid_epoch": 1,
+        "handoff": {
+          "ctx_id": "ctx_ee5cbfe9c00d87013ca2b2b32ec90affb731051c1ed0b96285ddb9509d1c2ecc",
+          "ipc_message_id": "msg_8ba13797d939",
+          "ipc_refs_received": [
+            "ctx_ee5cbfe9c00d87013ca2b2b32ec90affb731051c1ed0b96285ddb9509d1c2ecc"
+          ],
+          "shared_memfd": true,
+          "lease_id": "shm_8f9c4cea7c34",
+          "budget_view_raw_bytes": 2236,
+          "budget_view_truncated": true
+        },
+        "dynamic_spawn_count": 0,
+        "vec_hits": [
+          "repo_inspector",
+          "patch_discounts",
+          "patch_totals"
+        ],
+        "vec_stats": {
+          "commits": 63,
+          "conflict_rejections": 0,
+          "hits": 12,
+          "misses": 39,
+          "revalidations_failed": 0,
+          "revalidations_passed": 12,
+          "stale_rejections": 15,
+          "stored_entries": 27
+        },
+        "vec_audit_log_count": 18,
+        "retries_used": 0,
+        "tests_passed": true,
+        "test_report": {
+          "success": true,
+          "public": {
+            "suite": "tests/test_public.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 1,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_tax_exempt_option (tests.test_public.TestInvoiceStage2Public.test_tax_exempt_option) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "heldout": {
+            "suite": "tests/test_hidden.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 1,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_exempt_zero_rate (tests.test_hidden.TestInvoiceStage2Hidden.test_exempt_zero_rate) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "sandbox_backend": "aios_worker_sandbox_exec"
+        },
+        "sandbox_backend": "aios_worker_sandbox_exec",
+        "unified_diff": "--- a/src/invoice_engine/tax.py\n+++ b/src/invoice_engine/tax.py\n@@ -1,4 +1,6 @@\n def compute_tax_cents(net_cents, rate_bps, tax_exempt=False):\n     if net_cents < 0 or rate_bps < 0 or rate_bps > 10000:\n         raise ValueError(\"invalid tax input\")\n+    if tax_exempt:\n+        return 0\n     return (net_cents * rate_bps + 5000) // 10000\n",
+        "zip_deliverable": {
+          "workflow_id": "repo_invoice_engine_s2_93dd3c",
+          "repo": "invoice_engine",
+          "zip_path": "/tmp/aios-v3-app-xg5l5qsi/repos/invoice_engine/deliverables/invoice_engine_stage2.zip",
+          "zip_sha256": "89572d378849e58e83d412cdd5eff1b105c4d4805fbe6ef06df33d218485bcf3",
+          "zip_bytes": 5506,
+          "source_tree_sha256": "95bd993f7494ef84d90887f02a03c6d90cf16994576a25932a3c63255394c441",
+          "zip_retest_passed": true,
+          "zip_retest": {
+            "success": true,
+            "public": {
+              "suite": "tests/test_public.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 1,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_tax_exempt_option (tests.test_public.TestInvoiceStage2Public.test_tax_exempt_option) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "heldout": {
+              "suite": "tests/test_hidden.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 1,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_exempt_zero_rate (tests.test_hidden.TestInvoiceStage2Hidden.test_exempt_zero_rate) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "sandbox_backend": "aios_worker_sandbox_exec"
+          }
+        },
+        "side_effect_status": "committed",
+        "wall_seconds": 0.589
+      },
+      "epoch_revoke": {
+        "context_revoked": 3,
+        "handles": [
+          {
+            "agent": "repo_inspector",
+            "created_at": 1797341259.0542336,
+            "epoch": 1,
+            "handle_id": "repo_invoice_engine_s1_e7286e:repo_inspector:1",
+            "memfd_ids": [],
+            "revoked": true,
+            "tenant_id": "app_invoice_engine_dab725"
+          },
+          {
+            "agent": "file_patcher",
+            "created_at": 1797341259.0624487,
+            "epoch": 1,
+            "handle_id": "repo_invoice_engine_s1_e7286e:patch_totals:1",
+            "memfd_ids": [
+              "ctx_114b59274b7f2321534e5c56423210a435d8b512129c172df3a746b52d72ce7f"
+            ],
+            "revoked": true,
+            "tenant_id": "app_invoice_engine_dab725"
+          },
+          {
+            "agent": "code_reviewer",
+            "created_at": 1797341259.0677407,
+            "epoch": 1,
+            "handle_id": "repo_invoice_engine_s1_e7286e:code_reviewer:1",
+            "memfd_ids": [
+              "ctx_114b59274b7f2321534e5c56423210a435d8b512129c172df3a746b52d72ce7f",
+              "ctx_8cbfda595ad0ea5016e671e627d40a38fd946c5b4772894b7a05763b7a8a3652",
+              "ctx_534e7c0cfc3a5a42a653c584956604d46be6d7d756fa8b0f412b4fa1e3eb3e86",
+              "ctx_1cbc0b40d3034905da02071874b1e16e846c3044daef2a7347f00ea7b77755de"
+            ],
+            "revoked": true,
+            "tenant_id": "app_invoice_engine_dab725"
+          },
+          {
+            "agent": "file_patcher",
+            "created_at": 1797341259.6471841,
+            "epoch": 1,
+            "handle_id": "repo_invoice_engine_s2_b3435f:patch_tax:1",
+            "memfd_ids": [
+              "ctx_b7cf1d69c9e6fd59c8ae1e4ba4fabb20c710d81cdd6280a07918e2f26d6874e6"
+            ],
+            "revoked": true,
+            "tenant_id": "app_invoice_engine_dab725"
+          },
+          {
+            "agent": "file_patcher",
+            "created_at": 1797341259.6472657,
+            "epoch": 1,
+            "handle_id": "repo_invoice_engine_s2_b3435f:patch_discounts:1",
+            "memfd_ids": [
+              "ctx_b7cf1d69c9e6fd59c8ae1e4ba4fabb20c710d81cdd6280a07918e2f26d6874e6"
+            ],
+            "revoked": true,
+            "tenant_id": "app_invoice_engine_dab725"
+          },
+          {
+            "agent": "release_publisher",
+            "created_at": 1797341259.658127,
+            "epoch": 1,
+            "handle_id": "repo_invoice_engine_s2_b3435f:release_publisher:1",
+            "memfd_ids": [
+              "ctx_92e4ac65ba9cb389a5f736a9a06e8b679ba0b7ed53b4a3f769d8914d8751d1c7"
+            ],
+            "revoked": true,
+            "tenant_id": "app_invoice_engine_dab725"
+          },
+          {
+            "agent": "code_reviewer",
+            "created_at": 1797341260.2275262,
+            "epoch": 2,
+            "handle_id": "repo_invoice_engine_s2_93dd3c:code_reviewer:1",
+            "memfd_ids": [
+              "ctx_1184504dc5069b4fbc19a718d2504009756363e18252157e09757ad27eb4c7bd",
+              "ctx_75aab65d002f49e79df8c7a57ca47c445de6af325cd7ac8308fee9fbc9d2998d",
+              "ctx_eb32877df5c08f7fd1b0072f2e55829ea13e315f5b3801dfd333305374cb301e"
+            ],
+            "revoked": true,
+            "tenant_id": "app_invoice_engine_dab725"
+          },
+          {
+            "agent": "file_patcher",
+            "created_at": 1797341259.0619447,
+            "epoch": 1,
+            "handle_id": "repo_invoice_engine_s1_e7286e:patch_discounts:1",
+            "memfd_ids": [
+              "ctx_114b59274b7f2321534e5c56423210a435d8b512129c172df3a746b52d72ce7f"
+            ],
+            "revoked": true,
+            "tenant_id": "app_invoice_engine_dab725"
+          },
+          {
+            "agent": "dynamic_planner",
+            "created_at": 1797341259.0559275,
+            "epoch": 1,
+            "handle_id": "repo_invoice_engine_s1_e7286e:dynamic_planner:1",
+            "memfd_ids": [
+              "ctx_cca0e31b8795646e38f2227bea6821223f178629c51b7238caa85bd1c0d47ec7"
+            ],
+            "revoked": true,
+            "tenant_id": "app_invoice_engine_dab725"
+          },
+          {
+            "agent": "dynamic_planner",
+            "created_at": 1797341259.0510654,
+            "epoch": 1,
+            "handle_id": "shm_8edd36d0291e",
+            "memfd_ids": [
+              "ctx_5748b195e6a2506fd626f91c4d8b44299815d8a645d57c4c4a363dd51957c60f"
+            ],
+            "revoked": true,
+            "tenant_id": "app_invoice_engine_dab725"
+          },
+          {
+            "agent": "file_patcher",
+            "created_at": 1797341260.2225375,
+            "epoch": 2,
+            "handle_id": "repo_invoice_engine_s2_93dd3c:patch_tax:1",
+            "memfd_ids": [
+              "ctx_b7cf1d69c9e6fd59c8ae1e4ba4fabb20c710d81cdd6280a07918e2f26d6874e6"
+            ],
+            "revoked": true,
+            "tenant_id": "app_invoice_engine_dab725"
+          },
+          {
+            "agent": "dynamic_planner",
+            "created_at": 1797341259.6430988,
+            "epoch": 1,
+            "handle_id": "shm_a6bd226d1082",
+            "memfd_ids": [
+              "ctx_816ddddc16c454d1d79fed7de4ffea4ead092f96abc5e5879d284fe8fc822771"
+            ],
+            "revoked": true,
+            "tenant_id": "app_invoice_engine_dab725"
+          },
+          {
+            "agent": "file_patcher",
+            "created_at": 1797341259.0614545,
+            "epoch": 1,
+            "handle_id": "repo_invoice_engine_s1_e7286e:patch_tax:1",
+            "memfd_ids": [
+              "ctx_114b59274b7f2321534e5c56423210a435d8b512129c172df3a746b52d72ce7f"
+            ],
+            "revoked": true,
+            "tenant_id": "app_invoice_engine_dab725"
+          },
+          {
+            "agent": "repo_inspector",
+            "created_at": 1797341259.6461437,
+            "epoch": 1,
+            "handle_id": "repo_invoice_engine_s2_b3435f:repo_inspector:1",
+            "memfd_ids": [],
+            "revoked": true,
+            "tenant_id": "app_invoice_engine_dab725"
+          },
+          {
+            "agent": "release_publisher",
+            "created_at": 1797341259.0704665,
+            "epoch": 1,
+            "handle_id": "repo_invoice_engine_s1_e7286e:release_publisher:1",
+            "memfd_ids": [
+              "ctx_30b753a04e29438f7326c79ac3b6191ba1361f1b21628b3136b1e1c9c89e6114"
+            ],
+            "revoked": true,
+            "tenant_id": "app_invoice_engine_dab725"
+          },
+          {
+            "agent": "file_patcher",
+            "created_at": 1797341259.6473486,
+            "epoch": 1,
+            "handle_id": "repo_invoice_engine_s2_b3435f:patch_totals:1",
+            "memfd_ids": [
+              "ctx_b7cf1d69c9e6fd59c8ae1e4ba4fabb20c710d81cdd6280a07918e2f26d6874e6"
+            ],
+            "revoked": true,
+            "tenant_id": "app_invoice_engine_dab725"
+          },
+          {
+            "agent": "dynamic_planner",
+            "created_at": 1797341260.217268,
+            "epoch": 2,
+            "handle_id": "shm_8f9c4cea7c34",
+            "memfd_ids": [
+              "ctx_ee5cbfe9c00d87013ca2b2b32ec90affb731051c1ed0b96285ddb9509d1c2ecc"
+            ],
+            "revoked": true,
+            "tenant_id": "app_invoice_engine_dab725"
+          },
+          {
+            "agent": "code_reviewer",
+            "created_at": 1797341259.6539626,
+            "epoch": 1,
+            "handle_id": "repo_invoice_engine_s2_b3435f:code_reviewer:1",
+            "memfd_ids": [
+              "ctx_e34d379022610153185dd8ac135e8e0559fa7e5db05849ca3211749ed06bb927",
+              "ctx_75aab65d002f49e79df8c7a57ca47c445de6af325cd7ac8308fee9fbc9d2998d",
+              "ctx_eb32877df5c08f7fd1b0072f2e55829ea13e315f5b3801dfd333305374cb301e"
+            ],
+            "revoked": true,
+            "tenant_id": "app_invoice_engine_dab725"
+          },
+          {
+            "agent": "release_publisher",
+            "created_at": 1797341260.2318451,
+            "epoch": 2,
+            "handle_id": "repo_invoice_engine_s2_93dd3c:release_publisher:1",
+            "memfd_ids": [
+              "ctx_cdba8e71d7acaeded214a2c99722b120c0e392fcaea9bd285725462210abbeb2"
+            ],
+            "revoked": true,
+            "tenant_id": "app_invoice_engine_dab725"
+          }
+        ],
+        "max_epoch": 2,
+        "revoked_capabilities": 19,
+        "tenant_id": "app_invoice_engine_dab725",
+        "vec_invalidated": 12
+      },
+      "stage3": {
+        "repo": "invoice_engine",
+        "stage": 3,
+        "workflow_id": "repo_invoice_engine_s3_77f278",
+        "tenant_id": "app_invoice_engine_dab725",
+        "epoch": 3,
+        "min_valid_epoch": 3,
+        "handoff": {
+          "ctx_id": "ctx_defca730d574e9d2064228d959e0cd9ef3313be594458578ee3970acf1e8cb47",
+          "ipc_message_id": "msg_c3e7756dc3ca",
+          "ipc_refs_received": [
+            "ctx_defca730d574e9d2064228d959e0cd9ef3313be594458578ee3970acf1e8cb47"
+          ],
+          "shared_memfd": true,
+          "lease_id": "shm_d450cb73cfe3",
+          "budget_view_raw_bytes": 2236,
+          "budget_view_truncated": true
+        },
+        "dynamic_spawn_count": 0,
+        "vec_hits": [],
+        "vec_stats": {
+          "commits": 68,
+          "conflict_rejections": 0,
+          "hits": 12,
+          "misses": 40,
+          "revalidations_failed": 0,
+          "revalidations_passed": 12,
+          "stale_rejections": 20,
+          "stored_entries": 20
+        },
+        "vec_audit_log_count": 29,
+        "retries_used": 0,
+        "tests_passed": true,
+        "test_report": {
+          "success": true,
+          "public": {
+            "suite": "tests/test_public.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 1,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_tax_exempt_option (tests.test_public.TestInvoiceStage2Public.test_tax_exempt_option) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "heldout": {
+            "suite": "tests/test_hidden.py",
+            "success": true,
+            "returncode": 0,
+            "tests_run": 1,
+            "sandbox_backend": "aios_worker_sandbox_exec",
+            "output_tail": "test_exempt_zero_rate (tests.test_hidden.TestInvoiceStage2Hidden.test_exempt_zero_rate) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+            "timed_out": false
+          },
+          "sandbox_backend": "aios_worker_sandbox_exec"
+        },
+        "sandbox_backend": "aios_worker_sandbox_exec",
+        "unified_diff": "--- a/src/invoice_engine/tax.py\n+++ b/src/invoice_engine/tax.py\n@@ -1,4 +1,6 @@\n def compute_tax_cents(net_cents, rate_bps, tax_exempt=False):\n     if net_cents < 0 or rate_bps < 0 or rate_bps > 10000:\n         raise ValueError(\"invalid tax input\")\n+    if tax_exempt:\n+        return 0\n     return (net_cents * rate_bps + 5000) // 10000\n",
+        "zip_deliverable": {
+          "workflow_id": "repo_invoice_engine_s3_77f278",
+          "repo": "invoice_engine",
+          "zip_path": "/tmp/aios-v3-app-xg5l5qsi/repos/invoice_engine/deliverables/invoice_engine_stage3.zip",
+          "zip_sha256": "89572d378849e58e83d412cdd5eff1b105c4d4805fbe6ef06df33d218485bcf3",
+          "zip_bytes": 5506,
+          "source_tree_sha256": "95bd993f7494ef84d90887f02a03c6d90cf16994576a25932a3c63255394c441",
+          "zip_retest_passed": true,
+          "zip_retest": {
+            "success": true,
+            "public": {
+              "suite": "tests/test_public.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 1,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_tax_exempt_option (tests.test_public.TestInvoiceStage2Public.test_tax_exempt_option) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "heldout": {
+              "suite": "tests/test_hidden.py",
+              "success": true,
+              "returncode": 0,
+              "tests_run": 1,
+              "sandbox_backend": "aios_worker_sandbox_exec",
+              "output_tail": "test_exempt_zero_rate (tests.test_hidden.TestInvoiceStage2Hidden.test_exempt_zero_rate) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK",
+              "timed_out": false
+            },
+            "sandbox_backend": "aios_worker_sandbox_exec"
+          }
+        },
+        "side_effect_status": "committed",
+        "wall_seconds": 0.612
+      }
+    }
+  },
+  "constrained_batch": {
+    "joint2": {
+      "admitted_count": 4,
+      "on_time_count": 4,
+      "late_count": 0,
+      "rejected_budget_count": 1,
+      "rejected_deadline_count": 0,
+      "deferred_events_count": 6,
+      "jain_fairness": 0.8
+    },
+    "fifo": {
+      "admitted_count": 4,
+      "on_time_count": 1,
+      "late_count": 3,
+      "rejected_budget_count": 1,
+      "rejected_deadline_count": 0,
+      "deferred_events_count": 4,
+      "jain_fairness": 0.2
+    }
+  },
+  "receipts_count": 68,
+  "total_tokens": 36572
+}

@@ -126,3 +126,12 @@
   - `host2_repro`：按时 **`+85.16%`**（`337` vs `182`），成本 **`−74.51%`**。
 - **Suite 4A（Tier 3：同信息 8 策略合成模型）**：两轮 NN 与 `host2_repro` 中 `joint2` 均以 **`220 / 576`** 位居第 1（vs FIFO **`+20.88%`**、vs EDF **`+10.00%`**、迟到 **`−75.00%`**、Jain **`0.9352`**、`zero_long_batches = 0`）。
 - **自动化原始流水审计诚实留痕**：`host2_repro` 全绿通过（[audit_report_host2.json](data/v2_formal/audit_report_host2.json)，`"passed": true`）；NN `repeat1` 全部 6 套件 0 失败；`repeat2/suite1a` 仅保留 1 项遥测计数复位告警（`vieg_first` 下中场 IPC WAL 重启 `aiosd` 重置了内存中的 `vec_revalidations_passed`，致重算仅读到重启后下半程 `1,172` 次，而实际 `1,179 + 1,172 = 2,351`、`revalidations_failed = 0`、`stale_or_duplicate = 0`，见 [audit_report_v2.json](data/v2_formal/audit_report_v2.json)）。
+
+## 6　V3.0 能力补齐与 NN 控制环境整体验证（`v3.0-prereg`）
+
+在先于实验冻结提交的 `v3.0-prereg`（`952194a0`，[preregistration_v3.json](data/v3_formal/preregistration_v3.json)）下，于 NN（`openEuler 24.03 LTS`，`CPUQuota=200% MemoryMax=1G`，冻结二进制 [v3-final-build/SHA256SUMS](data/v3_formal/v3-final-build/SHA256SUMS)）完成除实时 `step-5` 密钥调用外的全部端到端 OS 与运行时实测，结果通过 [`tools/verify_v3_evidence.py`](../tools/verify_v3_evidence.py) 原始流水重算校验（[audit_report_v3_controlled.json](data/v3_formal/audit_report_v3_controlled.json)，`"passed": true`，证据级别明确标为 `tier2_controlled_mock_llm_real_os_nn_openeuler`）：
+
+- **4 类真实多文件仓库 × 3 阶段全通过**（`order_service`、`inventory_ledger`、`rate_gateway`、`invoice_engine`，`aios-worker --sandbox-exec` 启用 openEuler `zip_namespace::restrict` 沙箱执行 `unittest` 并独立解包复验 ZIP）：Stage 1 运行时 LLM 动态 DAG 生成 `3 × 4 = 12` 个补丁节点、主流程 `aios-ipc` `refs` 传递密封 `memfd` 句柄；Stage 2 需求局部变更仅重算受影响模块（未改动模块每仓命中 `3` 个节点并持久化 `revalidation_passed`）；Stage 3 `/api/v2/tenants/revoke-epoch` 后产生真实 `stale_rejections > 0`（每仓 `4` 次共 `16` 次 `stale_rejected` 事件写入 `vec_audit_events.jsonl`）且无重复 `SideEffectLedger` 提交。
+- **真实并发受限批量准入（`/api/v2/workflows/admit-batch`）**：`5` 个多文件工作流在 `cpu_milli=1000, memory_mib=512, calls=14` 硬约束下并发运行，`joint2` 按时交付 **`4 / 4`**（Jain **`0.8`**、`1` 个超预算拒绝、排队/推迟 `6` 轮），同条件下 `fifo` 仅 **`1 / 4`** 按时（Jain **`0.2`**）。
+- **在线自治恢复、默认沙箱阻断与动态撤权探针（NN openEuler 实测）**：真实 `aiosd` `SIGKILL` 后经 `pidfd` `AttachRunning` 自治接纳 `.result.json` 到 `succeeded`（`attempts = 1`，`SideEffectLedger` 状态 `committed`，零人工介入）；`aios-worker --sandbox-exec` 默认阻断工作区外读写与 TCP 出网并放行工作区内正常测试；`/api/v2/context/revoke-lease` 回收 ACL 并立即 `SIGKILL`+回收绑定读者进程。
+- **待补充项（外部 API 密钥阻塞）**：NN Step 账号余额尚余 `4,057.97 CNY`，但 `/v1/chat/completions` 返回 `HTTP 403 ("API Key is disabled")`，导致实时 `step-5` 版 `nn_v3`（含持久 VEC 的 `suite1a`/`suite1b`）暂无法运行；密钥重新启用后可直接运行 `tools/live/run_v3_nn_campaign.py` 与 `tools/live/vieg_campaign_v2.py` 补齐。

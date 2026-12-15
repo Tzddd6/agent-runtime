@@ -1,0 +1,31 @@
+{
+  "autonomous_orphan_takeover": {
+    "saw_running_before_sigkill": true,
+    "succeeded": true,
+    "attempts": 1,
+    "autonomous_takeover": true,
+    "side_effect_committed": true,
+    "reconcile_decisions": [
+      [
+        "work",
+        {
+          "decision": "attach_running",
+          "pid": 3767469
+        }
+      ]
+    ]
+  },
+  "default_sandbox_probes": {
+    "worker_binary": "/var/tmp/nn-bcae/v3-final-build/aios-worker",
+    "read_outside_blocked": true,
+    "write_outside_blocked": true,
+    "tcp_connect_blocked": true,
+    "legitimate_workspace_allowed": true
+  },
+  "active_lease_revocation": {
+    "revoked": true,
+    "acl_revoked": true,
+    "pid_terminated": true,
+    "pid_gone_after_revoke": true
+  }
+}
