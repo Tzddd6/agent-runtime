@@ -8,3 +8,4 @@ rust/crates/*/target/
 **/__pycache__/
 *.pyc
 *.pyo
+captured-benchmark-prompts.json
