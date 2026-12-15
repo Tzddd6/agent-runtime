@@ -417,7 +417,7 @@ def build_suite1a_dag(task, stage: int, model: str, cacheable: bool, arm: str):
             "synthesizer",
             ["branch_a_audit", "compliance_review", "branch_b_audit", "branch_c_audit"],
             model,
-            "Combine branch verdicts into final verdict. Reply ONLY one word: SHIP (if ALL branches ok=true) or HOLD.",
+            "Combine verified branch verdicts into final verdict. Each branch passes if its audit shows ok=true or its verifier shows PASS_A/PASS_B/PASS_C (and fails on ok=false or HOLD_A/HOLD_B/HOLD_C). Reply ONLY one word: SHIP (if ALL three branches A, B, C pass) or HOLD.",
             "Decide final verdict from verified branches:\n{{UPSTREAM_CONTEXT}}",
             cacheable=cacheable,
             inject_up=True,
