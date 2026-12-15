@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -53,7 +53,31 @@ pub struct LeaseBinder {
     base_lease: LeaseRecord,
 }
 
+/// Returns the canonical durable result receipt path for a lease ID under `checkpoint_dir`.
+pub fn lease_result_path(checkpoint_dir: &Path, lease_id: &str) -> PathBuf {
+    let sanitized: String = lease_id
+        .chars()
+        .map(|c| match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' | '.' => c,
+            _ => '_',
+        })
+        .collect();
+    checkpoint_dir
+        .join("lease_results")
+        .join(format!("{sanitized}.result.json"))
+}
+
 impl LeaseBinder {
+    pub fn lease_id(&self) -> &str {
+        &self.base_lease.lease_id
+    }
+
+    pub fn result_path(&self) -> Option<PathBuf> {
+        self.checkpoint_store
+            .checkpoint_dir()
+            .map(|dir| lease_result_path(dir, &self.base_lease.lease_id))
+    }
+
     pub fn record_live(&self, pid: u32, cgroup_path: Option<String>) -> Result<(), String> {
         let mut live = self.base_lease.clone();
         live.worker_pid = Some(pid);
@@ -892,22 +916,65 @@ impl NativeWorkflowEngine {
                             }
                         }
                     }
+                    if adopted_result.is_none() {
+                        adopted_result = self.adopt_durable_lease_result(
+                            &lease,
+                            dag.get(&task_id).map(|n| &n.spec),
+                        );
+                    }
                     if let Some(res) = adopted_result.clone() {
-                        (TaskState::Succeeded, Some(res), json!({"adopted": true}))
+                        (
+                            TaskState::Succeeded,
+                            Some(res),
+                            json!({"adopted": true, "autonomous": true}),
+                        )
                     } else {
                         (TaskState::Waiting, None, json!({}))
                     }
                 }
-                ReconcileDecision::FailTerminal { reason, class } => (
-                    TaskState::Failed,
-                    Some(json!({"error": reason, "failure_class": class})),
-                    json!({}),
-                ),
-                ReconcileDecision::RequireManual { reason } => (
-                    TaskState::ManualReview,
-                    Some(json!({"error": reason, "manual_review": true})),
-                    json!({"reconcile_require_manual": true}),
-                ),
+                ReconcileDecision::FailTerminal { reason, class } => {
+                    if let Some(res) = self.adopt_durable_lease_result(
+                        &lease,
+                        dag.get(&task_id).map(|n| &n.spec),
+                    ) {
+                        (
+                            TaskState::Succeeded,
+                            Some(res),
+                            json!({"adopted": true, "autonomous": true}),
+                        )
+                    } else {
+                        (
+                            TaskState::Failed,
+                            Some(json!({"error": reason, "failure_class": class})),
+                            json!({}),
+                        )
+                    }
+                }
+                ReconcileDecision::RequireManual { reason } => {
+                    // If the lease was confirmed dead after crash (`uncertain after crash`)
+                    // yet wrote a verified durable output receipt, adopt it autonomously.
+                    let gone_with_receipt = reason.contains("uncertain after crash")
+                        .then(|| {
+                            self.adopt_durable_lease_result(
+                                &lease,
+                                dag.get(&task_id).map(|n| &n.spec),
+                            )
+                        })
+                        .flatten();
+                    if let Some(res) = gone_with_receipt {
+                        (
+                            TaskState::Succeeded,
+                            Some(res),
+                            json!({"adopted": true, "autonomous": true}),
+                        )
+                    } else {
+                        (
+                            TaskState::ManualReview,
+                            Some(json!({"error": reason, "manual_review": true})),
+                            json!({"reconcile_require_manual": true}),
+                        )
+                    }
+                }
                 ReconcileDecision::AttachRunning { pid } => {
                     let pid_val = *pid;
                     let cg_path = lease.cgroup_path.clone();
@@ -930,11 +997,12 @@ impl NativeWorkflowEngine {
                                     "attach_running_adopted": true,
                                     "pid": pid_val,
                                     "receipt_digest": rec.receipt_digest,
+                                    "autonomous": true,
                                 });
                                 (
                                     TaskState::Succeeded,
                                     Some(res),
-                                    json!({"reconcile_attach_running": true, "pid": pid_val, "adopted": true}),
+                                    json!({"reconcile_attach_running": true, "pid": pid_val, "adopted": true, "autonomous": true}),
                                 )
                             } else if oom_killed {
                                 (
@@ -942,13 +1010,22 @@ impl NativeWorkflowEngine {
                                     Some(json!({"error": "attached worker OOM killed", "failure_class": FailureClass::OomKilled})),
                                     json!({"reconcile_attach_running": true, "pid": pid_val, "oom_killed": true}),
                                 )
+                            } else if let Some(adopted) = self.adopt_durable_lease_result(
+                                &lease,
+                                dag.get(&task_id).map(|n| &n.spec),
+                            ) {
+                                (
+                                    TaskState::Succeeded,
+                                    Some(adopted),
+                                    json!({"reconcile_attach_running": true, "pid": pid_val, "adopted": true, "autonomous": true}),
+                                )
                             } else if let Some(se_key) = lease.side_effect_key.as_deref() {
                                 if let Some(ledger) = self.side_effect_ledger.as_ref() {
                                     let _ = ledger.mark_uncertain(se_key);
                                 }
                                 (
                                     TaskState::ManualReview,
-                                    Some(json!({"error": "attached worker exited without side-effect commit", "manual_review": true})),
+                                    Some(json!({"error": "attached worker exited without side-effect commit or durable receipt", "manual_review": true})),
                                     json!({"reconcile_attach_running": true, "reconcile_require_manual": true, "pid": pid_val}),
                                 )
                             } else if lease.idempotent || replayable_tasks.contains(&task_id) {
@@ -1016,6 +1093,66 @@ impl NativeWorkflowEngine {
             }
         }
         Ok(report_decisions)
+    }
+
+    fn adopt_durable_lease_result(
+        &self,
+        lease: &LeaseRecord,
+        node_spec: Option<&DagNodeSpec>,
+    ) -> Option<Value> {
+        let dir = self.checkpoint_store.checkpoint_dir()?;
+        let path = lease_result_path(dir, &lease.lease_id);
+        let raw = std::fs::read_to_string(&path).ok()?;
+        let val: Value = serde_json::from_str(&raw).ok()?;
+        if val.is_null() {
+            return None;
+        }
+        if let Some(spec) = node_spec {
+            if validate_contract(&val, spec.contract.as_ref()).is_err() {
+                return None;
+            }
+            if let Some(verifier) = self.verifier.as_ref() {
+                if verifier.verify(spec, &val).is_err() {
+                    return None;
+                }
+            }
+        }
+        if let (Some(ledger), Some(se_key)) = (
+            self.side_effect_ledger.as_ref(),
+            lease.side_effect_key.as_deref(),
+        ) {
+            let digest = canonical_value_digest(&val);
+            match ledger.get(se_key).ok().flatten() {
+                Some(rec) if rec.status == SideEffectStatus::Committed => {}
+                Some(_) => {
+                    ledger.commit(se_key, &digest).ok()?;
+                }
+                None => {
+                    if ledger
+                        .prepare(
+                            se_key,
+                            &lease.tenant_id,
+                            &lease.workflow_id,
+                            &lease.task_id,
+                            lease.epoch,
+                            "autonomous_orphan_adopt",
+                        )
+                        .is_err()
+                    {
+                        return None;
+                    }
+                    ledger.commit(se_key, &digest).ok()?;
+                }
+            }
+        }
+        let mut adopted = val;
+        if let Some(obj) = adopted.as_object_mut() {
+            obj.entry("adopted_from_lease".to_owned())
+                .or_insert_with(|| json!(lease.lease_id));
+            obj.entry("autonomous_takeover".to_owned())
+                .or_insert_with(|| json!(true));
+        }
+        Some(adopted)
     }
 
     fn compute_node_execution_key(
@@ -2233,8 +2370,16 @@ fn extract_spawn_list(
 ) -> Result<Vec<DagNodeSpec>, String> {
     if let Some(spawn_val) = output_value.get("spawn_tasks") {
         if let Some(arr) = spawn_val.as_array() {
-            let parsed: Vec<DagNodeSpec> = serde_json::from_value(Value::Array(arr.clone()))
+            let mut parsed: Vec<DagNodeSpec> = serde_json::from_value(Value::Array(arr.clone()))
                 .map_err(|e| format!("Invalid dynamic spawn_tasks payload: {e}"))?;
+            for child in &mut parsed {
+                if child.tenant_id.is_none() {
+                    child.tenant_id.clone_from(&spec.tenant_id);
+                }
+                if child.epoch.is_none() {
+                    child.epoch = spec.epoch;
+                }
+            }
             return Ok(parsed);
         }
     }
@@ -2393,5 +2538,104 @@ impl Drop for ActiveWorkflowGuard {
             self.graph_store.mark_interrupted(&self.workflow_id);
         }
         self.graph_store.finish_active(&self.workflow_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn autonomous_takeover_adopts_durable_lease_result_without_manual_or_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let cp_dir = dir.path().join("checkpoints");
+        let ledger = Arc::new(
+            SideEffectLedger::open(&dir.path().join("side_effects.sqlite3")).unwrap(),
+        );
+        let budgets = DRFAdmissionController::default();
+        let engine = NativeWorkflowEngine::new(
+            budgets,
+            Arc::new(AtomicBool::new(true)),
+            Some(cp_dir.clone()),
+        )
+        .unwrap()
+        .with_side_effect_ledger(Arc::clone(&ledger));
+
+        let wf_id = "wf_auto_takeover_1";
+        let se_key = "se_auto_publish_1";
+        ledger
+            .prepare(se_key, "t_auto", wf_id, "publish", 1, "subprocess")
+            .unwrap();
+
+        let lease_id = format!("{wf_id}:publish:1");
+        let result_path = lease_result_path(&cp_dir, &lease_id);
+        std::fs::create_dir_all(result_path.parent().unwrap()).unwrap();
+        let tmp_path = result_path.with_extension("json.tmp");
+        std::fs::write(
+            &tmp_path,
+            json!({"artifact": "pkg.zip", "sha256": "abc123", "ok": true}).to_string(),
+        )
+        .unwrap();
+        std::fs::rename(&tmp_path, &result_path).unwrap();
+
+        let tasks: Vec<DagNodeSpec> = serde_json::from_value(json!([
+            {
+                "id": "publish",
+                "agent": "publisher",
+                "side_effect_key": se_key,
+                "idempotent": false
+            }
+        ]))
+        .unwrap();
+        let plan_sig = compute_plan_signature(&tasks).unwrap();
+        let mut snap = crate::checkpoint::CheckpointSnapshot::new(wf_id, Some(plan_sig));
+        snap.states.insert("publish".to_owned(), "running".to_owned());
+        snap.attempts.insert("publish".to_owned(), 1);
+        snap.leases.insert(
+            "publish".to_owned(),
+            LeaseRecord {
+                lease_id,
+                workflow_id: wf_id.to_owned(),
+                task_id: "publish".to_owned(),
+                agent: "publisher".to_owned(),
+                attempt: 1,
+                worker_pid: Some(999_999),
+                cgroup_path: None,
+                started_at: 1.0,
+                ttl_secs: 60.0,
+                idempotent: false,
+                tenant_id: "t_auto".to_owned(),
+                epoch: 1,
+                side_effect_key: Some(se_key.to_owned()),
+                capability_id: None,
+            },
+        );
+        engine.checkpoint_store().save_full_snapshot(&snap).unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let report = rt
+            .block_on(engine.run_workflow(
+                wf_id,
+                tasks,
+                WorkflowRunOptions {
+                    resume: true,
+                    reconcile_live: true,
+                    tenant_id: "t_auto".to_owned(),
+                    epoch: 1,
+                    ..Default::default()
+                },
+                Arc::new(|_, _, _| -> TaskFuture {
+                    Box::pin(async { Err("must not replay after autonomous takeover".to_owned()) })
+                }),
+            ))
+            .unwrap();
+
+        assert_eq!(report.states["publish"], "succeeded");
+        assert_eq!(report.attempts["publish"], 1);
+        assert_eq!(report.results["publish"]["artifact"], "pkg.zip");
+        assert_eq!(report.results["publish"]["autonomous_takeover"], true);
+        let se = ledger.get(se_key).unwrap().unwrap();
+        assert_eq!(se.status, SideEffectStatus::Committed);
     }
 }

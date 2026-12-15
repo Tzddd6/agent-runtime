@@ -63,6 +63,7 @@ def _apply_sandbox_rlimits():
             (resource.RLIMIT_CPU, 20, 25),
             (resource.RLIMIT_FSIZE, 8 * 1024 * 1024, 8 * 1024 * 1024),
             (resource.RLIMIT_NOFILE, 64, 64),
+            (resource.RLIMIT_CORE, 0, 0),
         ):
             try:
                 cur_s, cur_h = resource.getrlimit(kind)
@@ -72,6 +73,19 @@ def _apply_sandbox_rlimits():
                 pass
     except Exception:
         pass
+
+
+def _enforce_default_network_block(operation):
+    if operation == 'web.fetch':
+        return
+    import socket
+
+    def _blocked_socket(*_args, **_kwargs):
+        raise PermissionError('Network access blocked by AIOS default code-execution sandbox')
+
+    socket.socket = _blocked_socket
+    if hasattr(socket, 'create_connection'):
+        socket.create_connection = _blocked_socket
 
 
 def main():
@@ -88,6 +102,7 @@ def main():
     finally:
         source.unlink(missing_ok=True)
     try:
+        _enforce_default_network_block(payload['operation'])
         result = execute(payload['operation'], payload['parameters'])
         response = {'task_id': payload['id'], 'result': result}
         Path(sys.argv[1]).write_text(json.dumps(response, ensure_ascii=False), encoding='utf-8')

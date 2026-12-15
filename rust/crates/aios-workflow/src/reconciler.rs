@@ -113,14 +113,53 @@ enum Observation {
     Unknown,
 }
 
+fn sanitized_lease_marker(lease_id: &str) -> String {
+    lease_id
+        .chars()
+        .map(|c| match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' | '.' => c,
+            _ => '_',
+        })
+        .collect()
+}
+
+fn proc_matches_lease(pid: u32, lease: &LeaseRecord) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+            return false;
+        };
+        let text = String::from_utf8_lossy(&raw);
+        let marker = sanitized_lease_marker(&lease.lease_id);
+        text.contains("aios-lease-worker") && text.contains(&marker)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pid, lease);
+        false
+    }
+}
+
 fn observe(lease: &LeaseRecord) -> io::Result<Observation> {
-    let Some(group) = lease.cgroup_path.as_deref() else {
+    let Some(group_raw) = lease.cgroup_path.as_deref() else {
         return match lease.worker_pid {
             Some(pid) if proc_exists(pid)? => Ok(Observation::Unknown),
             _ => Ok(Observation::Gone),
         };
     };
-    let group = Path::new(group);
+    if group_raw.starts_with("process_group://") {
+        return match lease.worker_pid {
+            Some(pid) if proc_exists(pid)? => {
+                if proc_matches_lease(pid, lease) {
+                    Ok(Observation::Live(pid))
+                } else {
+                    Ok(Observation::Unknown)
+                }
+            }
+            _ => Ok(Observation::Gone),
+        };
+    }
+    let group = Path::new(group_raw);
     if !group.starts_with("/sys/fs/cgroup")
         || group == Path::new("/sys/fs/cgroup")
         || group.components().any(|part| part == Component::ParentDir)

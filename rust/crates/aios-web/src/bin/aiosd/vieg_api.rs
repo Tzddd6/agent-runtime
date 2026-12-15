@@ -5,6 +5,8 @@
 use aios_cgroup::{AttemptGroup, CgroupManager, SpawnSpec};
 use aios_ipc::{Envelope, Mailboxes, Message};
 use aios_proto::{sha256_hex, BudgetView, CapabilityHandle, ResourceLimits};
+use aios_scheduler::balanced::Feedback;
+use aios_scheduler::dispatch::{choose_same_info, Job as SchedulerJob, Resources as SchedResources, Usage as SchedUsage};
 use aios_scheduler::resource::ResourceVector;
 use aios_storage::context_store::{ContextStore, Error as StorageError};
 use aios_storage::side_effect_ledger::SideEffectLedger;
@@ -18,14 +20,22 @@ use aios_workflow::engine::{
 };
 use bytes::Bytes;
 use parking_lot::Mutex;
+use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
+
+fn now_unix_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
 
 fn validate_identifier(label: &str, value: &str) -> Result<(), Reply> {
     let bytes = value.as_bytes();
@@ -173,16 +183,30 @@ impl NodeVerifier for ViegVerifier {
 
 struct ViegRevokeHook {
     mailboxes: Arc<Mailboxes>,
-    active_pids: Mutex<HashSet<u32>>,
+    active_pids: Mutex<HashMap<u32, Option<String>>>,
+    terminated_pids: Mutex<Vec<u32>>,
 }
 
 impl ViegRevokeHook {
     fn track_pid(&self, pid: u32) {
-        self.active_pids.lock().insert(pid);
+        self.active_pids.lock().entry(pid).or_insert(None);
+    }
+
+    fn track_pid_cgroup(&self, pid: u32, cgroup_path: Option<String>) {
+        self.active_pids.lock().insert(pid, cgroup_path);
     }
 
     fn untrack_pid(&self, pid: u32) {
         self.active_pids.lock().remove(&pid);
+    }
+
+    fn take_terminated(&self, since_len: usize) -> Vec<u32> {
+        let guard = self.terminated_pids.lock();
+        guard.iter().skip(since_len).copied().collect()
+    }
+
+    fn terminated_len(&self) -> usize {
+        self.terminated_pids.lock().len()
     }
 }
 
@@ -193,8 +217,17 @@ impl CapabilityRevokeHook for ViegRevokeHook {
                 .revoke_scoped(&handle.tenant_id, &handle.agent);
         }
         if let Some(pid) = handle.pid {
-            if self.active_pids.lock().remove(&pid) {
+            let entry = self.active_pids.lock().remove(&pid);
+            if entry.is_some() {
+                if let Some(Some(cg)) = entry {
+                    let kill_file = Path::new(&cg).join("cgroup.kill");
+                    if kill_file.exists() {
+                        let _ = std::fs::write(kill_file, "1");
+                    }
+                }
                 let _ = aios_cgroup::kill_pid(pid);
+                let _ = aios_cgroup::wait_pid(pid, Some(Duration::from_millis(500)));
+                self.terminated_pids.lock().push(pid);
             }
         }
         Ok(())
@@ -213,6 +246,8 @@ pub struct ViegRuntime {
     capability_registry: CapabilityRegistry,
     revoke_hook: Arc<ViegRevokeHook>,
     engine: NativeWorkflowEngine,
+    budget_conn: Mutex<Connection>,
+    shared_lease_contexts: Mutex<HashMap<String, (String, String, String)>>,
     data_dir: PathBuf,
 }
 
@@ -240,7 +275,8 @@ impl ViegRuntime {
         let mailboxes = Arc::new(Mailboxes::open_durable(root.join("ipc.wal.jsonl"), true)?);
         let revoke_hook = Arc::new(ViegRevokeHook {
             mailboxes: Arc::clone(&mailboxes),
-            active_pids: Mutex::new(HashSet::new()),
+            active_pids: Mutex::new(HashMap::new()),
+            terminated_pids: Mutex::new(Vec::new()),
         });
         let capability_registry =
             CapabilityRegistry::new().with_hook(Arc::clone(&revoke_hook) as Arc<dyn CapabilityRevokeHook>);
@@ -258,6 +294,55 @@ impl ViegRuntime {
         .with_capability_registry(capability_registry.clone())
         .with_verifier(Arc::new(ViegVerifier));
 
+        let budget_conn = Connection::open(root.join("tenant_budgets.sqlite3"))?;
+        budget_conn.busy_timeout(Duration::from_secs(5))?;
+        budget_conn.pragma_update(None, "journal_mode", "WAL")?;
+        budget_conn.pragma_update(None, "synchronous", "FULL")?;
+        budget_conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS tenant_budgets (
+                tenant_id TEXT PRIMARY KEY,
+                max_calls INTEGER NOT NULL,
+                max_tokens INTEGER NOT NULL,
+                cpu_milli INTEGER,
+                memory_bytes INTEGER,
+                pids INTEGER,
+                updated_at REAL NOT NULL
+            );",
+        )?;
+        {
+            let mut stmt = budget_conn.prepare(
+                "SELECT tenant_id, max_calls, max_tokens, cpu_milli, memory_bytes, pids
+                 FROM tenant_budgets",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                ))
+            })?;
+            for item in rows {
+                let (tid, max_calls, max_tokens, cpu_opt, mem_opt, pids_opt) = item?;
+                let resources = match (cpu_opt, mem_opt, pids_opt) {
+                    (Some(c), Some(m), Some(p)) => Some(ResourceVector::new(
+                        c.max(1) as u64,
+                        m.max(1) as u64,
+                        p.max(1) as u64,
+                    )),
+                    _ => None,
+                };
+                sdk.budgets().set_tenant_budget(
+                    &tid,
+                    max_calls.max(0) as u64,
+                    max_tokens.max(0) as u64,
+                    resources,
+                );
+            }
+        }
+
         Ok(Self {
             runtime,
             sdk,
@@ -269,6 +354,8 @@ impl ViegRuntime {
             capability_registry,
             revoke_hook,
             engine,
+            budget_conn: Mutex::new(budget_conn),
+            shared_lease_contexts: Mutex::new(HashMap::new()),
             data_dir: root,
         })
     }
@@ -276,6 +363,7 @@ impl ViegRuntime {
     pub fn dispatch(self: &Arc<Self>, method: &str, path: &str, query: &str, body: &Value) -> Reply {
         match (method, path) {
             ("POST", "/api/v2/workflows/run") => self.handle_workflow_run(body),
+            ("POST", "/api/v2/workflows/admit-batch") => self.handle_workflow_admit_batch(body),
             ("POST", "/api/v2/workflows/reconcile") => self.handle_workflow_reconcile(body),
             ("POST", "/api/v2/workflows/resolve-manual") => self.handle_resolve_manual(body),
             ("GET", "/api/v2/workflows/status") => self.handle_workflow_status(query),
@@ -291,12 +379,16 @@ impl ViegRuntime {
             ("POST", "/api/v2/context/grant") => self.handle_context_grant(body),
             ("POST", "/api/v2/context/revoke") => self.handle_context_revoke(body),
             ("POST", "/api/v2/context/revoke-epoch") => self.handle_context_revoke_epoch(body),
+            ("POST", "/api/v2/context/open-shared-lease") => self.handle_context_open_shared_lease(body),
+            ("POST", "/api/v2/context/revoke-lease") => self.handle_context_revoke_lease(body),
             ("POST", "/api/v2/ipc/issue-token") => self.handle_ipc_issue_token(body),
             ("POST", "/api/v2/ipc/revoke-token") => self.handle_ipc_revoke_token(body),
             ("POST", "/api/v2/ipc/send") => self.handle_ipc_send(body),
             ("POST", "/api/v2/ipc/receive") => self.handle_ipc_receive(body),
             ("POST", "/api/v2/ipc/ack") => self.handle_ipc_ack(body),
             ("GET", "/api/v2/vec/stats") => self.handle_vec_stats(),
+            ("GET", "/api/v2/vec/audit-log") => self.handle_vec_audit_log_query(query),
+            ("POST", "/api/v2/vec/audit-log") => self.handle_vec_audit_log_body(body),
             ("POST", "/api/v2/vec/invalidate") => self.handle_vec_invalidate(body),
             ("GET", "/api/v2/side-effects") => self.handle_side_effect_get(query),
             _ => Reply::json(404, json!({"error": "Unknown /api/v2 route"})),
@@ -340,8 +432,9 @@ impl ViegRuntime {
             })
             .unwrap_or_default();
 
+        let resume = body["resume"].as_bool().unwrap_or(false);
         let options = WorkflowRunOptions {
-            resume: body["resume"].as_bool().unwrap_or(false),
+            resume,
             plan_signature: body["plan_signature"].as_str().map(str::to_owned),
             byte_budget_per_dep,
             max_workers,
@@ -359,7 +452,7 @@ impl ViegRuntime {
             epoch: body["epoch"].as_u64().unwrap_or(0),
             min_valid_epoch: body["min_valid_epoch"].as_u64().unwrap_or(0),
             incremental_revision: body["incremental_revision"].as_bool().unwrap_or(false),
-            reconcile_live: body["reconcile_live"].as_bool().unwrap_or(false),
+            reconcile_live: body["reconcile_live"].as_bool().unwrap_or(resume),
             attach_timeout: Duration::from_millis(
                 body["attach_timeout_ms"]
                     .as_u64()
@@ -632,6 +725,50 @@ impl ViegRuntime {
             .sdk
             .budgets()
             .set_tenant_budget(tenant_id, max_calls, max_tokens, resources);
+        if let Some(conn) = self.budget_conn.try_lock() {
+            let _ = conn.execute(
+                "INSERT INTO tenant_budgets(tenant_id, max_calls, max_tokens, cpu_milli, memory_bytes, pids, updated_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(tenant_id) DO UPDATE SET
+                   max_calls = excluded.max_calls,
+                   max_tokens = excluded.max_tokens,
+                   cpu_milli = excluded.cpu_milli,
+                   memory_bytes = excluded.memory_bytes,
+                   pids = excluded.pids,
+                   updated_at = excluded.updated_at",
+                params![
+                    tenant_id,
+                    max_calls as i64,
+                    max_tokens as i64,
+                    resources.map(|r| r.cpu_milli as i64),
+                    resources.map(|r| r.memory_bytes as i64),
+                    resources.map(|r| r.pids as i64),
+                    now_unix_secs(),
+                ],
+            );
+        } else {
+            let conn = self.budget_conn.lock();
+            let _ = conn.execute(
+                "INSERT INTO tenant_budgets(tenant_id, max_calls, max_tokens, cpu_milli, memory_bytes, pids, updated_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(tenant_id) DO UPDATE SET
+                   max_calls = excluded.max_calls,
+                   max_tokens = excluded.max_tokens,
+                   cpu_milli = excluded.cpu_milli,
+                   memory_bytes = excluded.memory_bytes,
+                   pids = excluded.pids,
+                   updated_at = excluded.updated_at",
+                params![
+                    tenant_id,
+                    max_calls as i64,
+                    max_tokens as i64,
+                    resources.map(|r| r.cpu_milli as i64),
+                    resources.map(|r| r.memory_bytes as i64),
+                    resources.map(|r| r.pids as i64),
+                    now_unix_secs(),
+                ],
+            );
+        }
         Reply::json(
             200,
             json!({
@@ -642,6 +779,448 @@ impl ViegRuntime {
                 "tokens_used": budget.tokens_used,
             }),
         )
+    }
+
+    fn handle_workflow_admit_batch(self: &Arc<Self>, body: &Value) -> Reply {
+        let policy = body["policy"].as_str().unwrap_or("joint2");
+        if !aios_scheduler::dispatch::POLICIES.contains(&policy) {
+            return Reply::json(
+                400,
+                json!({"error": format!("Unsupported admission policy '{policy}'")}),
+            );
+        }
+        let cap_cpu = body["capacity"]["cpu_milli"].as_u64().unwrap_or(2000).max(1);
+        let cap_mem = body["capacity"]["memory_mib"].as_u64().unwrap_or(1024).max(1);
+        let cap_calls = body["capacity"]["calls"].as_u64().unwrap_or(32).max(1);
+        let capacity: SchedResources = [cap_cpu, cap_mem, cap_calls];
+        let execute_live = body["execute_live"].as_bool().unwrap_or(true);
+        let Some(jobs_arr) = body["jobs"].as_array() else {
+            return Reply::json(400, json!({"error": "Missing jobs array"}));
+        };
+        if jobs_arr.is_empty() || jobs_arr.len() > 128 {
+            return Reply::json(400, json!({"error": "jobs length must be between 1 and 128"}));
+        }
+
+        struct BatchJobSpec {
+            sched: SchedulerJob,
+            workflow_body: Option<Value>,
+            deferred_rounds: u64,
+            defer_reasons: Vec<String>,
+            arrival_instant_ms: u64,
+        }
+
+        let mut pending: Vec<BatchJobSpec> = Vec::with_capacity(jobs_arr.len());
+        let mut seen_ids = HashSet::new();
+        for raw in jobs_arr {
+            let Some(id) = raw["id"].as_str().filter(|s| !s.is_empty()) else {
+                return Reply::json(400, json!({"error": "Each batch job requires a non-empty id"}));
+            };
+            if let Err(reply) = validate_identifier("job.id", id) {
+                return reply;
+            }
+            if !seen_ids.insert(id.to_owned()) {
+                return Reply::json(400, json!({"error": format!("Duplicate job id '{id}'")}));
+            }
+            let tenant = raw["tenant_id"].as_str().unwrap_or("default");
+            if let Err(reply) = validate_identifier("tenant_id", tenant) {
+                return reply;
+            }
+            let arrival = raw["arrival_ms"].as_u64().unwrap_or(0);
+            let duration = raw["estimated_duration_ms"].as_u64().unwrap_or(200).max(1);
+            let deadline = raw["deadline_ms"].as_u64().unwrap_or(arrival + duration * 10);
+            let cpu = raw["cpu_milli"].as_u64().unwrap_or(250).max(1);
+            let memory = raw["memory_mib"].as_u64().unwrap_or(64).max(1);
+            let calls = raw["estimated_calls"].as_u64().unwrap_or(1);
+            let vec_saved_calls = raw["vec_saved_calls"].as_u64().unwrap_or(0);
+            let vec_saved_duration_ms = raw["vec_saved_duration_ms"].as_u64().unwrap_or(0);
+            let workflow_body = raw.get("workflow").filter(|v| v.is_object()).cloned();
+            if let Some(ref wf) = workflow_body {
+                if serde_json::from_value::<Vec<DagNodeSpec>>(wf["tasks"].clone()).is_err() {
+                    return Reply::json(
+                        400,
+                        json!({"error": format!("Job '{id}' workflow.tasks is invalid")}),
+                    );
+                }
+            }
+            pending.push(BatchJobSpec {
+                sched: SchedulerJob {
+                    id: id.to_owned(),
+                    tenant: tenant.to_owned(),
+                    arrival,
+                    deadline,
+                    duration,
+                    cpu,
+                    memory,
+                    calls,
+                    vec_saved_calls,
+                    vec_saved_duration_ms,
+                },
+                workflow_body,
+                deferred_rounds: 0,
+                defer_reasons: Vec::new(),
+                arrival_instant_ms: arrival,
+            });
+        }
+
+        struct LiveOutcome {
+            id: String,
+            tenant: String,
+            cpu: u64,
+            memory: u64,
+            deadline: u64,
+            ok: bool,
+            payload: Value,
+        }
+
+        let rt_self = Arc::clone(self);
+        let policy_owned = policy.to_owned();
+        let summary = self.runtime.block_on(async move {
+            let origin = Instant::now();
+            let mut free: SchedResources = capacity;
+            let mut usage: SchedUsage = BTreeMap::new();
+            let mut feedback = Feedback::default();
+            let mut in_flight: tokio::task::JoinSet<LiveOutcome> = tokio::task::JoinSet::new();
+            let mut dispatch_seq = 0usize;
+            let mut decisions: Vec<Value> = Vec::with_capacity(pending.len());
+            let mut workflow_results: serde_json::Map<String, Value> = serde_json::Map::new();
+            let mut admitted_count = 0u64;
+            let mut on_time_count = 0u64;
+            let mut late_count = 0u64;
+            let mut rejected_budget_count = 0u64;
+            let mut rejected_deadline_count = 0u64;
+            let mut deferred_events_count = 0u64;
+            let mut tenant_on_time: BTreeMap<String, u64> = BTreeMap::new();
+            let mut tenant_total: BTreeMap<String, u64> = BTreeMap::new();
+            let mut in_flight_meta: HashMap<String, (usize, u64, u64, u64, Vec<String>)> =
+                HashMap::new();
+
+            for item in &pending {
+                *tenant_total.entry(item.sched.tenant.clone()).or_default() += 1;
+                tenant_on_time.entry(item.sched.tenant.clone()).or_default();
+            }
+
+            while !pending.is_empty() || !in_flight.is_empty() {
+                let now_ms = origin.elapsed().as_millis() as u64;
+
+                // Reject arrived jobs whose nonrenewable calls exceed remaining call quota
+                // or whose effective duration can no longer meet their deadline.
+                let mut keep = Vec::with_capacity(pending.len());
+                for item in pending {
+                    if item.sched.arrival <= now_ms {
+                        let eff_calls = item.sched.effective_calls();
+                        let eff_dur = item.sched.effective_duration();
+                        if eff_calls > free[2] {
+                            rejected_budget_count += 1;
+                            decisions.push(json!({
+                                "id": item.sched.id,
+                                "tenant_id": item.sched.tenant,
+                                "policy": policy_owned,
+                                "status": "rejected_budget",
+                                "reason": format!("effective_calls ({eff_calls}) > remaining_call_quota ({})", free[2]),
+                                "arrival_ms": item.arrival_instant_ms,
+                                "deadline_ms": item.sched.deadline,
+                                "deferred_rounds": item.deferred_rounds,
+                                "defer_reasons": item.defer_reasons,
+                            }));
+                            continue;
+                        }
+                        if item.sched.cpu > capacity[0]
+                            || item.sched.memory > capacity[1]
+                            || eff_dur > item.sched.deadline.saturating_sub(now_ms)
+                        {
+                            rejected_deadline_count += 1;
+                            decisions.push(json!({
+                                "id": item.sched.id,
+                                "tenant_id": item.sched.tenant,
+                                "policy": policy_owned,
+                                "status": "rejected_deadline",
+                                "reason": "deadline_or_capacity_unachievable",
+                                "arrival_ms": item.arrival_instant_ms,
+                                "deadline_ms": item.sched.deadline,
+                                "at_ms": now_ms,
+                                "deferred_rounds": item.deferred_rounds,
+                                "defer_reasons": item.defer_reasons,
+                            }));
+                            continue;
+                        }
+                    }
+                    keep.push(item);
+                }
+                pending = keep;
+
+                let ready_sched: Vec<SchedulerJob> = pending
+                    .iter()
+                    .filter(|p| p.sched.arrival <= now_ms)
+                    .map(|p| p.sched.clone())
+                    .collect();
+
+                if !ready_sched.is_empty() {
+                    let (chosen_ids, plan) = choose_same_info(
+                        &policy_owned,
+                        now_ms,
+                        &ready_sched,
+                        free,
+                        capacity,
+                        &usage,
+                        &feedback,
+                    );
+                    let chosen_set: HashSet<String> = chosen_ids.iter().cloned().collect();
+                    if !chosen_set.is_empty() {
+                        for item in &mut pending {
+                            if item.sched.arrival <= now_ms && !chosen_set.contains(&item.sched.id) {
+                                item.deferred_rounds += 1;
+                                deferred_events_count += 1;
+                                let why = if item.sched.cpu > free[0] || item.sched.memory > free[1] {
+                                    "queued_insufficient_cpu_or_memory".to_owned()
+                                } else {
+                                    format!("deferred_by_{policy_owned}_for_higher_utility_batch")
+                                };
+                                if item.defer_reasons.len() < 8 {
+                                    item.defer_reasons.push(why);
+                                }
+                            }
+                        }
+                        let mut launched_now = Vec::new();
+                        let mut remaining = Vec::with_capacity(pending.len());
+                        for item in pending {
+                            if chosen_set.contains(&item.sched.id) {
+                                launched_now.push(item);
+                            } else {
+                                remaining.push(item);
+                            }
+                        }
+                        pending = remaining;
+                        launched_now.sort_by_key(|item| {
+                            chosen_ids
+                                .iter()
+                                .position(|cid| cid == &item.sched.id)
+                                .unwrap_or(usize::MAX)
+                        });
+                        for item in launched_now {
+                            let j = &item.sched;
+                            let eff_calls = j.effective_calls();
+                            free[0] = free[0].saturating_sub(j.cpu);
+                            free[1] = free[1].saturating_sub(j.memory);
+                            free[2] = free[2].saturating_sub(eff_calls);
+                            let t_used = usage.entry(j.tenant.clone()).or_default();
+                            t_used[0] = t_used[0].saturating_add(j.cpu);
+                            t_used[1] = t_used[1].saturating_add(j.memory);
+                            t_used[2] = t_used[2].saturating_add(eff_calls);
+
+                            let pred = plan.estimates.get(&j.id).copied().unwrap_or(j.effective_duration());
+                            let crowded = free[0] < capacity[0] / 2 || free[1] < capacity[1] / 2;
+                            feedback.started(j, now_ms, pred, crowded);
+                            dispatch_seq += 1;
+                            let seq = dispatch_seq;
+                            let queue_wait = now_ms.saturating_sub(item.arrival_instant_ms);
+                            in_flight_meta.insert(
+                                j.id.clone(),
+                                (seq, now_ms, queue_wait, item.deferred_rounds, item.defer_reasons.clone()),
+                            );
+
+                            let job_id = j.id.clone();
+                            let tenant_id = j.tenant.clone();
+                            let cpu = j.cpu;
+                            let memory = j.memory;
+                            let deadline = j.deadline;
+                            let sim_dur = j.effective_duration();
+                            let wf_body = item.workflow_body;
+                            let rt_clone = Arc::clone(&rt_self);
+                            in_flight.spawn(async move {
+                                if execute_live {
+                                    if let Some(wf) = wf_body {
+                                        let wf_id = wf["workflow_id"]
+                                            .as_str()
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_owned)
+                                            .unwrap_or_else(|| format!("admit_{job_id}_{seq}"));
+                                        let tasks: Vec<DagNodeSpec> =
+                                            serde_json::from_value(wf["tasks"].clone())
+                                                .unwrap_or_default();
+                                        let options = WorkflowRunOptions {
+                                            resume: wf["resume"].as_bool().unwrap_or(false),
+                                            tenant_id: tenant_id.clone(),
+                                            epoch: wf["epoch"].as_u64().unwrap_or(0),
+                                            min_valid_epoch: wf["min_valid_epoch"].as_u64().unwrap_or(0),
+                                            incremental_revision: wf["incremental_revision"]
+                                                .as_bool()
+                                                .unwrap_or(false),
+                                            max_workers: wf["max_workers"].as_u64().unwrap_or(4).clamp(1, 32)
+                                                as usize,
+                                            ..Default::default()
+                                        };
+                                        let executor = Arc::new(ViegTaskExecutor::new(
+                                            wf_id.clone(),
+                                            tenant_id.clone(),
+                                            Arc::clone(&rt_clone),
+                                        ));
+                                        match rt_clone
+                                            .engine
+                                            .run_workflow(&wf_id, tasks, options, executor)
+                                            .await
+                                        {
+                                            Ok(rep) => {
+                                                let ok = !rep.states.values().any(|s| {
+                                                    matches!(
+                                                        s.as_str(),
+                                                        "failed"
+                                                            | "manual_review"
+                                                            | "unschedulable"
+                                                            | "isolated_skipped"
+                                                    )
+                                                });
+                                                return LiveOutcome {
+                                                    id: job_id,
+                                                    tenant: tenant_id,
+                                                    cpu,
+                                                    memory,
+                                                    deadline,
+                                                    ok,
+                                                    payload: json!({
+                                                        "workflow_id": rep.workflow_id,
+                                                        "states": rep.states,
+                                                        "results": rep.results,
+                                                        "vec_hits": rep.vec_hits,
+                                                        "latency_ms": rep.latency_ms,
+                                                    }),
+                                                };
+                                            }
+                                            Err(err) => {
+                                                return LiveOutcome {
+                                                    id: job_id,
+                                                    tenant: tenant_id,
+                                                    cpu,
+                                                    memory,
+                                                    deadline,
+                                                    ok: false,
+                                                    payload: json!({"error": err}),
+                                                };
+                                            }
+                                        }
+                                    }
+                                }
+                                tokio::time::sleep(Duration::from_millis(sim_dur.min(5000))).await;
+                                LiveOutcome {
+                                    id: job_id,
+                                    tenant: tenant_id,
+                                    cpu,
+                                    memory,
+                                    deadline,
+                                    ok: true,
+                                    payload: json!({"simulated": true, "duration_ms": sim_dur}),
+                                }
+                            });
+                        }
+                        continue;
+                    }
+                }
+
+                if let Some(joined) = in_flight.join_next().await {
+                    if let Ok(out) = joined {
+                        let finish_ms = origin.elapsed().as_millis() as u64;
+                        free[0] = (free[0] + out.cpu).min(capacity[0]);
+                        free[1] = (free[1] + out.memory).min(capacity[1]);
+                        feedback.settle(&out.id, finish_ms.saturating_mul(1_000_000), out.ok);
+                        let on_time = out.ok && finish_ms <= out.deadline;
+                        admitted_count += 1;
+                        if on_time {
+                            on_time_count += 1;
+                            *tenant_on_time.entry(out.tenant.clone()).or_default() += 1;
+                        } else {
+                            late_count += 1;
+                        }
+                        let (seq, admitted_at, wait_ms, def_rounds, def_reasons) =
+                            in_flight_meta.remove(&out.id).unwrap_or((0, 0, 0, 0, Vec::new()));
+                        let status = if wait_ms > 0 || def_rounds > 0 {
+                            "queued_then_admitted"
+                        } else {
+                            "admitted"
+                        };
+                        workflow_results.insert(out.id.clone(), out.payload);
+                        decisions.push(json!({
+                            "id": out.id,
+                            "tenant_id": out.tenant,
+                            "policy": policy_owned,
+                            "status": status,
+                            "dispatch_order": seq,
+                            "admitted_at_ms": admitted_at,
+                            "finished_at_ms": finish_ms,
+                            "deadline_ms": out.deadline,
+                            "queue_wait_ms": wait_ms,
+                            "deferred_rounds": def_rounds,
+                            "defer_reasons": def_reasons,
+                            "succeeded": out.ok,
+                            "on_time": on_time,
+                        }));
+                    }
+                } else if !pending.is_empty() {
+                    let has_arrived = pending.iter().any(|p| p.sched.arrival <= now_ms);
+                    if has_arrived && free == capacity {
+                        let mut rem_pending = Vec::new();
+                        for item in pending {
+                            if item.sched.arrival <= now_ms {
+                                rejected_deadline_count += 1;
+                                decisions.push(json!({
+                                    "id": item.sched.id,
+                                    "tenant_id": item.sched.tenant,
+                                    "policy": policy_owned,
+                                    "status": "rejected_deadline",
+                                    "reason": "calibrated_estimate_exceeds_deadline",
+                                    "arrival_ms": item.arrival_instant_ms,
+                                    "deadline_ms": item.sched.deadline,
+                                    "at_ms": now_ms,
+                                    "deferred_rounds": item.deferred_rounds,
+                                    "defer_reasons": item.defer_reasons,
+                                }));
+                            } else {
+                                rem_pending.push(item);
+                            }
+                        }
+                        pending = rem_pending;
+                        continue;
+                    }
+                    let next_arrival = pending.iter().map(|p| p.sched.arrival).min().unwrap_or(now_ms + 1);
+                    let wait = next_arrival.saturating_sub(now_ms).max(1);
+                    tokio::time::sleep(Duration::from_millis(wait.min(100))).await;
+                }
+            }
+
+            let rates: Vec<f64> = tenant_total
+                .iter()
+                .map(|(t, &tot)| {
+                    if tot == 0 {
+                        0.0
+                    } else {
+                        *tenant_on_time.get(t).unwrap_or(&0) as f64 / tot as f64
+                    }
+                })
+                .collect();
+            let sum: f64 = rates.iter().sum();
+            let sq: f64 = rates.iter().map(|x| x * x).sum();
+            let jain = if rates.is_empty() || sq == 0.0 {
+                1.0
+            } else {
+                (sum * sum) / (rates.len() as f64 * sq)
+            };
+
+            json!({
+                "policy": policy_owned,
+                "execute_live": execute_live,
+                "capacity": { "cpu_milli": capacity[0], "memory_mib": capacity[1], "calls": capacity[2] },
+                "remaining_calls": free[2],
+                "total_jobs": decisions.len(),
+                "admitted_count": admitted_count,
+                "on_time_count": on_time_count,
+                "late_count": late_count,
+                "rejected_budget_count": rejected_budget_count,
+                "rejected_deadline_count": rejected_deadline_count,
+                "deferred_events_count": deferred_events_count,
+                "jain_fairness": (jain * 10_000.0).round() / 10_000.0,
+                "decisions": decisions,
+                "workflow_results": workflow_results,
+            })
+        });
+        Reply::json(200, summary)
     }
 
     fn handle_context_put(&self, body: &Value) -> Reply {
@@ -855,6 +1434,212 @@ impl ViegRuntime {
         }
     }
 
+    fn handle_context_open_shared_lease(&self, body: &Value) -> Reply {
+        let tenant_id = match optional_tenant(body) {
+            Ok(t) => t,
+            Err(reply) => return reply,
+        };
+        let min_epoch = body["min_epoch"].as_u64().unwrap_or(0);
+        let Some(id) = body["id"].as_str().filter(|s| !s.is_empty()) else {
+            return Reply::json(400, json!({"error": "Missing context id"}));
+        };
+        let Some(reader) = body["reader"].as_str() else {
+            return Reply::json(400, json!({"error": "Missing reader"}));
+        };
+        if let Err(reply) = validate_identifier("reader", reader) {
+            return reply;
+        }
+        let mut store = self.context_store.lock();
+        let raw = match store.get_scoped(tenant_id, min_epoch, id, reader) {
+            Ok(bytes) => bytes,
+            Err(err) => return storage_reply(err),
+        };
+        #[cfg(target_os = "linux")]
+        let (shared_memfd, arena_fd, sha256_hex_str, byte_len) = {
+            use std::os::fd::AsRawFd;
+            let arena = match store.shared_arena_scoped(tenant_id, min_epoch, id, reader) {
+                Ok(a) => a,
+                Err(err) => return storage_reply(err),
+            };
+            let h = arena.handle();
+            let fd_opt = arena.sealed_offer(4096).ok().map(|(fd, _)| fd.as_raw_fd());
+            (
+                h.sealed,
+                fd_opt,
+                h.sha256.clone(),
+                h.byte_len,
+            )
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (shared_memfd, arena_fd, sha256_hex_str, byte_len) = (
+            false,
+            None::<i32>,
+            sha256_hex(&raw),
+            raw.len() as u64,
+        );
+        let (owner, _) = store
+            .owner_and_tenant(id)
+            .unwrap_or_else(|_| (reader.to_owned(), tenant_id.to_owned()));
+        drop(store);
+
+        let lease_id = format!("shm_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let bind_live_reader = body["bind_live_reader"].as_bool().unwrap_or(false);
+        let mut reader_pid: Option<u32> = None;
+        let mut cgroup_path: Option<String> = None;
+        if bind_live_reader {
+            let limits = ResourceLimits {
+                cpu_milli: 250,
+                memory_bytes: 32 * 1024 * 1024,
+                pids: 4,
+            };
+            match self.controller.create_attempt_for_tenant(
+                Some(tenant_id),
+                reader,
+                &format!("shmlease_{lease_id}"),
+                limits,
+            ) {
+                Ok(group) => {
+                    cgroup_path = Some(group.path().display().to_string());
+                    let spec = SpawnSpec {
+                        program: PathBuf::from("/bin/sleep"),
+                        args: vec!["30".into()],
+                        env: BTreeMap::new(),
+                        cwd: None,
+                        stdin_pipe: false,
+                        pdeathsig: true,
+                        stdout_log: None,
+                        stderr_log: None,
+                    };
+                    if let Ok(mut spawned) = group.spawn(&spec) {
+                        // Detach handle from Child Drop without killing; CapabilityRevokeHook owns lifecycle.
+                        if let Some(child) = spawned.child.take() {
+                            std::mem::forget(child);
+                        }
+                        reader_pid = Some(spawned.pid);
+                        self.revoke_hook
+                            .track_pid_cgroup(spawned.pid, cgroup_path.clone());
+                    }
+                }
+                Err(err) => {
+                    return Reply::json(
+                        500,
+                        json!({"error": format!("Failed to bind live reader cgroup: {err}")}),
+                    );
+                }
+            }
+        }
+        let epoch = body["epoch"].as_u64().unwrap_or(min_epoch);
+        let handle = self.capability_registry.issue(
+            &lease_id,
+            tenant_id,
+            epoch,
+            reader,
+            cgroup_path.clone(),
+            reader_pid,
+            vec![id.to_owned()],
+            None,
+        );
+        self.shared_lease_contexts
+            .lock()
+            .insert(lease_id.clone(), (id.to_owned(), owner, reader.to_owned()));
+
+        let data_json = serde_json::from_slice::<Value>(&raw)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&raw).into_owned()));
+        Reply::json(
+            200,
+            json!({
+                "lease_id": handle.handle_id,
+                "ctx_id": id,
+                "tenant_id": tenant_id,
+                "reader": reader,
+                "shared_memfd": shared_memfd,
+                "memfd_raw_fd": arena_fd,
+                "sha256": sha256_hex_str,
+                "bytes": byte_len,
+                "reader_pid": reader_pid,
+                "cgroup_path": cgroup_path,
+                "data": data_json,
+            }),
+        )
+    }
+
+    fn handle_context_revoke_lease(&self, body: &Value) -> Reply {
+        let tenant_id = match optional_tenant(body) {
+            Ok(t) => t,
+            Err(reply) => return reply,
+        };
+        let lease_id = body["lease_id"].as_str().filter(|s| !s.is_empty());
+        let ctx_id = body["ctx_id"].as_str().filter(|s| !s.is_empty());
+        let reader_arg = body["reader"].as_str().filter(|s| !s.is_empty());
+
+        let mut target_handles: Vec<String> = Vec::new();
+        if let Some(lid) = lease_id {
+            if let Some(h) = self.capability_registry.get(lid) {
+                if h.tenant_id != tenant_id {
+                    return Reply::json(
+                        403,
+                        json!({"error": "Cross-tenant shared lease revocation denied"}),
+                    );
+                }
+                target_handles.push(lid.to_owned());
+            } else {
+                return Reply::json(404, json!({"error": "Shared lease not found"}));
+            }
+        } else if let (Some(cid), Some(reader)) = (ctx_id, reader_arg) {
+            for h in self.capability_registry.list_for_tenant(tenant_id) {
+                if h.agent == reader && h.memfd_ids.iter().any(|m| m == cid) && !h.revoked {
+                    target_handles.push(h.handle_id);
+                }
+            }
+        } else {
+            return Reply::json(
+                400,
+                json!({"error": "Provide lease_id or (ctx_id and reader)"}),
+            );
+        }
+
+        let before = self.revoke_hook.terminated_len();
+        let mut revoked_handles = Vec::new();
+        let mut acl_revoked = false;
+        let mut ctx_targets: Vec<(String, String, String)> = Vec::new();
+
+        for hid in target_handles {
+            match self.capability_registry.revoke(&hid) {
+                Ok(Some(h)) => {
+                    revoked_handles.push(h);
+                    if let Some(tuple) = self.shared_lease_contexts.lock().remove(&hid) {
+                        ctx_targets.push(tuple);
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => return Reply::json(500, json!({"error": err})),
+            }
+        }
+        if let (Some(cid), Some(reader)) = (ctx_id, reader_arg) {
+            if let Ok((owner, _)) = self.context_store.lock().owner_and_tenant(cid) {
+                ctx_targets.push((cid.to_owned(), owner, reader.to_owned()));
+            }
+        }
+        for (cid, owner, reader) in ctx_targets {
+            if owner != reader {
+                if let Ok(true) = self.context_store.lock().revoke(&cid, &owner, &reader) {
+                    acl_revoked = true;
+                }
+            }
+        }
+        let pids_terminated = self.revoke_hook.take_terminated(before);
+        Reply::json(
+            200,
+            json!({
+                "revoked": !revoked_handles.is_empty() || acl_revoked,
+                "tenant_id": tenant_id,
+                "acl_revoked": acl_revoked,
+                "handles_revoked": revoked_handles,
+                "pids_terminated": pids_terminated,
+            }),
+        )
+    }
+
     fn handle_ipc_issue_token(&self, body: &Value) -> Reply {
         let tenant_id = match optional_tenant(body) {
             Ok(t) => t,
@@ -1026,6 +1811,49 @@ impl ViegRuntime {
         Reply::json(200, self.vec_store_stats_json())
     }
 
+    fn handle_vec_audit_log_query(&self, query: &str) -> Reply {
+        let tenant = super::query_param(query, "tenant_id");
+        if let Some(ref tid) = tenant {
+            if let Err(reply) = validate_identifier("tenant_id", tid) {
+                return reply;
+            }
+        }
+        let limit = super::query_param(query, "limit")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(200)
+            .clamp(1, 5000);
+        match self.vec_store.audit_log(tenant.as_deref(), limit) {
+            Ok(events) => Reply::json(
+                200,
+                json!({
+                    "stats": self.vec_store_stats_json(),
+                    "events": events,
+                }),
+            ),
+            Err(err) => storage_reply(err),
+        }
+    }
+
+    fn handle_vec_audit_log_body(&self, body: &Value) -> Reply {
+        let tenant = body["tenant_id"].as_str().filter(|s| !s.is_empty());
+        if let Some(tid) = tenant {
+            if let Err(reply) = validate_identifier("tenant_id", tid) {
+                return reply;
+            }
+        }
+        let limit = body["limit"].as_u64().unwrap_or(200).clamp(1, 5000) as usize;
+        match self.vec_store.audit_log(tenant, limit) {
+            Ok(events) => Reply::json(
+                200,
+                json!({
+                    "stats": self.vec_store_stats_json(),
+                    "events": events,
+                }),
+            ),
+            Err(err) => storage_reply(err),
+        }
+    }
+
     fn handle_vec_invalidate(&self, body: &Value) -> Reply {
         let tenant_id = match optional_tenant(body) {
             Ok(t) => t,
@@ -1114,6 +1942,94 @@ fn render_upstream_context(upstream: &BTreeMap<String, Value>) -> String {
     parts.join("\n")
 }
 
+fn extract_json_object_text(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let stripped = if let Some(rest) = trimmed.strip_prefix("```json") {
+        rest.trim().strip_suffix("```").unwrap_or(rest).trim()
+    } else if let Some(rest) = trimmed.strip_prefix("```") {
+        rest.trim().strip_suffix("```").unwrap_or(rest).trim()
+    } else {
+        trimmed
+    };
+    let start = stripped.find('{')?;
+    let end = stripped.rfind('}')?;
+    (start <= end).then_some(&stripped[start..=end])
+}
+
+fn parse_and_validate_dynamic_plan(
+    parsed_llm: &mut Value,
+    query_data: &Value,
+    default_tenant: &str,
+) -> Result<(), String> {
+    if query_data.get("dynamic_plan").and_then(Value::as_bool) != Some(true) {
+        return Ok(());
+    }
+    let response_msg = parsed_llm["response"]["response_message"]
+        .as_str()
+        .ok_or_else(|| "dynamic_plan enabled but LLM returned no response_message".to_owned())?;
+    let json_slice = extract_json_object_text(response_msg)
+        .ok_or_else(|| "dynamic_plan LLM response does not contain a JSON object".to_owned())?;
+    let plan_obj: Value = serde_json::from_str(json_slice)
+        .map_err(|e| format!("Invalid dynamic_plan JSON from LLM: {e}"))?;
+    let raw_tasks = plan_obj["spawn_tasks"]
+        .as_array()
+        .ok_or_else(|| "dynamic_plan JSON missing spawn_tasks array".to_owned())?;
+    if raw_tasks.len() > 16 {
+        return Err(format!(
+            "dynamic_plan emitted {} tasks (max 16 allowed)",
+            raw_tasks.len()
+        ));
+    }
+    let allowed_wire_into: Option<HashSet<&str>> = query_data["allowed_wire_into"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect());
+
+    let mut validated: Vec<Value> = Vec::with_capacity(raw_tasks.len());
+    let mut seen_ids = HashSet::new();
+    for item in raw_tasks {
+        let mut spec: DagNodeSpec = serde_json::from_value(item.clone())
+            .map_err(|e| format!("Invalid dynamic_plan task spec: {e}"))?;
+        if validate_identifier("spawn_task.id", &spec.id).is_err() {
+            return Err(format!("Invalid dynamic_plan task id '{}'", spec.id));
+        }
+        if !seen_ids.insert(spec.id.clone()) {
+            return Err(format!("Duplicate dynamic_plan task id '{}'", spec.id));
+        }
+        let agent = spec.agent.clone().unwrap_or_else(|| spec.id.clone());
+        if validate_identifier("spawn_task.agent", &agent).is_err() {
+            return Err(format!("Invalid dynamic_plan agent '{agent}'"));
+        }
+        spec.agent = Some(agent);
+        let qtype = spec.query_type.as_deref().unwrap_or("pure");
+        if !matches!(qtype, "llm" | "pure" | "echo" | "ipc") {
+            return Err(format!(
+                "Disallowed dynamic_plan query_type '{qtype}' for '{}'",
+                spec.id
+            ));
+        }
+        if let Some(ref allow) = allowed_wire_into {
+            for target in &spec.wire_into {
+                if !allow.contains(target.as_str()) {
+                    return Err(format!(
+                        "dynamic_plan task '{}' wire_into '{}' outside allowed_wire_into",
+                        spec.id, target
+                    ));
+                }
+            }
+        }
+        if spec.tenant_id.is_none() {
+            spec.tenant_id = Some(default_tenant.to_owned());
+        }
+        validated.push(serde_json::to_value(spec).map_err(|e| e.to_string())?);
+    }
+    if let Some(obj) = parsed_llm.as_object_mut() {
+        obj.insert("dynamic_plan_parsed".to_owned(), json!(true));
+        obj.insert("dynamic_spawn_count".to_owned(), json!(validated.len()));
+        obj.insert("spawn_tasks".to_owned(), Value::Array(validated));
+    }
+    Ok(())
+}
+
 fn inject_upstream_budget_view(query_data: &mut Value, upstream: &BTreeMap<String, Value>) {
     let Some(obj) = query_data.as_object_mut() else {
         return;
@@ -1196,7 +2112,9 @@ impl WorkflowTaskExecutor for ViegTaskExecutor {
 
             match query_type {
                 "llm" | "tool" => {
-                    let mut query_data = data;
+                    let mut query_data = data.clone();
+                    query_data.as_object_mut().map(|m| m.remove("dynamic_plan"));
+                    query_data.as_object_mut().map(|m| m.remove("allowed_wire_into"));
                     if query_type == "llm" {
                         inject_upstream_budget_view(&mut query_data, &upstream);
                     }
@@ -1210,7 +2128,7 @@ impl WorkflowTaskExecutor for ViegTaskExecutor {
                     let reply = tokio::task::spawn_blocking(move || sdk.query(req))
                         .await
                         .map_err(|e| format!("Executor task panicked: {e}"))?;
-                    let parsed: Value = serde_json::from_slice(reply.body_bytes())
+                    let mut parsed: Value = serde_json::from_slice(reply.body_bytes())
                         .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(reply.body_bytes()).into_owned()}));
                     let inner_status = parsed["response"]["status_code"].as_u64().unwrap_or(200);
                     let inner_finished = parsed["response"]["finished"].as_bool().unwrap_or(true);
@@ -1228,6 +2146,9 @@ impl WorkflowTaskExecutor for ViegTaskExecutor {
                             });
                         Err(msg)
                     } else {
+                        if query_type == "llm" {
+                            parse_and_validate_dynamic_plan(&mut parsed, &data, &tenant)?;
+                        }
                         Ok(parsed)
                     }
                 }
@@ -1362,15 +2283,49 @@ async fn execute_subprocess(
         .create_attempt_for_tenant(Some(tenant), agent, &attempt_label, limits)
         .map_err(|e| format!("Failed to create tenant attempt group: {e}"))?;
     let cgroup_path = Some(group.path().display().to_string());
-    let spec = SpawnSpec {
-        program: PathBuf::from("/bin/sleep"),
-        args: vec![secs.into()],
-        env: BTreeMap::new(),
-        cwd: None,
-        stdin_pipe: false,
-        pdeathsig: false,
-        stdout_log: None,
-        stderr_log: None,
+    let result_path = binder.as_ref().and_then(|b| b.result_path());
+    let durable_payload = json!({
+        "task_id": task.id,
+        "agent": agent,
+        "tenant_id": tenant,
+        "attempt": attempt,
+        "status": "completed",
+        "ok": true,
+        "payload": data.get("result_payload").cloned().unwrap_or(Value::Null),
+    });
+    let spec = if let Some(ref rpath) = result_path {
+        if let Some(parent) = rpath.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        SpawnSpec {
+            program: PathBuf::from("/bin/sh"),
+            args: vec![
+                "-c".into(),
+                "sleep \"$1\"; tmp=\"$2.tmp\"; printf '%s' \"$3\" > \"$tmp\" && mv \"$tmp\" \"$2\""
+                    .into(),
+                "aios-lease-worker".into(),
+                secs.into(),
+                rpath.as_os_str().to_os_string(),
+                durable_payload.to_string().into(),
+            ],
+            env: BTreeMap::new(),
+            cwd: None,
+            stdin_pipe: false,
+            pdeathsig: false,
+            stdout_log: None,
+            stderr_log: None,
+        }
+    } else {
+        SpawnSpec {
+            program: PathBuf::from("/bin/sleep"),
+            args: vec![secs.into()],
+            env: BTreeMap::new(),
+            cwd: None,
+            stdin_pipe: false,
+            pdeathsig: false,
+            stdout_log: None,
+            stderr_log: None,
+        }
     };
     let mut spawned = tokio::task::spawn_blocking({
         let group_ref = group.clone();
@@ -1381,7 +2336,7 @@ async fn execute_subprocess(
     .map_err(|e| format!("Subprocess spawn failed: {e}"))?;
 
     let pid = spawned.pid;
-    rt.revoke_hook.track_pid(pid);
+    rt.revoke_hook.track_pid_cgroup(pid, cgroup_path.clone());
     if let Some(ref b) = binder {
         b.record_live(pid, cgroup_path.clone())?;
     }
@@ -1403,12 +2358,19 @@ async fn execute_subprocess(
     rt.revoke_hook.untrack_pid(pid);
     let _ = AttemptGroup::remove(&group);
     match exit_ok {
-        Ok(true) => Ok(json!({
-            "task_id": task.id,
-            "pid": pid,
-            "cgroup_path": cgroup_path,
-            "status": 0,
-        })),
+        Ok(true) => {
+            let mut out = result_path
+                .as_ref()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .unwrap_or_else(|| json!({"task_id": task.id}));
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("pid".to_owned(), json!(pid));
+                obj.insert("cgroup_path".to_owned(), json!(cgroup_path));
+                obj.insert("status".to_owned(), json!(0));
+            }
+            Ok(out)
+        }
         Ok(false) => Err(format!("Subprocess PID {pid} exited non-zero")),
         Err(err) => Err(err),
     }
@@ -1898,5 +2860,289 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Upstream context:\n[dep_a]"));
+    }
+
+    #[test]
+    fn http_v2_vec_audit_log_stale_rejection_and_persistent_budgets() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Server::runtime().unwrap();
+        {
+            let sdk = Arc::new(
+                super::super::sdk::Sdk::start(dir.path(), None, false, runtime.handle()).unwrap(),
+            );
+            let ctrl = Arc::new(CgroupManager::new(None, false).unwrap());
+            let vieg = Arc::new(
+                ViegRuntime::open(dir.path(), runtime.handle().clone(), Arc::clone(&sdk), ctrl)
+                    .unwrap(),
+            );
+            let r_budget = vieg.dispatch(
+                "POST",
+                "/api/v2/tenants/budget",
+                "",
+                &json!({"tenant_id": "t_persist", "max_calls": 17, "max_tokens": 4200}),
+            );
+            assert_eq!(r_budget.status_code(), 200);
+
+            let r1 = vieg.dispatch(
+                "POST",
+                "/api/v2/workflows/run",
+                "",
+                &json!({
+                    "workflow_id": "wf_vp_1",
+                    "tenant_id": "t_persist",
+                    "epoch": 1,
+                    "min_valid_epoch": 1,
+                    "incremental_revision": true,
+                    "tasks": [
+                        {"id": "step_a", "agent": "planner", "query_type": "pure", "query_data": {"value": 10}}
+                    ]
+                }),
+            );
+            assert_eq!(r1.status_code(), 200);
+
+            let rev = vieg.dispatch(
+                "POST",
+                "/api/v2/tenants/revoke-epoch",
+                "",
+                &json!({"tenant_id": "t_persist", "max_epoch": 1}),
+            );
+            assert_eq!(rev.status_code(), 200);
+
+            let r2 = vieg.dispatch(
+                "POST",
+                "/api/v2/workflows/run",
+                "",
+                &json!({
+                    "workflow_id": "wf_vp_2",
+                    "tenant_id": "t_persist",
+                    "epoch": 2,
+                    "min_valid_epoch": 2,
+                    "incremental_revision": true,
+                    "tasks": [
+                        {"id": "step_a", "agent": "planner", "query_type": "pure", "query_data": {"value": 10}}
+                    ]
+                }),
+            );
+            assert_eq!(r2.status_code(), 200);
+            let r2_json: Value = serde_json::from_slice(r2.body_bytes()).unwrap();
+            assert!(
+                r2_json["vec_stats"]["stale_rejections"].as_u64().unwrap() >= 1,
+                "expected stale_rejections >= 1 after revoke-epoch: {r2_json}"
+            );
+            let _ = sdk.stop();
+        }
+
+        // Reopen ViegRuntime from the same directory: tenant budgets & vec audit log must persist.
+        let sdk2 = Arc::new(
+            super::super::sdk::Sdk::start(dir.path(), None, false, runtime.handle()).unwrap(),
+        );
+        let ctrl2 = Arc::new(CgroupManager::new(None, false).unwrap());
+        let vieg2 = Arc::new(
+            ViegRuntime::open(dir.path(), runtime.handle().clone(), Arc::clone(&sdk2), ctrl2)
+                .unwrap(),
+        );
+        let gb = vieg2.dispatch("GET", "/api/v2/tenants/budget", "tenant_id=t_persist", &Value::Null);
+        assert_eq!(gb.status_code(), 200);
+        let gb_json: Value = serde_json::from_slice(gb.body_bytes()).unwrap();
+        assert_eq!(gb_json["configured"], true);
+        assert_eq!(gb_json["max_calls"], 17);
+        assert_eq!(gb_json["max_tokens"], 4200);
+
+        let log_rep = vieg2.dispatch("GET", "/api/v2/vec/audit-log", "tenant_id=t_persist&limit=50", &Value::Null);
+        assert_eq!(log_rep.status_code(), 200);
+        let log_json: Value = serde_json::from_slice(log_rep.body_bytes()).unwrap();
+        assert!(log_json["stats"]["stale_rejections"].as_u64().unwrap() >= 1);
+        let evs = log_json["events"].as_array().unwrap();
+        assert!(evs.iter().any(|e| e["event"] == "stale_rejected"), "events={evs:?}");
+        let _ = sdk2.stop();
+    }
+
+    #[test]
+    fn dynamic_plan_validator_extracts_safe_spawn_tasks_and_rejects_unsafe() {
+        let mut parsed = json!({
+            "response": {
+                "response_message": "```json\n{\"spawn_tasks\": [{\"id\": \"patch_shipping\", \"agent\": \"patcher\", \"query_type\": \"pure\", \"query_data\": {\"file\": \"shipping.py\"}, \"wire_into\": [\"review\"]}]}\n```"
+            }
+        });
+        let query_data = json!({"dynamic_plan": true, "allowed_wire_into": ["review"]});
+        parse_and_validate_dynamic_plan(&mut parsed, &query_data, "t_app").unwrap();
+        assert_eq!(parsed["dynamic_plan_parsed"], true);
+        assert_eq!(parsed["dynamic_spawn_count"], 1);
+        assert_eq!(parsed["spawn_tasks"][0]["id"], "patch_shipping");
+        assert_eq!(parsed["spawn_tasks"][0]["tenant_id"], "t_app");
+
+        let mut bad_wire = json!({
+            "response": {
+                "response_message": "{\"spawn_tasks\": [{\"id\": \"p1\", \"query_type\": \"pure\", \"wire_into\": [\"unauthorized_node\"]}]}"
+            }
+        });
+        assert!(parse_and_validate_dynamic_plan(&mut bad_wire, &query_data, "t_app").is_err());
+
+        let mut bad_qtype = json!({
+            "response": {
+                "response_message": "{\"spawn_tasks\": [{\"id\": \"p1\", \"query_type\": \"subprocess\"}]}"
+            }
+        });
+        assert!(parse_and_validate_dynamic_plan(&mut bad_qtype, &query_data, "t_app").is_err());
+    }
+
+    #[test]
+    fn http_v2_admit_batch_executes_live_workflows_under_resource_caps() {
+        let h = HttpHarness::start();
+        let (code, rep) = h.request(
+            "POST",
+            "/api/v2/workflows/admit-batch",
+            Some(&json!({
+                "policy": "joint2",
+                "capacity": {"cpu_milli": 500, "memory_mib": 256, "calls": 3},
+                "execute_live": true,
+                "jobs": [
+                    {
+                        "id": "job_heavy",
+                        "tenant_id": "tenant_a",
+                        "arrival_ms": 0,
+                        "deadline_ms": 5000,
+                        "estimated_duration_ms": 30,
+                        "cpu_milli": 500,
+                        "memory_mib": 256,
+                        "estimated_calls": 2,
+                        "workflow": {
+                            "workflow_id": "wf_admit_heavy",
+                            "tasks": [{"id": "n1", "agent": "w1", "query_type": "pure", "query_data": {"value": 1}}]
+                        }
+                    },
+                    {
+                        "id": "job_small",
+                        "tenant_id": "tenant_b",
+                        "arrival_ms": 0,
+                        "deadline_ms": 5000,
+                        "estimated_duration_ms": 20,
+                        "cpu_milli": 500,
+                        "memory_mib": 256,
+                        "estimated_calls": 1,
+                        "workflow": {
+                            "workflow_id": "wf_admit_small",
+                            "tasks": [{"id": "n1", "agent": "w2", "query_type": "pure", "query_data": {"value": 2}}]
+                        }
+                    },
+                    {
+                        "id": "job_over_budget",
+                        "tenant_id": "tenant_c",
+                        "arrival_ms": 0,
+                        "deadline_ms": 5000,
+                        "estimated_duration_ms": 20,
+                        "cpu_milli": 250,
+                        "memory_mib": 128,
+                        "estimated_calls": 10
+                    }
+                ]
+            })),
+        );
+        assert_eq!(code, 200, "admit-batch={rep}");
+        assert_eq!(rep["policy"], "joint2");
+        assert_eq!(rep["admitted_count"], 2);
+        assert_eq!(rep["on_time_count"], 2);
+        assert_eq!(rep["rejected_budget_count"], 1);
+        assert!(rep["workflow_results"]["wf_admit_small"].is_null());
+        assert_eq!(rep["workflow_results"]["job_small"]["states"]["n1"], "succeeded");
+        assert_eq!(rep["workflow_results"]["job_heavy"]["states"]["n1"], "succeeded");
+    }
+
+    #[test]
+    fn http_v2_shared_lease_ipc_refs_and_active_revocation_kills_bound_reader() {
+        let h = HttpHarness::start();
+        let (code, put_res) = h.request(
+            "POST",
+            "/api/v2/context/put",
+            Some(&json!({
+                "tenant_id": "t_shm",
+                "epoch": 1,
+                "owner": "inspector",
+                "authorized": ["patcher"],
+                "shared": true,
+                "data": {"repo": "order_service", "files": {"pricing.py": "def f(): return 1\n"}}
+            })),
+        );
+        assert_eq!(code, 200, "put={put_res}");
+        let ctx_id = put_res["id"].as_str().unwrap().to_owned();
+
+        let (code, t_insp) = h.request(
+            "POST",
+            "/api/v2/ipc/issue-token",
+            Some(&json!({"tenant_id": "t_shm", "agent": "inspector"})),
+        );
+        assert_eq!(code, 200);
+        let (code, t_patch) = h.request(
+            "POST",
+            "/api/v2/ipc/issue-token",
+            Some(&json!({"tenant_id": "t_shm", "agent": "patcher"})),
+        );
+        assert_eq!(code, 200);
+
+        let (code, sent) = h.request(
+            "POST",
+            "/api/v2/ipc/send",
+            Some(&json!({
+                "tenant_id": "t_shm",
+                "sender": "inspector",
+                "recipient": "patcher",
+                "token": t_insp["token"],
+                "refs": [ctx_id],
+                "payload": {"stage": "inspect_complete"}
+            })),
+        );
+        assert_eq!(code, 200, "sent={sent}");
+        assert_eq!(sent["refs"][0], ctx_id);
+
+        let (code, recv) = h.request(
+            "POST",
+            "/api/v2/ipc/receive",
+            Some(&json!({"tenant_id": "t_shm", "recipient": "patcher", "token": t_patch["token"]})),
+        );
+        assert_eq!(code, 200);
+        let received_ctx = recv["messages"][0]["refs"][0].as_str().unwrap();
+        assert_eq!(received_ctx, ctx_id);
+
+        let (code, lease) = h.request(
+            "POST",
+            "/api/v2/context/open-shared-lease",
+            Some(&json!({
+                "tenant_id": "t_shm",
+                "id": received_ctx,
+                "reader": "patcher",
+                "min_epoch": 1,
+                "bind_live_reader": true
+            })),
+        );
+        assert_eq!(code, 200, "lease={lease}");
+        let lease_id = lease["lease_id"].as_str().unwrap().to_owned();
+        let reader_pid = lease["reader_pid"].as_u64().unwrap() as u32;
+        assert!(Path::new(&format!("/proc/{reader_pid}")).exists());
+        #[cfg(target_os = "linux")]
+        assert_eq!(lease["shared_memfd"], true);
+
+        let (code, rev) = h.request(
+            "POST",
+            "/api/v2/context/revoke-lease",
+            Some(&json!({"tenant_id": "t_shm", "lease_id": lease_id})),
+        );
+        assert_eq!(code, 200, "rev={rev}");
+        assert_eq!(rev["revoked"], true);
+        assert_eq!(rev["acl_revoked"], true);
+        assert!(
+            rev["pids_terminated"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p.as_u64() == Some(u64::from(reader_pid))),
+            "expected bound reader PID terminated: {rev}"
+        );
+
+        let (code, denied) = h.request(
+            "POST",
+            "/api/v2/context/open-shared-lease",
+            Some(&json!({"tenant_id": "t_shm", "id": ctx_id, "reader": "patcher"})),
+        );
+        assert_eq!(code, 403, "revoked reader must be denied: {denied}");
     }
 }

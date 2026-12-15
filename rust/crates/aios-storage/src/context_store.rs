@@ -1058,6 +1058,19 @@ impl ContextStore {
         )
     }
 
+    pub fn owner_and_tenant(&self, id: &str) -> Result<(String, String)> {
+        let rec = self.record(id)?;
+        let owner = rec.metadata["owner_agent"]
+            .as_str()
+            .unwrap_or("unknown")
+            .to_owned();
+        let tenant = rec.metadata["tenant_id"]
+            .as_str()
+            .unwrap_or("default")
+            .to_owned();
+        Ok((owner, tenant))
+    }
+
     pub fn stats(&self) -> Result<Value> {
         let index_bytes = fs::metadata(&self.index)?.len();
         let saving = if self.logical_bytes == 0 {

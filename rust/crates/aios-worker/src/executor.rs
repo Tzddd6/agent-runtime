@@ -87,6 +87,7 @@ def _apply_sandbox_rlimits():
             (resource.RLIMIT_CPU, 20, 25),
             (resource.RLIMIT_FSIZE, 8 * 1024 * 1024, 8 * 1024 * 1024),
             (resource.RLIMIT_NOFILE, 64, 64),
+            (resource.RLIMIT_CORE, 0, 0),
         ):
             try:
                 cur_s, cur_h = resource.getrlimit(kind)
@@ -98,7 +99,21 @@ def _apply_sandbox_rlimits():
         pass
 
 
+def _enforce_default_network_block(operation):
+    if operation == 'web.fetch':
+        return
+    import socket
+
+    def _blocked_socket(*_args, **_kwargs):
+        raise PermissionError('Network access blocked by AIOS default code-execution sandbox')
+
+    socket.socket = _blocked_socket
+    if hasattr(socket, 'create_connection'):
+        socket.create_connection = _blocked_socket
+
+
 def execute(engineering, operation, parameters, stats=None):
+    _enforce_default_network_block(operation)
     if operation == 'project.test':
         project = parameters.get('project', 'pricing')
         spec = engineering.manifest(project)
@@ -1783,29 +1798,69 @@ impl NativeExecutor {
         if let Some(policy) = &self.sandbox_policy {
             return Ok(Some(policy.clone()));
         }
-        if !verify_zip || self.manager.root().is_none() {
+        if verify_zip && self.manager.root().is_none() {
             return Ok(None);
         }
-        // The online delivery path runs archive tests with a strict Landlock
-        // policy. Only the owned attempt workspace is writable; the
-        // interpreter and loader can be read/executed from system paths.
-        let mut policy = aios_proto::SandboxPolicy::default();
-        policy.landlock.enabled = true;
-        policy.landlock.strict = true;
-        let workspace = request.directory.canonicalize()?;
-        let interpreter = self.config.python.canonicalize()?;
-        policy
-            .landlock
-            .read_write_paths
-            .push(workspace.display().to_string());
-        policy
-            .landlock
-            .read_write_paths
-            .push("/dev/null".to_owned());
-        policy
-            .landlock
-            .read_only_paths
-            .push("/dev/urandom".to_owned());
+        if !cfg!(target_os = "linux") && !verify_zip {
+            return Ok(None);
+        }
+        // Apply workspace-scoped Landlock + strict seccomp/capability policy by
+        // default across Linux worker paths (strict Landlock on ZIP verification;
+        // fail-closed seccomp/rlimit fallback when kernel lacks Landlock).
+        let is_web_fetch = request.operation == Operation::WebFetch;
+        let mut policy = aios_proto::SandboxPolicy {
+            no_new_privs: true,
+            rlimits: aios_proto::RlimitPolicy {
+                core_bytes: Some(0),
+                nofile: Some(128),
+                fsize_bytes: Some(64 * 1024 * 1024),
+                ..Default::default()
+            },
+            landlock: aios_proto::LandlockPolicy {
+                enabled: true,
+                strict: verify_zip,
+                allow_net_connect_ports: if is_web_fetch { vec![80, 443] } else { Vec::new() },
+                ..Default::default()
+            },
+            namespaces: aios_proto::NamespacePolicy {
+                strict: !is_web_fetch,
+                ..Default::default()
+            },
+        };
+        let workspace = if verify_zip {
+            request.directory.canonicalize()?
+        } else {
+            request
+                .directory
+                .canonicalize()
+                .unwrap_or_else(|_| request.directory.clone())
+        };
+        let interpreter = if verify_zip {
+            self.config.python.canonicalize()?
+        } else {
+            self.config
+                .python
+                .canonicalize()
+                .unwrap_or_else(|_| self.config.python.clone())
+        };
+        if workspace.exists() {
+            policy
+                .landlock
+                .read_write_paths
+                .push(workspace.display().to_string());
+        }
+        if Path::new("/dev/null").exists() {
+            policy
+                .landlock
+                .read_write_paths
+                .push("/dev/null".to_owned());
+        }
+        if Path::new("/dev/urandom").exists() {
+            policy
+                .landlock
+                .read_only_paths
+                .push("/dev/urandom".to_owned());
+        }
         for path in ["/usr", "/lib", "/lib64"] {
             if Path::new(path).is_dir() {
                 policy.landlock.exec_paths.push(path.to_owned());
@@ -1817,24 +1872,44 @@ impl NativeExecutor {
                 .read_only_paths
                 .push("/etc/ld.so.cache".to_owned());
         }
+        if !verify_zip {
+            if let Ok(proj) = self.config.project_root.canonicalize() {
+                let text = proj.display().to_string();
+                if !policy.landlock.read_only_paths.contains(&text) {
+                    policy.landlock.read_only_paths.push(text);
+                }
+            }
+            if let Some(worker_dir) = self.config.worker_binary.parent() {
+                if worker_dir.is_dir() {
+                    let text = worker_dir.display().to_string();
+                    if !policy.landlock.exec_paths.contains(&text) {
+                        policy.landlock.exec_paths.push(text);
+                    }
+                }
+            }
+        }
         if let Some(prefix) = interpreter.parent().and_then(Path::parent) {
             if prefix == Path::new("/") {
-                return Err(ExecutorError::InvalidRequest(
-                    "delivery verification python prefix cannot be filesystem root".to_owned(),
-                ));
-            }
-            let text = prefix.display().to_string();
-            if !policy.landlock.exec_paths.contains(&text) {
-                policy.landlock.exec_paths.push(text);
+                if verify_zip {
+                    return Err(ExecutorError::InvalidRequest(
+                        "delivery verification python prefix cannot be filesystem root".to_owned(),
+                    ));
+                }
+            } else {
+                let text = prefix.display().to_string();
+                if !policy.landlock.exec_paths.contains(&text) {
+                    policy.landlock.exec_paths.push(text);
+                }
             }
         }
         if let Some(prefix) = self.config.python.parent().and_then(Path::parent) {
             if prefix == Path::new("/") {
-                return Err(ExecutorError::InvalidRequest(
-                    "delivery verification python prefix cannot be filesystem root".to_owned(),
-                ));
-            }
-            if prefix.is_dir() {
+                if verify_zip {
+                    return Err(ExecutorError::InvalidRequest(
+                        "delivery verification python prefix cannot be filesystem root".to_owned(),
+                    ));
+                }
+            } else if prefix.is_dir() {
                 let text = prefix.display().to_string();
                 if !policy.landlock.exec_paths.contains(&text)
                     && !policy.landlock.read_only_paths.contains(&text)

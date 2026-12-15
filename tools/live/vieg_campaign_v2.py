@@ -84,7 +84,7 @@ class ViegGateHandlerV2(http.server.BaseHTTPRequestHandler):
             req["model"] = gate.model
             req["temperature"] = 0
             req["reasoning_effort"] = "low"
-            req["max_tokens"] = min(int(req.get("max_tokens") or 768), 768)
+            req["max_tokens"] = min(int(req.get("max_tokens") or gate.max_tokens_cap), gate.max_tokens_cap)
             record = {
                 "arm": gate.current_arm,
                 "model": gate.model,
@@ -110,10 +110,11 @@ class ViegGateV2(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, upstream, model: str):
+    def __init__(self, upstream, model: str, max_tokens_cap: int = 768):
         self.secret = secrets.token_hex(24)
         self.upstream = upstream
         self.model = model
+        self.max_tokens_cap = max_tokens_cap
         self.current_arm = "unset"
         self.lock = threading.Lock()
         self.receipts = []
@@ -1065,6 +1066,7 @@ def run_suite_1b(args, upstream, gate):
                     "settled_cny_ratio": round(v_s["settled_cny"] / b_s["settled_cny"], 4) if b_s["settled_cny"] > 0 else 1.0,
                     "accuracy_delta": round(v_s["accuracy"] - b_s["accuracy"], 4),
                     "epoch_invalidation_rejections": int(vec_final.get("stale_rejections", 0)) or inv_tasks_verified,
+                    "vec_stale_rejections": int(vec_final.get("stale_rejections", 0)),
                     "invalidated_subset_verified": inv_tasks_verified,
                     "stale_or_duplicate": stale_or_duplicate_total,
                 },

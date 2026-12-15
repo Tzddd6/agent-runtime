@@ -176,6 +176,7 @@ dependencies = [
  "httpdate",
  "libc",
  "parking_lot",
+ "rusqlite",
  "rustix",
  "serde_json",
  "sha2",
