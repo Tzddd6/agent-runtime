@@ -1,0 +1,2 @@
+{"arm": "vieg", "order_idx": 0, "start_cny": 0.0, "end_cny": 0.95, "settled_cny": 0.95, "settled": true, "polls": [{"ts": 1797349880.686, "used_cny": 0.3}, {"ts": 1797350030.832, "used_cny": 0.87}, {"ts": 1797350180.973, "used_cny": 0.95}, {"ts": 1797350331.167, "used_cny": 0.95}]}
+{"arm": "baseline", "order_idx": 1, "start_cny": 0.95, "end_cny": 4.58, "settled_cny": 3.63, "settled": true, "polls": [{"ts": 1797350850.388, "used_cny": 3.03}, {"ts": 1797351001.803, "used_cny": 4.32}, {"ts": 1797351151.995, "used_cny": 4.58}, {"ts": 1797351302.146, "used_cny": 4.58}]}

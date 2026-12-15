@@ -47,7 +47,7 @@ CPU 和内存在进程退出后可以再分配，模型调用一旦消耗便占�
 - **Suite 2 / 3A / 3B（Tier 1 跨主机 + 真实 `step-5` 崩溃恢复）**：32 读者 `sealed` 相对原生 Rust 拷贝在 NN 降 **`87.70% / 87.71%`**（`52.68 / 52.64 vs 428.48 / 428.44 MiB`），在 `host2_repro` 降 **`86.64%`**（`57.97 vs 433.86 MiB`）；`1,087` 次真实 `aiosd` 故障恢复 **100%**（OS CPU 在 NN `−41.31% / −39.05%`，在 `host2_repro` `−48.78%`）；Suite 3B `24` 组真实 `step-5` `SIGKILL` 后调用 **`−75.00% / −73.96%`**、Token **`−87.36% / −87.71%`**、恢复 `100%`、`0` 重复副作用。
 - **Suite 4（Tier 2 冻结真实轨迹回放 + Tier 3 合成模型 + 自测与模糊探针）**：回放冻结 Suite 1A `trace.json` 的 `live_admission` 系统消融实现按时 **`+85.71% / +87.36%`**（`host2_repro` **`+85.16%`**）、成本 **`−74.58% / −74.70%`**（`host2_repro` **`−74.51%`**）；同信息 8 策略 `joint2` 按时 `220/576`（#1，Jain `0.9352`）；`200` 结构化 + `100` 随机模糊安全探针 = **`300/300` 拒绝**（`0` 逃逸/跨租户泄漏）；沙箱开销在 NN 为 `−0.28% / +0.24%`（CI 跨零），在 Ubuntu `host2_repro` 为 **`+6.65%`**。
 
-## V3.0 运行时完整架构与端到端多文件修复应用（`v3.0-prereg`）
+## V3 运行时完整架构与 NN 实时 DeepSeek 端到端验证（`v3.0-prereg` → `v3.7-prereg`）
 
 围绕 11 项系统与架构缺口，在 [`vieg_api.rs`](../rust/crates/aios-web/src/bin/aiosd/vieg_api.rs)、[`vec_store.rs`](../rust/crates/aios-storage/src/vec_store.rs)、[`engine.rs`](../rust/crates/aios-workflow/src/engine.rs)、[`reconciler.rs`](../rust/crates/aios-workflow/src/reconciler.rs)、[`executor.rs`](../rust/crates/aios-worker/src/executor.rs)、[`aios-worker.rs`](../rust/crates/aios-worker/src/bin/aios-worker.rs) 与 [`aios/apps/`](../aios/apps/repo_repair_app.py) 完成全量实现与双平台验证（Ubuntu 本地 + NN openEuler `v3-final-build` + 跨主机验证，详见 [NN_ARCHITECTURE.md](NN_ARCHITECTURE.md) 与 [IMPACT.md](IMPACT.md) 第 6 节）：
 
@@ -55,7 +55,7 @@ CPU 和内存在进程退出后可以再分配，模型调用一旦消耗便占�
 2. **动态规划与在线受限调度**：`ViegTaskExecutor` 对 `dynamic_plan: true` 的模型 JSON 输出执行安全白名单校验并由 `engine.rs` 实时展开 DAG 并重连 Join 边；`/api/v2/workflows/admit-batch` 直接驱动 `aios-scheduler`（`joint2` / `drf` / `edf` / `fifo`）在受限 CPU/内存/调用预算下并发调度真实工作流并输出逐单准入决策日志。
 3. **自治恢复、默认沙箱与共享句柄闭环**：`AttachRunning` 通过原子 `.result.json` 回执与 `process_group://` cmdline 身份核验在 `aiosd` 重启后自治提交存活孤儿产物；`aios-worker --sandbox-exec` 与默认 `sandbox_for` 对通用代码执行与多文件单测启用 Landlock / openEuler namespace+seccomp 隔离；主应用流经 `aios-ipc` `refs` 传递密封 `memfd` 句柄并在 `/api/v2/context/revoke-lease` 中立即回收 ACL 且终止绑定读者进程；明确文档化“受管外部副作用至多一次（Managed At-Most-Once）”。
 4. **持久 VEC 审计与真实 Epoch 拒绝**：`VecStore` 所有计数器（`vec_meta`）、事件审计流（`vec_audit_log` / `/api/v2/vec/audit-log`）与租户预算（`tenant_budgets.sqlite3`）跨 `SIGKILL` 持久化；`invalidate_tenant_epoch` 采用软撤权（`revoked = 1`），`lookup_verified` 在真实失效命中时递增 `stale_rejections` 并强制干净重算。
-5. **诚实状态标注**：本地与 NN openEuler（`CPUQuota=200% MemoryMax=1G`）上控制后端端到端实测与负向安全探针全部通过（[audit_report_v3_controlled.json](data/v3_formal/audit_report_v3_controlled.json)，`"passed": true`）；因 NN 上 Step API Key 在服务端被禁用（`HTTP 403: API Key is disabled`），`v3.0-prereg` 下的实时 `step-5` 云端复测待密钥恢复后执行。
+5. **NN 控制与实时云端双套全绿验收（`v3.0-prereg` 与 `v3.7-prereg`）**：NN 控制后端路径通过 [audit_report_v3_controlled.json](data/v3_formal/audit_report_v3_controlled.json)（`"passed": true`）；针对 Step API Key 禁用阻塞，按用户要求统一采用 **DeepSeek 官方 API（`api.deepseek.com` / `deepseek-flash`，`/user/balance` CNY 结算）** 在 NN openEuler（`CPUQuota=200% MemoryMax=1G`、同版 `v3-final-build`）完成全部实时端到端实测：`repo_repair_app` 4 仓库 × 3 阶段 `12/12` 通过、`joint2` `4/4` 按时 vs `fifo` `1/4`、`3` 类 OS 运行时探针全过；`Suite 1B` 扣费 `0.11 vs 0.25 CNY`（`0.44×`）、调用 `−27.78%`、真实 `vec_stale_rejections = 32`；`Suite 1A` 扣费 `0.95 vs 3.63 CNY`（`0.2617×`、`−73.83%`）、调用 `−53.69%`、Token `−85.29%`、`P95` `0.8645×`、准确率 `1.0 vs 1.0`、跨中场重启持久 VEC 校验 **`2,351 / 2,351`**（`failed = 0`），经本地与 NN 全二进制校验全部通过（[audit_report_v3.json](data/v3_formal/audit_report_v3.json)，`"passed": true`）。
 
 ## 提交材料
 

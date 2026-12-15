@@ -1,0 +1,10 @@
+{
+  "root": "docs/data/v3_formal",
+  "prereg_version": "v3.7",
+  "skip_binary_files": true,
+  "audited_targets": [
+    "nn_v3"
+  ],
+  "passed": true,
+  "failures": []
+}

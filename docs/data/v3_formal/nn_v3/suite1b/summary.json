@@ -1,0 +1,42 @@
+{
+  "suite": "1b",
+  "model": "deepseek-flash",
+  "arm_order": "vieg_first",
+  "duration_sec": 1174.82,
+  "unique_tasks": 32,
+  "stages": 3,
+  "baseline": {
+    "tasks": 32,
+    "stage_runs": 96,
+    "calls": 288,
+    "prompt_tokens": 213857,
+    "total_tokens": 235007,
+    "prompt_bytes": 681894,
+    "avg_prompt_tokens_per_call": 742.559,
+    "accuracy": 1.0,
+    "vec_hits": 0,
+    "settled_cny": 0.25
+  },
+  "vieg": {
+    "tasks": 32,
+    "stage_runs": 96,
+    "calls": 208,
+    "prompt_tokens": 54710,
+    "total_tokens": 69627,
+    "prompt_bytes": 165203,
+    "avg_prompt_tokens_per_call": 263.029,
+    "accuracy": 1.0,
+    "vec_hits": 136,
+    "settled_cny": 0.11
+  },
+  "comparison": {
+    "step_calls_delta_pct": -27.78,
+    "tokens_delta_pct": -70.37,
+    "settled_cny_ratio": 0.44,
+    "accuracy_delta": 0.0,
+    "epoch_invalidation_rejections": 32,
+    "vec_stale_rejections": 32,
+    "invalidated_subset_verified": 8,
+    "stale_or_duplicate": 0
+  }
+}
