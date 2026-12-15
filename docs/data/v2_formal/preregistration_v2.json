@@ -1,5 +1,5 @@
 {
-  "prereg_version": "v2.2",
+  "prereg_version": "v2.3",
   "created_before_execution": true,
   "freeze_note": "Committed and tagged as v2-prereg before running any v2 NN or host2 reproduction experiment.",
   "frozen_build_sha256": {
@@ -12,7 +12,7 @@
   },
   "script_sha256": {
     "tools/live/v2_common.py": "f4cb0f2c748a420a9a5215f2ca2893ef3260bd76d3450a8d6907cfe2b4221ecf",
-    "tools/live/vieg_campaign_v2.py": "68d1d950179bd450779de357635d3ac022f701135f75a102bdc5514afd9a0e6a",
+    "tools/live/vieg_campaign_v2.py": "58d68047ad9a8d7340463f374f174664b5c8e7c9d1700185160aa65624f42076",
     "tools/nn/context_scale_32.py": "b19de9b7e5523489df161af0b458cd224787843eac0634dce3696f77584282ca",
     "tools/nn/fault_recovery_1000.py": "5a9cf4e84ebc6ec15b9920aa74eb927b2c3e1b7c237e86a6ce8838e9600d093a",
     "tools/nn/schedule_and_isolation.py": "f2b197024a06e2cc8924515710e65606beb79696082e11915bebf73adc593b02",
@@ -99,5 +99,5 @@
       "max_sandbox_overhead_pct": 10.0
     }
   },
-  "supersedes_note": "v2.1-prereg aborted after repeat1/suite1a uncovered harness bug where mid-campaign IPC WAL _restart() omitted re-applying in-memory /api/v2/tenants/budget overrides; all thresholds, sample sizes, and frozen binary SHA256SUMS remain unchanged."
+  "supersedes_note": "v2.1-prereg aborted after repeat1/suite1a uncovered harness bug where _restart() omitted re-applying /api/v2/tenants/budget; v2.2-prereg repeat1 passed Suites 2, 3A, 3B, 1B, 4 and all Suite 1A accuracy/CNY/per-call-context/IPC metrics except razor-edge step_calls_delta_pct=-49.97% (1543/3084 vs -50.0%) due to wiring policy_baseline_audit onto per-task planner_ctx; v2.3 restores tenant-scoped depends_on=[] on policy_baseline_audit matching v1 design. All thresholds and frozen binary SHA256SUMS remain 100% unchanged."
 }

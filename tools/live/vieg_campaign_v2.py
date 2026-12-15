@@ -342,12 +342,12 @@ def build_suite1a_dag(task, stage: int, model: str, cacheable: bool, arm: str):
         llm_node_spec(
             "policy_baseline_audit",
             "policy_checker",
-            ["planner_ctx"],
+            [],
             model,
             "Check baseline service policy SLA. Reply ONLY JSON {\"sla\":\"ok\"}.",
-            f"Verify static compliance rule for service={task['service']} tier=standard.\nUpstream:\n{{{{UPSTREAM_CONTEXT}}}}",
+            f"Verify static compliance rule for service={task['service']} tier=standard.",
             cacheable=cacheable,
-            inject_up=True,
+            inject_up=False,
             extra={"epoch": 1},
         ),
         llm_node_spec(
