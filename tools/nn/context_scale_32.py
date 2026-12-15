@@ -424,7 +424,7 @@ def campaign(args):
                     finally:
                         print(json.dumps(row, allow_nan=False), file=stream, flush=True)
                     rows.append(row)
-                if count == 32 and block >= args.warmup:
+                if count == 32 and block >= args.warmup and not getattr(args, "native_only", False):
                     py_row = dict(
                         readers=32,
                         side="PY",
@@ -453,6 +453,8 @@ def campaign(args):
         g32 = groups["32"]
         sealed_mib = g32["sealed"]["pss_bytes"]["median"] / 2**20
         copy_mib = g32["copy"]["pss_bytes"]["median"] / 2**20
+        native_saving_pct = round(100.0 * (copy_mib - sealed_mib) / copy_mib, 2) if copy_mib else 0.0
+        native_ratio = round(copy_mib / sealed_mib, 3) if sealed_mib else 0.0
         py_pss = sorted(r["pss_bytes"] for r in python_copy_rows)
         py_mib = (median(py_pss) / 2**20) if py_pss else 0.0
         if py_pss:
@@ -467,9 +469,14 @@ def campaign(args):
                 },
             }
         targets_met = {
+            "native_only": bool(getattr(args, "native_only", False)),
             "readers_32_sealed_pss_mib": round(sealed_mib, 3),
             "readers_32_rust_copy_pss_mib": round(copy_mib, 3),
             "readers_32_copy_pss_mib": round(copy_mib, 3),
+            "sealed_vs_native_copy_saving_pct": native_saving_pct,
+            "native_copy_ratio": native_ratio,
+            "sealed_le_80_mib": sealed_mib <= 80.0,
+            "saving_ge_80_pct": native_saving_pct >= 80.0,
             "readers_32_python_copy_pss_mib": round(py_mib, 3),
             "sealed_vs_python_copy_saving_pct": round(100.0 * (py_mib - sealed_mib) / py_mib, 2) if py_mib else 0.0,
             "sealed_le_100_mib": sealed_mib <= 100.0,
@@ -478,6 +485,13 @@ def campaign(args):
             "acl_isolation_100pct": all(r["acl_denied"] for r in rows),
             "digest_integrity_100pct": all(r["context_sha256"] == EXPECTED for r in rows),
         }
+    sys.path.insert(0, str(SCRIPT.resolve().parents[2] / "tools/live"))
+    from v2_common import collect_env_meta  # noqa: E402
+
+    save(
+        args.out / "env_meta.json",
+        collect_env_meta("suite2", {"native_only": bool(getattr(args, "native_only", False)), "readers": readers_list}),
+    )
     summary = {
         "kind": "context_transport_scale_32",
         "total_runs": len(rows),
@@ -534,6 +548,7 @@ def main():
     parser.add_argument("--readers-list", default=",".join(str(x) for x in DEFAULT_READERS))
     parser.add_argument("--warmup", type=int, default=DEFAULT_WARMUP)
     parser.add_argument("--blocks", type=int, default=DEFAULT_BLOCKS)
+    parser.add_argument("--native-only", action="store_true", help="Skip legacy Python JSON/base64 copy baseline and gate against native Rust copy")
     parser.add_argument("--readers", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--arm", choices=tuple(ARMS.values()) + ("python_copy",), help=argparse.SUPPRESS)
     args = parser.parse_args()

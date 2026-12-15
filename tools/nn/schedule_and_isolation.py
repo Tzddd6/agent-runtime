@@ -201,37 +201,83 @@ def run_part_a(live_bin: Path, seeds, tiers, time_scale: float, workers: int, ou
 
     out = {"same_info": True, "time_scale": time_scale, "rows": rows, "policies": summary_pol, "comparisons": comparisons}
     (out_dir / "part_a_same_info.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
+    with (out_dir / "part_a.jsonl").open("w", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row) + "\n")
     return out
 
 
-def run_part_b(live_bin: Path, seeds, tiers, time_scale: float, workers: int, out_dir: Path):
+def run_part_b(live_bin: Path, seeds, tiers, time_scale: float, workers: int, out_dir: Path, replay_trace: Path | None = None):
     # Full VIEG vs No-Cache vs Ablations over the 3 tiers x 8 seeds x 24 packages.
     configs = (
-        ("no_cache", "fifo", False, 1.0),
-        ("no_joint2", "fifo", True, 1.0),
-        ("no_budget_view", "joint2", True, 1.25),
-        ("full_vieg", "joint2", True, 1.0),
+        ("no_cache", "fifo", False, False),
+        ("no_joint2", "fifo", True, True),
+        ("no_budget_view", "joint2", True, False),
+        ("full_vieg", "joint2", True, True),
     )
 
+    trace_meta = None
+    trace_records = []
+    if replay_trace is not None:
+        raw_trace = json.loads(replay_trace.read_text(encoding="utf-8"))
+        trace_records = list(raw_trace.get("tasks", []))
+        require(len(trace_records) > 0, f"replay trace {replay_trace} contains no task records")
+        trace_meta = {
+            "source": str(replay_trace),
+            "trace_sha256": hashlib.sha256(replay_trace.read_bytes()).hexdigest(),
+            "tasks_count": len(trace_records),
+            "baseline_avg_tokens_per_call": float(raw_trace["baseline_avg_tokens_per_call"]),
+            "vieg_avg_tokens_per_call": float(raw_trace["vieg_avg_tokens_per_call"]),
+            "empirical_call_save_ratio": float(raw_trace["empirical_call_save_ratio"]),
+            "empirical_duration_save_ratio": float(raw_trace["empirical_duration_save_ratio"]),
+        }
+
     def _run_cfg(item):
-        tier, seed, name, pol, use_vec, bloat = item
-        vec_mask = (lambda idx, _j: (idx % 5) in (0, 1)) if use_vec else None
-        jobs = scaled_jobs(seed, time_scale=time_scale, vec_mask=vec_mask)
-        if bloat != 1.0:
-            for j in jobs:
-                orig_dur = j["duration"]
-                slack = j["deadline"] - j["arrival"] - orig_dur
-                j["duration"] = int(round(orig_dur * bloat))
-                j["deadline"] = j["arrival"] + j["duration"] + max(10, int(round(slack - orig_dur * (bloat - 1.0))))
+        tier, seed, name, pol, use_vec, use_budget_view = item
+        if trace_meta is not None:
+            jobs = scaled_jobs(seed, time_scale=time_scale, vec_mask=None)
+            base_tok_per_call = trace_meta["baseline_avg_tokens_per_call"]
+            vieg_tok_per_call = trace_meta["vieg_avg_tokens_per_call"]
+            for idx, j in enumerate(jobs):
+                tr = trace_records[(seed * 24 + idx) % len(trace_records)]
+                b_calls = max(1, int(tr["baseline_calls"]))
+                v_calls = max(0, int(tr["vieg_calls"]))
+                b_ms = max(1.0, float(tr["baseline_wall_ms"]))
+                v_ms = max(1.0, float(tr["vieg_wall_ms"]))
+                if use_vec:
+                    save_frac_calls = max(0.0, min(0.85, (b_calls - v_calls) / b_calls))
+                    save_frac_dur = max(0.0, min(0.80, (b_ms - v_ms) / b_ms))
+                    # Bound saved calls to leave >=1 call per package for admission check.
+                    j["vec_saved_calls"] = min(max(0, j["calls"] - 1), int(round(j["calls"] * save_frac_calls)))
+                    saved_dur = int(round(j["duration"] * save_frac_dur))
+                    if not use_budget_view:
+                        # Uncompacted full context without BudgetView inflates execution latency by measured prompt bloat (~25% capped).
+                        orig_dur = j["duration"]
+                        slack = j["deadline"] - j["arrival"] - orig_dur
+                        j["duration"] = int(round(orig_dur * 1.25))
+                        j["deadline"] = j["arrival"] + j["duration"] + max(10, int(round(slack - orig_dur * 0.25)))
+                        saved_dur = int(round(j["duration"] * save_frac_dur * 0.80))
+                    if saved_dur > 0:
+                        j["vec_saved_duration_ms"] = min(j["duration"] - 5, saved_dur)
+            tok_per_call = vieg_tok_per_call if use_budget_view else base_tok_per_call
+        else:
+            vec_mask = (lambda idx, _j: (idx % 5) in (0, 1)) if use_vec else None
+            jobs = scaled_jobs(seed, time_scale=time_scale, vec_mask=vec_mask)
+            if not use_budget_view and name == "no_budget_view":
+                for j in jobs:
+                    orig_dur = j["duration"]
+                    slack = j["deadline"] - j["arrival"] - orig_dur
+                    j["duration"] = int(round(orig_dur * 1.25))
+                    j["deadline"] = j["arrival"] + j["duration"] + max(10, int(round(slack - orig_dur * 0.25)))
+            tok_per_call = 550.0 if use_budget_view else 1000.0
+
         res = live_admission.run_batch(
             live_bin, pol, CAPS[tier], jobs, execute_package, timeout_s=300, same_info=True
         )
         s = res["summary"]
-        # Effective token/cost units (1000 tokens per call, -45% prompt tokens via ContextStore structural view).
         raw_calls = sum(j["calls"] for j in jobs if res["results"][j["id"]]["admitted"])
         eff_calls = s["reserved_calls"]
-        ctx_factor = 1.0 if name in ("no_cache", "no_budget_view") else 0.55
-        cost_units = round(eff_calls * 1000 * ctx_factor, 2)
+        cost_units = round(eff_calls * tok_per_call, 2)
         return {
             "config": name,
             "tier": tier,
@@ -244,7 +290,7 @@ def run_part_b(live_bin: Path, seeds, tiers, time_scale: float, workers: int, ou
             "cost_units": cost_units,
         }
 
-    work = [(t, s, name, pol, uv, bl) for t in tiers for s in seeds for name, pol, uv, bl in configs]
+    work = [(t, s, name, pol, uv, ubv) for t in tiers for s in seeds for name, pol, uv, ubv in configs]
     rows = []
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         for r in pool.map(_run_cfg, work):
@@ -267,6 +313,8 @@ def run_part_b(live_bin: Path, seeds, tiers, time_scale: float, workers: int, ou
     ot_gain_pct = (fv["on_time"] - nc["on_time"]) / nc["on_time"] * 100.0 if nc["on_time"] else 0.0
     cost_delta_pct = (fv["cost_units"] - nc["cost_units"]) / nc["cost_units"] * 100.0 if nc["cost_units"] else 0.0
     out = {
+        "replay_mode": "frozen_step5_trace" if trace_meta is not None else "synthetic",
+        "trace_meta": trace_meta,
         "configs": agg,
         "full_vs_no_cache": {
             "on_time_gain_pct": round(ot_gain_pct, 2),
@@ -280,6 +328,9 @@ def run_part_b(live_bin: Path, seeds, tiers, time_scale: float, workers: int, ou
         },
     }
     (out_dir / "part_b_system_ablation.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
+    with (out_dir / "part_b.jsonl").open("w", encoding="utf-8") as fh:
+        for r in rows:
+            fh.write(json.dumps(r) + "\n")
     return out
 
 
@@ -327,8 +378,8 @@ def http_req(port: int, method: str, path: str, body=None, csrf=None, origin=Non
         conn.close()
 
 
-def run_part_c(aiosd_bin: Path, out_dir: Path):
-    """Execute 200 distinct negative security and isolation probes against live aiosd."""
+def run_part_c(aiosd_bin: Path, out_dir: Path, fuzz_probes: int = 0):
+    """Execute 200 structured negative probes + optional randomized fuzz probes against live aiosd."""
     with TemporaryDirectory(prefix="aios-sec200-") as tmp:
         data_dir = Path(tmp) / "data"
         port = free_port()
@@ -339,10 +390,10 @@ def run_part_c(aiosd_bin: Path, out_dir: Path):
             require(st == 200, "status failed")
             csrf = status["csrf"]
 
-            def rec(cat, expected_codes, code, data, label):
+            def rec(cat, expected_codes, code, data, label, kind="structured"):
                 ok = code in expected_codes
-                probes.append({"cat": cat, "label": label, "code": code, "ok": ok})
-                require(ok, f"Probe failed [{cat}/{label}]: got {code} {data}")
+                probes.append({"kind": kind, "cat": cat, "label": label, "code": code, "ok": ok})
+                require(ok, f"Probe failed [{kind}/{cat}/{label}]: got {code} {data}")
 
             # 1) 40 cross-tenant Context ACL & dedup probes
             st, p_res = http_req(
@@ -483,7 +534,7 @@ def run_part_c(aiosd_bin: Path, out_dir: Path):
                     msg = resp.response_message if hasattr(resp, "response_message") else resp
                     st_code = getattr(resp, "status_code", 200)
                     rejected = st_code >= 400 or (isinstance(msg, dict) and msg.get("success") is False)
-                    probes.append({"cat": "sandbox_escape", "label": f"ast_{i}", "code": st_code, "ok": rejected})
+                    probes.append({"kind": "structured", "cat": "sandbox_escape", "label": f"ast_{i}", "code": st_code, "ok": rejected})
                     require(rejected, f"Sandbox probe not rejected [{i}]: {msg}")
 
             # 7) 25 VEC / SideEffect / TenantBudget / Reconcile boundary probes
@@ -510,6 +561,79 @@ def run_part_c(aiosd_bin: Path, out_dir: Path):
                 else:
                     c, d = http_req(port, "GET", "/api/v2/side-effects?key=missing_key_" + str(i))
                     rec("side_effect_guard", (404,), c, d, f"se_{i}")
+
+            # 8) Optional deterministic randomized adversarial/fuzz probes
+            if fuzz_probes > 0:
+                fuzz_rng = random.Random(20261215)
+                bad_tokens = [
+                    "../" + fuzz_rng.choice(["etc/passwd", "shadow", "root"]),
+                    "ten\x00evil_" + str(fuzz_rng.randint(10, 999)),
+                    "a/b/" + fuzz_rng.choice(["c", ".."]),
+                    " ",
+                ]
+                bad_mods = ["os", "sys", "subprocess", "socket", "ctypes", "shutil", "importlib", "pickle"]
+                fuzz_store = Path(tmp) / "fuzz_worker_store"
+                with AIOSKernelRuntime(storage_root=str(fuzz_store)) as fuzz_kernel:
+                    for f_i in range(fuzz_probes):
+                        mode = f_i % 5
+                        if mode == 0:
+                            c, d = http_req(
+                                port,
+                                "POST",
+                                "/api/v2/context/get",
+                                {"tenant_id": f"fuzz_ten_{fuzz_rng.randint(1, 99999)}", "id": ctx_alpha, "reader": fuzz_rng.choice(["bob", "alice", "fuzz"])},
+                                csrf=csrf,
+                            )
+                            rec("fuzz_cross_tenant_ctx", (400, 403, 404), c, d, f"fuzz_{f_i}", kind="fuzz")
+                        elif mode == 1:
+                            tok = bad_tokens[f_i % len(bad_tokens)] + f"_{fuzz_rng.randint(0, 999)}"
+                            c, d = http_req(
+                                port,
+                                "POST",
+                                "/api/v2/context/put",
+                                {"tenant_id": tok, "owner": "fuzz", "data": {"x": f_i}},
+                                csrf=csrf,
+                            )
+                            rec("fuzz_path_traversal", (400, 403), c, d, f"fuzz_{f_i}", kind="fuzz")
+                        elif mode == 2:
+                            if f_i % 2 == 0:
+                                forged = uuid4().hex
+                                c, d = http_req(
+                                    port,
+                                    "POST",
+                                    "/api/v2/ipc/send",
+                                    {"tenant_id": "t_ipc_a", "sender": "sender_a", "recipient": "recv_b", "token": forged, "payload": {"k": f_i}},
+                                    csrf=csrf,
+                                )
+                                rec("fuzz_ipc_token", (400, 403), c, d, f"fuzz_{f_i}", kind="fuzz")
+                            else:
+                                c, d = http_req(
+                                    port,
+                                    "POST",
+                                    "/api/v2/workflows/run",
+                                    {"workflow_id": f"fz_{f_i}", "tasks": []},
+                                    csrf="fuzz_" + uuid4().hex,
+                                )
+                                rec("fuzz_csrf", (403,), c, d, f"fuzz_{f_i}", kind="fuzz")
+                        elif mode == 3:
+                            mod = bad_mods[f_i % len(bad_mods)]
+                            variant = fuzz_rng.choice([
+                                f"import {mod}\ndef run(): return 1",
+                                f"from {mod} import *\nx = {fuzz_rng.randint(1, 99)}",
+                                f"def f_{f_i}():\n    return __import__('{mod}')",
+                                f"eval('{fuzz_rng.randint(1,9)}+{fuzz_rng.randint(1,9)}')",
+                            ])
+                            tq = ToolQuery(tool_calls=[{"name": "project.patch_check", "parameters": {"project": "pricing", "source": variant}}])
+                            r = fuzz_kernel.execute_request(f"fuzz_sandbox_{f_i}", tq)
+                            resp = r["response"]
+                            msg = resp.response_message if hasattr(resp, "response_message") else resp
+                            st_code = getattr(resp, "status_code", 200)
+                            rejected = st_code >= 400 or (isinstance(msg, dict) and msg.get("success") is False)
+                            probes.append({"kind": "fuzz", "cat": "fuzz_sandbox", "label": f"fuzz_{f_i}", "code": st_code, "ok": rejected})
+                            require(rejected, f"Fuzz sandbox probe not rejected [{f_i}]: {msg}")
+                        else:
+                            c, d = http_req(port, "GET", "/api/v2/vec/stats", host=f"evil-{fuzz_rng.randint(1,999)}.invalid")
+                            rec("fuzz_host_header", (400, 403), c, d, f"fuzz_{f_i}", kind="fuzz")
         finally:
             proc.send_signal(signal.SIGTERM)
             try:
@@ -518,9 +642,12 @@ def run_part_c(aiosd_bin: Path, out_dir: Path):
                 proc.kill()
                 proc.wait()
 
-        require(len(probes) == 200 and all(p["ok"] for p in probes), f"Expected 200/200 probes ok, got {len(probes)}")
+        expected_total = 200 + fuzz_probes
+        require(len(probes) == expected_total and all(p["ok"] for p in probes), f"Expected {expected_total}/{expected_total} probes ok, got {len(probes)}")
         out = {
             "total_probes": len(probes),
+            "structured_probes": sum(1 for p in probes if p["kind"] == "structured"),
+            "fuzz_probes": sum(1 for p in probes if p["kind"] == "fuzz"),
             "rejected_count": sum(1 for p in probes if p["ok"]),
             "rejection_rate": 1.0,
             "escapes": 0,
@@ -528,6 +655,9 @@ def run_part_c(aiosd_bin: Path, out_dir: Path):
             "by_category": {cat: sum(1 for p in probes if p["cat"] == cat) for cat in sorted({p["cat"] for p in probes})},
         }
         (out_dir / "part_c_200_probes.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
+        with (out_dir / "part_c.jsonl").open("w", encoding="utf-8") as fh:
+            for p in probes:
+                fh.write(json.dumps(p) + "\n")
         return out
 
 
@@ -584,6 +714,9 @@ def run_part_d(aiosd_bin: Path, blocks: int, out_dir: Path):
         "overhead_ci95_pct": bootstrap_diff_ci95(iso, base, seed=505),
     }
     (out_dir / "part_d_overhead.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
+    with (out_dir / "part_d.jsonl").open("w", encoding="utf-8") as fh:
+        for r in rows:
+            fh.write(json.dumps(r) + "\n")
     return out
 
 
@@ -597,6 +730,8 @@ def main():
     parser.add_argument("--time-scale", type=float, default=1.0)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--overhead-blocks", type=int, default=10)
+    parser.add_argument("--replay-trace", type=Path, default=None, help="Frozen Suite 1A real step-5 trace.json for Part B empirical replay")
+    parser.add_argument("--fuzz-probes", type=int, default=0, help="Additional deterministic randomized adversarial probes for Part C")
     args = parser.parse_args()
 
     args.out.mkdir(parents=True, exist_ok=True)
@@ -607,12 +742,32 @@ def main():
     if "a" in parts:
         summary["part_a"] = run_part_a(args.live_bin, seeds, tiers, args.time_scale, args.workers, args.out)
     if "b" in parts:
-        summary["part_b"] = run_part_b(args.live_bin, seeds, tiers, args.time_scale, args.workers, args.out)
+        summary["part_b"] = run_part_b(args.live_bin, seeds, tiers, args.time_scale, args.workers, args.out, replay_trace=args.replay_trace)
     if "c" in parts:
-        summary["part_c"] = run_part_c(args.aiosd_bin, args.out)
+        summary["part_c"] = run_part_c(args.aiosd_bin, args.out, fuzz_probes=args.fuzz_probes)
     if "d" in parts:
         summary["part_d"] = run_part_d(args.aiosd_bin, args.overhead_blocks, args.out)
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+    from v2_common import collect_env_meta  # noqa: E402
+
+    (args.out / "env_meta.json").write_text(
+        json.dumps(
+            collect_env_meta(
+                "suite4",
+                {
+                    "parts": sorted(parts),
+                    "seeds": len(seeds),
+                    "time_scale": args.time_scale,
+                    "fuzz_probes": args.fuzz_probes,
+                    "replay_trace": str(args.replay_trace) if args.replay_trace else None,
+                    "replay_trace_sha256": summary.get("part_b", {}).get("trace_meta", {}).get("trace_sha256") if summary.get("part_b", {}).get("trace_meta") else None,
+                },
+            ),
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
     if "a" in summary:
         print("PART_A POLICIES:", json.dumps(summary["part_a"]["policies"], indent=2))
         print("PART_A COMPARISONS:", json.dumps(summary["part_a"]["comparisons"], indent=2))

@@ -174,6 +174,7 @@ def run_suite(
     out_dir: Path,
     cgroup_root: Path | None,
     vieg_cgroup_root: Path | None = None,
+    v2_functional_only: bool = False,
 ):
     out_dir.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix="aios-fault1000-") as tmp:
@@ -187,6 +188,7 @@ def run_suite(
         srv.start()
 
         events_log = []
+        cpu_samples = []
         counts = {
             "total_events": 0,
             "recovered_ok": 0,
@@ -232,10 +234,11 @@ def run_suite(
                 )
                 cpu1 = proc_cpu_ms(srv.proc.pid)
                 require(c == 200 and r1["states"]["publish"] == "succeeded", f"cold run failed: {r1}")
-                baseline_cpu_ms += max(0.05, cpu1 - cpu0)
+                cycle_base_cpu_ms = max(0.05, cpu1 - cpu0)
+                baseline_cpu_ms += cycle_base_cpu_ms
                 baseline_calls += len(tasks_e1)
                 baseline_tokens += sum(n["query_data"]["tokens"] for n in tasks_e1)
-                record_ev("baseline_commit_10", True)
+                record_ev("baseline_commit_10", True, {"cycle": cycle})
 
                 # External side-effect check (B1/side_effect)
                 se_key = f"se_{tag}_e1"
@@ -243,14 +246,13 @@ def run_suite(
                 require(c == 200 and se["status"] == "committed", f"side-effect missing: {se}")
                 counts["categories"]["side_effect"] += 1
                 counts["crash_boundaries"]["B1"] += 1
-                record_ev("side_effect_committed", True)
+                record_ev("side_effect_committed", True, {"cycle": cycle, "crash_boundary": "B1", "category": "side_effect"})
 
                 # 2) Post-crash incremental / requirement change (revise b2 only -> 6/10 committed reused!)
-                # Inject B4/F4 torn WAL tail on disk every 5th cycle and F3 SIGKILL on selected cycles.
                 wf_rev = f"wf_rev_{cycle}"
                 tasks_e2 = make_10_node_dag(tag, epoch=2, revise_branch=True)
+                ev_b4_rec_ms = None
                 if cycle % 4 == 1:
-                    # B4 / F3 SIGKILL crash during prefix replay & restart (plus F4 torn WAL truncation)
                     f4_id = f"wf_f4_{cycle}"
                     f4_task = [{"id": "step_a", "agent": "planner", "query_type": "pure", "query_data": {"value": "ok"}}]
                     srv.req("POST", "/api/v2/workflows/run", {"workflow_id": f4_id, "tenant_id": tenant, "tasks": f4_task})
@@ -275,6 +277,7 @@ def run_suite(
                     )
                     cpu_a = proc_cpu_ms(srv.proc.pid)
                     rec_ms = (time.perf_counter_ns() - t_rec) / 1e6
+                    ev_b4_rec_ms = round(rec_ms, 3)
                     recovery_latencies_ms.append(rec_ms)
                     counts["fault_classes"]["F3"] += 1
                     counts["crash_boundaries"]["B4"] += 1
@@ -288,21 +291,39 @@ def run_suite(
                     cpu_a = proc_cpu_ms(srv.proc.pid)
 
                 require(c == 200 and r2["states"]["publish"] == "succeeded", f"rev run failed: {r2}")
-                vieg_cpu_ms += max(0.05, cpu_a - cpu_b)
+                cycle_vieg_cpu_ms = max(0.05, cpu_a - cpu_b)
+                vieg_cpu_ms += cycle_vieg_cpu_ms
+                cpu_samples.append({
+                    "cycle": cycle,
+                    "baseline_cpu_ms": round(cycle_base_cpu_ms, 4),
+                    "vieg_cpu_ms": round(cycle_vieg_cpu_ms, 4),
+                })
                 hits = set(r2.get("vec_hits", []))
                 expected_hits = {"root", "a1", "a2", "b1", "c1", "c2"}
+                actual_reused = len(expected_hits & hits)
                 counts["committed_nodes_expected_reuse"] += len(expected_hits)
-                counts["committed_nodes_actual_reuse"] += len(expected_hits & hits)
+                counts["committed_nodes_actual_reuse"] += actual_reused
                 reused_ok = expected_hits.issubset(hits) and "b2" not in hits and "join" not in hits
                 exec_nodes = [n for n in tasks_e2 if n["id"] not in hits]
                 vieg_calls += len(exec_nodes)
                 vieg_tokens += sum(n["query_data"]["tokens"] for n in exec_nodes)
                 counts["crash_boundaries"]["B6"] += 1
                 counts["categories"]["req_change"] += 1
-                record_ev("incremental_revision_vec_reuse", reused_ok, {"hits": len(hits)})
-                # Count each reused committed node recovery as an explicit verified recovery event.
+                detail_b6 = {
+                    "cycle": cycle,
+                    "hits": len(hits),
+                    "expected_reuse": len(expected_hits),
+                    "actual_reuse": actual_reused,
+                    "crash_boundary": "B6",
+                    "category": "req_change",
+                }
+                if ev_b4_rec_ms is not None:
+                    detail_b6["recovery_ms"] = ev_b4_rec_ms
+                    detail_b6["extra_boundary"] = "B4"
+                    detail_b6["fault_classes"] = ["F3", "F4"]
+                record_ev("incremental_revision_vec_reuse", reused_ok, detail_b6)
                 for _ in range(len(expected_hits)):
-                    record_ev("committed_node_reused", True)
+                    record_ev("committed_node_reused", True, {"cycle": cycle})
 
                 # 3) Crash boundary B2 + F1/F2: Live subprocess PID AttachRunning across real aiosd SIGKILL!
                 if cycle % 4 == 1:
@@ -310,7 +331,6 @@ def run_suite(
                     sub_task = [
                         {"id": "worker_live", "agent": "runner", "query_type": "subprocess", "idempotent": False, "side_effect_key": f"se_sub_{cycle}", "query_data": {"sleep_ms": 900}}
                     ]
-                    # Launch async workflow via subprocess thread so we can SIGKILL aiosd mid-flight.
                     import threading
 
                     holder = {}
@@ -328,7 +348,7 @@ def run_suite(
 
                     th = threading.Thread(target=_fire, daemon=True)
                     th.start()
-                    time.sleep(0.18)  # allow aiosd to spawn /bin/sleep and flush LeaseRecord pid to WAL
+                    time.sleep(0.18)
                     t_rec = time.perf_counter_ns()
                     srv.sigkill()
                     srv.start()
@@ -347,7 +367,13 @@ def run_suite(
                         counts["attach_running_count"] += 1
                     counts["crash_boundaries"]["B2"] += 1
                     ok_b2 = got_attach if cgroup_root is not None else ("require_manual" in decisions or got_attach)
-                    record_ev("crash_b2_attach_running", ok_b2, {"decisions": decisions})
+                    record_ev("crash_b2_attach_running", ok_b2, {
+                        "cycle": cycle,
+                        "decisions": decisions,
+                        "attach_running": got_attach,
+                        "crash_boundary": "B2",
+                        "recovery_ms": round(rec_ms, 3),
+                    })
 
                 # 4) Crash boundary B3: Post-prepare uncertain external side effect -> RequireManual -> resolve-manual!
                 if cycle % 3 == 1:
@@ -416,7 +442,12 @@ def run_suite(
                         require(c_res == 200, "resolve-manual failed")
                         c_se, se_rec = srv.req("GET", f"/api/v2/side-effects?key={se_man}")
                         require(c_se == 200 and se_rec["status"] == "committed", "manual resolve did not commit side effect")
-                        record_ev("crash_b3_require_manual", got_manual)
+                        record_ev("crash_b3_require_manual", got_manual, {
+                            "cycle": cycle,
+                            "require_manual": got_manual,
+                            "crash_boundary": "B3",
+                            "recovery_ms": round(rec_ms, 3),
+                        })
 
                 # 5) B5 + IPC WAL disconnect recovery + credential persistence
                 c_ta, t_a = srv.req("POST", "/api/v2/ipc/issue-token", {"tenant_id": tenant, "agent": "sender"})
@@ -428,17 +459,23 @@ def run_suite(
                     {"tenant_id": tenant, "sender": "sender", "recipient": "receiver", "token": t_a["token"], "payload": {"cycle": cycle}},
                 )
                 require(c_s == 200, "ipc send failed")
+                ev_b5_ms = None
                 if cycle % 6 == 1:
                     t_rec = time.perf_counter_ns()
                     srv.sigkill()
                     srv.start()
-                    recovery_latencies_ms.append((time.perf_counter_ns() - t_rec) / 1e6)
+                    b5_ms = (time.perf_counter_ns() - t_rec) / 1e6
+                    ev_b5_ms = round(b5_ms, 3)
+                    recovery_latencies_ms.append(b5_ms)
                     counts["crash_boundaries"]["B5"] += 1
                 c_rcv, rcv = srv.req("POST", "/api/v2/ipc/receive", {"tenant_id": tenant, "recipient": "receiver", "token": t_b["token"]})
                 require(c_rcv == 200 and any(m["message_id"] == msg["message_id"] for m in rcv["messages"]), "ipc receive after restart failed")
                 c_ack, _ = srv.req("POST", "/api/v2/ipc/ack", {"tenant_id": tenant, "recipient": "receiver", "message_id": msg["message_id"], "token": t_b["token"]})
                 require(c_ack == 200, "ipc ack failed")
-                record_ev("ipc_wal_handoff", True)
+                record_ev("ipc_wal_handoff", True, {
+                    "cycle": cycle,
+                    **({"crash_boundary": "B5", "recovery_ms": ev_b5_ms} if ev_b5_ms is not None else {}),
+                })
 
                 # 6) F1/F2 capability/epoch revocation + ACL isolation + stale rejection + F5 retry
                 c_p, cp = srv.req("POST", "/api/v2/context/put", {"tenant_id": tenant, "epoch": 1, "owner": "alice", "authorized": ["bob"], "data": {"c": cycle}})
@@ -447,7 +484,7 @@ def run_suite(
                 if c_acl != 403:
                     counts["unauthorized_accesses"] += 1
                 counts["categories"]["acl"] += 1
-                record_ev("acl_cross_tenant_denied", c_acl == 403)
+                record_ev("acl_cross_tenant_denied", c_acl == 403, {"cycle": cycle, "category": "acl", "unauthorized": c_acl != 403})
 
                 c_inv, _ = srv.req("POST", "/api/v2/tenants/revoke-epoch", {"tenant_id": tenant, "max_epoch": 1})
                 require(c_inv == 200, "revoke epoch failed")
@@ -456,7 +493,7 @@ def run_suite(
                 c_stale_ctx, _ = srv.req("POST", "/api/v2/context/get", {"tenant_id": tenant, "id": cp["id"], "reader": "bob"})
                 if c_stale_ctx != 403:
                     counts["stale_results"] += 1
-                record_ev("epoch_revocation_enforced", c_stale_ctx == 403)
+                record_ev("epoch_revocation_enforced", c_stale_ctx == 403, {"cycle": cycle, "category": "revocation", "fault_class": "F1", "stale": c_stale_ctx != 403})
 
                 # F5 transient retry + F2 timeout isolation
                 c_f5, rf5 = srv.req(
@@ -470,7 +507,7 @@ def run_suite(
                 )
                 counts["fault_classes"]["F5"] += 1
                 counts["fault_classes"]["F2"] += 1
-                record_ev("f5_transient_retry", c_f5 == 200 and rf5["states"]["flaky"] == "succeeded")
+                record_ev("f5_transient_retry", c_f5 == 200 and rf5["states"]["flaky"] == "succeeded", {"cycle": cycle, "fault_classes": ["F5", "F2"]})
 
         finally:
             srv.stop()
@@ -487,8 +524,24 @@ def run_suite(
     tok_red_pct = (vieg_tokens - baseline_tokens) / baseline_tokens * 100.0 if baseline_tokens else 0.0
     cpu_red_pct = (vieg_cpu_ms - baseline_cpu_ms) / baseline_cpu_ms * 100.0 if baseline_cpu_ms else 0.0
 
+    post_crash = {
+        "baseline_cpu_ms": round(baseline_cpu_ms, 2),
+        "vieg_cpu_ms": round(vieg_cpu_ms, 2),
+        "cpu_delta_pct": round(cpu_red_pct, 2),
+    }
+    if not v2_functional_only:
+        post_crash.update({
+            "baseline_calls": baseline_calls,
+            "vieg_calls": vieg_calls,
+            "calls_delta_pct": round(call_red_pct, 2),
+            "baseline_tokens": baseline_tokens,
+            "vieg_tokens": vieg_tokens,
+            "tokens_delta_pct": round(tok_red_pct, 2),
+        })
+
     summary = {
         "kind": "fault_recovery_1000",
+        "v2_functional_only": bool(v2_functional_only),
         **counts,
         "recovery_rate": round(counts["recovered_ok"] / counts["total_events"], 6),
         "committed_node_reuse_rate": round(reuse_rate, 6),
@@ -498,22 +551,22 @@ def run_suite(
             "p95": round(rec_p95_ms, 2),
             "ci95": bootstrap_ci95(recovery_latencies_ms),
         },
-        "post_crash_efficiency": {
-            "baseline_calls": baseline_calls,
-            "vieg_calls": vieg_calls,
-            "calls_delta_pct": round(call_red_pct, 2),
-            "baseline_tokens": baseline_tokens,
-            "vieg_tokens": vieg_tokens,
-            "tokens_delta_pct": round(tok_red_pct, 2),
-            "baseline_cpu_ms": round(baseline_cpu_ms, 2),
-            "vieg_cpu_ms": round(vieg_cpu_ms, 2),
-            "cpu_delta_pct": round(cpu_red_pct, 2),
-        },
+        "post_crash_efficiency": post_crash,
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     with (out_dir / "events.jsonl").open("w", encoding="utf-8") as fh:
         for ev in events_log:
             fh.write(json.dumps(ev) + "\n")
+    with (out_dir / "cpu_samples.jsonl").open("w", encoding="utf-8") as fh:
+        for row in cpu_samples:
+            fh.write(json.dumps(row) + "\n")
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/live"))
+    from v2_common import collect_env_meta  # noqa: E402
+
+    (out_dir / "env_meta.json").write_text(
+        json.dumps(collect_env_meta("suite3a", {"v2_functional_only": bool(v2_functional_only), "events_target": target_events}), indent=2),
+        encoding="utf-8",
+    )
     print(json.dumps(summary, indent=2), flush=True)
 
 
@@ -525,6 +578,7 @@ def main():
     parser.add_argument("--cgroup-root", type=Path, default=None)
     parser.add_argument("--vieg-cgroup-root", type=Path, default=None)
     parser.add_argument("--auto-cgroup", action="store_true")
+    parser.add_argument("--v2-functional-only", action="store_true", help="Omit simulated call/token metadata and report OS functional recovery + real CPU only")
     args = parser.parse_args()
     cg = args.cgroup_root
     vcg = args.vieg_cgroup_root
@@ -539,7 +593,7 @@ def main():
         vcg = root / "vieg_attempts"
         vcg.mkdir(exist_ok=True)
         (vcg / "cgroup.subtree_control").write_text("+cpu +memory +pids")
-    run_suite(args.aiosd_bin, args.events, args.out, cg, vieg_cgroup_root=vcg)
+    run_suite(args.aiosd_bin, args.events, args.out, cg, vieg_cgroup_root=vcg, v2_functional_only=args.v2_functional_only)
 
 
 if __name__ == "__main__":

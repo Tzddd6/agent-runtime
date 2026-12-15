@@ -1,0 +1,101 @@
+{
+  "prereg_version": "v2.0",
+  "created_before_execution": true,
+  "freeze_note": "Committed and tagged as v2-prereg before running any v2 NN or host2 reproduction experiment.",
+  "frozen_build_sha256": {
+    "_aios_native.so": "2abeb67621c3aa363d2b6f26c701a4d853522918a2af03d1c8e8ee3bc10b91a9",
+    "aiosd": "e079e9446cb9f4dfe2a0a842f0010ba9bfdebdff40d76da7634916e368ddf99f",
+    "aios-worker": "ce657d2fbacd62585a459859eb943079fe42369b1fc1d90d1af7ed66b48e83b7",
+    "aios-worker-v3": "1d348811488909e2244a4230718c16ed138cf2959f55d2fba852d87eb54400a9",
+    "live_admission": "8546a1f099063a37f00d6d35ff025ad2ef4dce0d57250ac0ce4b76792374678d"
+  },
+  "script_sha256": {
+    "tools/live/v2_common.py": "f4cb0f2c748a420a9a5215f2ca2893ef3260bd76d3450a8d6907cfe2b4221ecf",
+    "tools/live/vieg_campaign_v2.py": "521c40a63db042e8e03e4d479664366b1f98de41db8174adc332fe52c23cf69b",
+    "tools/nn/context_scale_32.py": "b19de9b7e5523489df161af0b458cd224787843eac0634dce3696f77584282ca",
+    "tools/nn/fault_recovery_1000.py": "5a9cf4e84ebc6ec15b9920aa74eb927b2c3e1b7c237e86a6ce8838e9600d093a",
+    "tools/nn/schedule_and_isolation.py": "f2b197024a06e2cc8924515710e65606beb79696082e11915bebf73adc593b02",
+    "tools/verify_v2_evidence.py": "92f5da10ba8c125278dee2abd76930426ce7b88710fb48fec186a0889489a305"
+  },
+  "resource_envelope": {
+    "cpu_max": "200000 100000",
+    "memory_max_bytes": 1073741824,
+    "suites_enforced": [
+      "suite1a",
+      "suite1b",
+      "suite3a",
+      "suite3b",
+      "suite4"
+    ]
+  },
+  "execution_protocol": {
+    "nn_host_model": "step-5",
+    "step_params": {
+      "temperature": 0,
+      "reasoning_effort": "low",
+      "max_tokens_le": 768
+    },
+    "repeat1": {
+      "arm_order": "baseline_first"
+    },
+    "repeat2": {
+      "arm_order": "vieg_first"
+    },
+    "host2_repro": {
+      "non_step_suites": [
+        "suite2",
+        "suite3a",
+        "suite4"
+      ],
+      "zero_step_api_calls": true
+    }
+  },
+  "thresholds": {
+    "suite1a": {
+      "min_unique_tasks": 128,
+      "max_duration_sec": 3600.0,
+      "max_step_calls_delta_pct": -50.0,
+      "max_tokens_delta_pct": -60.0,
+      "max_per_call_prompt_tokens_delta_pct": -60.0,
+      "max_per_call_prompt_bytes_delta_pct": -50.0,
+      "max_settled_cny_ratio": 0.55,
+      "max_settled_cny_delta_pct": -45.0,
+      "min_accuracy_delta": -0.01,
+      "max_p95_latency_ratio": 1.05,
+      "min_ipc_messages": 1200,
+      "max_ipc_p95_ms": 100.0
+    },
+    "suite1b": {
+      "min_unique_tasks": 32,
+      "max_step_calls_delta_pct": -25.0,
+      "min_accuracy_delta": -0.05,
+      "max_settled_cny_ratio": 0.75,
+      "min_epoch_invalidation_rejections": 1
+    },
+    "suite2": {
+      "max_sealed_pss_mib": 80.0,
+      "min_native_saving_pct": 80.0
+    },
+    "suite3a": {
+      "min_events": 1080,
+      "max_recovery_p95_ms": 2000.0,
+      "max_cpu_delta_pct": -25.0
+    },
+    "suite3b": {
+      "min_workflows": 24,
+      "max_post_crash_calls_delta_pct": -60.0,
+      "max_post_crash_tokens_delta_pct": -60.0
+    },
+    "suite4": {
+      "min_jain_mean": 0.9,
+      "min_vs_fifo_on_time_pct": 5.0,
+      "min_vs_edf_on_time_pct": 5.0,
+      "max_late_delta_pct": -30.0,
+      "min_full_vs_no_cache_on_time_pct": 15.0,
+      "max_full_vs_no_cache_cost_delta_pct": -30.0,
+      "min_total_probes": 300,
+      "min_fuzz_probes": 100,
+      "max_sandbox_overhead_pct": 10.0
+    }
+  }
+}
