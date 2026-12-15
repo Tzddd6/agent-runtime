@@ -191,7 +191,7 @@ def main() -> int:
     else:
         upstream = vc2.Upstream(args.credentials_fd, args.limit, args.spending_limit)
 
-    gate = vc2.ViegGateV2(upstream, args.model, max_tokens_cap=1200)
+    gate = vc2.ViegGateV2(upstream, args.model, max_tokens_cap=2048)
     th = threading.Thread(target=gate.serve_forever, daemon=True)
     th.start()
 

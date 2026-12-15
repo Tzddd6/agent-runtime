@@ -128,7 +128,7 @@ def _build_planner_prompt(
                 "model": os.environ.get("AIOS_REPAIR_MODEL", "step-5"),
                 "temperature": 0,
                 "reasoning_effort": "low",
-                "max_tokens": 900,
+                "max_new_tokens": 1200,
             },
         })
     prompt = (
@@ -225,7 +225,7 @@ def _call_retry_patch(
                         "model": model_name,
                         "temperature": 0,
                         "reasoning_effort": "low",
-                        "max_tokens": 900,
+                        "max_new_tokens": 1200,
                     },
                 }
             ],
@@ -402,7 +402,7 @@ def run_repo_stage(
                     "model": model_name,
                     "temperature": 0,
                     "reasoning_effort": "low",
-                    "max_tokens": 1200,
+                    "max_new_tokens": 2048,
                     "messages": [
                         {
                             "role": "system",
@@ -426,7 +426,7 @@ def run_repo_stage(
                     "model": model_name,
                     "temperature": 0,
                     "reasoning_effort": "low",
-                    "max_tokens": 256,
+                    "max_new_tokens": 512,
                     "inject_upstream": True,
                     "messages": [
                         {
@@ -486,7 +486,7 @@ def run_repo_stage(
                     "model": model_name,
                     "temperature": 0,
                     "reasoning_effort": "low",
-                    "max_tokens": 900,
+                    "max_new_tokens": 1200,
                     "messages": _build_patch_messages(
                         repo_name,
                         2 if is_affected else 1,
@@ -509,7 +509,7 @@ def run_repo_stage(
                     "model": model_name,
                     "temperature": 0,
                     "reasoning_effort": "low",
-                    "max_tokens": 256,
+                    "max_new_tokens": 512,
                     "stage_tag": stage,
                     "inject_upstream": True,
                     "messages": [
@@ -775,7 +775,7 @@ def run_constrained_batch_comparison(
                                 "model": model_name,
                                 "temperature": 0,
                                 "reasoning_effort": "low",
-                                "max_tokens": 512,
+                                "max_new_tokens": 512,
                                 "messages": _build_patch_messages(
                                     repo_name,
                                     1,
