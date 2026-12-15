@@ -38,11 +38,13 @@ class Upstream:
             auth = json.load(fh)
         self.host = auth['host']
         self.key = auth['key']
+        self.provider = auth.get('provider') or ('deepseek' if self.host == 'api.deepseek.com' else 'step')
         require(re.fullmatch(r'[a-z0-9.-]+', self.host) and len(self.key) > 8, 'config')
         self.limit = limit
         self.spending_limit = spending_limit
         self.count = 0
         self.lock = threading.Lock()
+        self._initial_balance = None
         self.start = self.meter()
         self.observed = 0
         self.initial_counts = self.counts
@@ -51,7 +53,8 @@ class Upstream:
         # Fixed HTTPS routes. No proxy, redirect, logging or retry.
         c = http.client.HTTPSConnection(self.host, timeout=40 if body else 12)
         try:
-            c.request('POST' if body else 'GET', '/v1/chat/completions' if body else '/desk/v2/open/cost',
+            get_path = '/user/balance' if self.provider == 'deepseek' else '/desk/v2/open/cost'
+            c.request('POST' if body else 'GET', '/v1/chat/completions' if body else get_path,
                       body=body, headers={'Authorization': 'Bearer '+self.key, 'Content-Type': 'application/json'})
             r = c.getresponse()
             return r.status, r.read(1 << 20)
@@ -61,7 +64,20 @@ class Upstream:
     def meter(self):
         status, body = self.request()
         require(status == 200, 'meter')
-        b = json.loads(body)['data']['usage_summary']
+        payload = json.loads(body)
+        if self.provider == 'deepseek':
+            require(payload.get('is_available') is True, 'balance')
+            cny = [x for x in payload.get('balance_infos', []) if x.get('currency') == 'CNY']
+            require(bool(cny), 'balance')
+            bal = float(cny[0]['total_balance'])
+            if self._initial_balance is None:
+                require(bal > self.spending_limit, 'balance')
+                self._initial_balance = bal
+            else:
+                require(bal > 0.0, 'balance')
+            self.counts = {'total_calls': self.count, 'total_tokens': 0, 'input_tokens': 0, 'output_tokens': 0}
+            return round(max(0.0, self._initial_balance - bal), 6)
+        b = payload['data']['usage_summary']
         require(b['cost_currency'] == 'CNY' and b['total'] - b['used'] > self.spending_limit, 'balance')
         self.counts = {k: b[k] for k in ('total_calls', 'total_tokens', 'input_tokens', 'output_tokens')}
         return float(b['used'])

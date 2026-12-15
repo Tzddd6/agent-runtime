@@ -10,7 +10,7 @@ import unittest
 from analyze_live import check_ledger, paired_measure
 from live_matrix import BLOCKS, design
 from release_workload import dataset, extract_view
-from runtime_probe import Gate, Runtime, digest, pack
+from runtime_probe import Gate, Runtime, Upstream, digest, pack
 
 
 class Memory:
@@ -122,6 +122,61 @@ class TestProbe(unittest.TestCase):
         for seed in BLOCKS:
             self.assertEqual(len({pack(c['jobs']) for _,c in schedule if c['seed'] == seed}), 1)
         self.assertAlmostEqual(paired_measure([(10, 7), (90, 43)], float)['effect'], 50.0)
+
+    def test_upstream_deepseek_meter_and_balance_guard(self):
+        import os
+        import tempfile
+
+        def make_upstream(balances, spending_limit):
+            with tempfile.TemporaryFile('w+') as tmp:
+                json.dump({'provider': 'deepseek', 'host': 'api.deepseek.com', 'key': 'sk-test-123456'}, tmp)
+                tmp.flush()
+                tmp.seek(0)
+                fd = os.dup(tmp.fileno())
+            seq = iter(balances)
+            orig_req = Upstream.request
+            try:
+                Upstream.request = lambda self, body=None: (
+                    200,
+                    json.dumps({
+                        'is_available': True,
+                        'balance_infos': [{'currency': 'CNY', 'total_balance': str(next(seq))}],
+                    }).encode(),
+                )
+                return Upstream(fd, 10, spending_limit)
+            finally:
+                Upstream.request = orig_req
+
+        # Start balance 21.78 -> spent 0.0; after calls 21.43 -> observed delta 0.35.
+        seq = iter(['21.78', '21.43'])
+        with tempfile.TemporaryFile('w+') as tmp:
+            json.dump({'provider': 'deepseek', 'host': 'api.deepseek.com', 'key': 'sk-test-123456'}, tmp)
+            tmp.flush()
+            tmp.seek(0)
+            fd = os.dup(tmp.fileno())
+        u = object.__new__(Upstream)
+        u.request = lambda body=None: (
+            200,
+            json.dumps({
+                'is_available': True,
+                'balance_infos': [{'currency': 'CNY', 'total_balance': next(seq)}],
+            }).encode(),
+        )
+        # Exercise full __init__ + checkpoint with patched Upstream.request.
+        u = make_upstream(['21.78'], 15.0)
+        self.assertEqual(u.provider, 'deepseek')
+        self.assertEqual(u.start, 0.0)
+        self.assertAlmostEqual(u._initial_balance, 21.78)
+        u.request = lambda body=None: (
+            200,
+            json.dumps({
+                'is_available': True,
+                'balance_infos': [{'currency': 'CNY', 'total_balance': '21.43'}],
+            }).encode(),
+        )
+        self.assertAlmostEqual(u.checkpoint(), 0.35)
+        with self.assertRaisesRegex(ValueError, 'balance'):
+            make_upstream(['10.00'], 15.0)
 
 
 if __name__ == '__main__':
