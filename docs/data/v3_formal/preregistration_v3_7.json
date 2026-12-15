@@ -1,0 +1,86 @@
+{
+  "prereg_version": "v3.7",
+  "created_before_execution": true,
+  "freeze_note": "Committed and tagged as v3.7-prereg before re-running Suite 1A on NN. Supersedes v3.6-prereg (cbc334a0) solely to clarify compacted _context_ref semantics in security_posture_audit, planner_review, and compliance_review inside build_suite1a_dag (identically across baseline and vieg arms) to eliminate spurious Stage-1 reasoning loops/retries on deepseek-flash; repo_repair_app and suite1b code paths are untouched (completed under v3.5-prereg), and frozen Rust binaries (v3-final-build), cgroup envelope (CPUQuota=200%/MemoryMax=1G), and ALL audit thresholds remain unchanged.",
+  "frozen_build_sha256": {
+    "aios-model-service": "3a24fdfc12088cfc352d78fb49ac34ee67ec82244b811aa33b36d852ab0dd6cb",
+    "aiosd": "24bf988b42a2415a17c5ed2e5641ac29da002c0a9b5efdc7d746047c977e3c71",
+    "aios-worker": "81e2c75ad6c90b245461342329d0f764b423a4688a377a3a91eda73a4be831ea"
+  },
+  "script_sha256": {
+    "aios/apps/repo_fixtures.py": "70bdfed008cd7ca094d3af855e01c305ae2e705452fb14ff5c1512a68c12f9c7",
+    "aios/apps/repo_repair_app.py": "c4d977bcae6b6e805101c499ea9cfd80c42a7878378ec3686a24c4483c3a19dd",
+    "tools/live/run_repo_repair_app.py": "7318371c964af013ce2420a3a35d26b0c65f2def1b6d40fb2bcabe17f4d3f49c",
+    "tools/live/run_v3_nn_campaign.py": "b8a5a58aef5f8bfb0bd96a23a9f21758c9fa8fda6ec97c3023b4421724c70988",
+    "tools/live/vieg_campaign_v2.py": "9c179e2f6bfe4852a27e213d65ff15f514b237e30d57a1ce4bc510beccc31f50",
+    "tools/live/runtime_probe.py": "6162e6deb484b14c839873f4c261e1249ee99c46884772693d521a36b6153531",
+    "tools/verify_v3_evidence.py": "ce954f3ac901873ca5a39f8de95f4e2995d26d624b6eb70c154acb0bb1cb3ed5",
+    "tools/verify_v2_evidence.py": "92f5da10ba8c125278dee2abd76930426ce7b88710fb48fec186a0889489a305"
+  },
+  "required_targets": [
+    "nn_v3"
+  ],
+  "resource_envelope": {
+    "cpu_max": "200000 100000",
+    "memory_max_bytes": 1073741824,
+    "suites_enforced": [
+      "repo_repair_app",
+      "suite1a",
+      "suite1b"
+    ]
+  },
+  "execution_protocol": {
+    "nn_host_provider": "deepseek",
+    "nn_host_model": "deepseek-flash",
+    "billing_endpoint": "GET https://api.deepseek.com/user/balance (CNY)",
+    "step_params": {
+      "temperature": 0,
+      "reasoning_effort": "low",
+      "max_tokens_le_standard": 768,
+      "max_tokens_le_planner": 4096
+    },
+    "suites": [
+      "repo_repair_app (4 multi-file repos x 3 stages + joint2 vs fifo admit-batch + live takeover/sandbox/lease probes)",
+      "suite1a (128 tasks persistent VEC across mid-run restart)",
+      "suite1b (32 tasks real vec_stale_rejections > 0)"
+    ]
+  },
+  "thresholds": {
+    "require_persistent_suite1a": true,
+    "require_persistent_suite1b": true,
+    "repo_repair_app": {
+      "required_repos": [
+        "order_service",
+        "inventory_ledger",
+        "rate_gateway",
+        "invoice_engine"
+      ],
+      "min_dynamic_spawns": 12,
+      "min_stage2_vec_hits_per_repo": 3,
+      "min_stage3_stale_rejections": 4,
+      "min_batch_admitted": 4,
+      "require_sandbox_exec": true
+    },
+    "suite1a": {
+      "min_unique_tasks": 128,
+      "max_duration_sec": 3600.0,
+      "max_step_calls_delta_pct": -50.0,
+      "max_tokens_delta_pct": -60.0,
+      "max_per_call_prompt_tokens_delta_pct": -60.0,
+      "max_per_call_prompt_bytes_delta_pct": -50.0,
+      "max_settled_cny_ratio": 0.55,
+      "max_settled_cny_delta_pct": -45.0,
+      "min_accuracy_delta": -0.01,
+      "max_p95_latency_ratio": 1.05,
+      "min_ipc_messages": 1200,
+      "max_ipc_p95_ms": 100.0
+    },
+    "suite1b": {
+      "min_unique_tasks": 32,
+      "max_step_calls_delta_pct": -25.0,
+      "min_accuracy_delta": -0.05,
+      "max_settled_cny_ratio": 0.75,
+      "min_epoch_invalidation_rejections": 1
+    }
+  }
+}
