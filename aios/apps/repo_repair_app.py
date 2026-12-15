@@ -17,6 +17,7 @@ Exercises all core VIEG & AEO mechanisms on real multi-file Python repositories:
 """
 from __future__ import annotations
 
+import ast
 import json
 import os
 from pathlib import Path
@@ -88,6 +89,23 @@ class AiosClient:
             raise RuntimeError(f"HTTP {exc.code} on {method} {path}: {body}") from exc
 
 
+def _extract_module_interface(src: str) -> str:
+    """Extracts complete imports and full function signatures via AST (multi-line safe)."""
+    try:
+        tree = ast.parse(src)
+        items: List[str] = []
+        for node in tree.body:
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                items.append(ast.unparse(node))
+            elif isinstance(node, ast.FunctionDef):
+                items.append(f"def {node.name}({ast.unparse(node.args)})")
+        if items:
+            return "; ".join(items)
+    except SyntaxError:
+        pass
+    return ", ".join(ln.strip() for ln in src.splitlines() if ln.strip().startswith("def "))
+
+
 def _build_planner_prompt(
     repo_name: str,
     stage: int,
@@ -95,6 +113,7 @@ def _build_planner_prompt(
     snapshot: Dict[str, Any],
     failing_report: Dict[str, Any],
     target_files: List[str],
+    model_name: str = "step-5",
 ) -> Tuple[str, List[Dict[str, Any]]]:
     spawn_template = []
     for rel in target_files:
@@ -121,14 +140,14 @@ def _build_planner_prompt(
                         "role": "user",
                         "content": (
                             f"Target: {rel}. Spec: {spec_text} "
-                            f"Current functions: {', '.join(ln.strip() for ln in snapshot['files'][rel].splitlines() if ln.strip().startswith('def '))}"
+                            f"Interface: {_extract_module_interface(snapshot['files'][rel])}"
                         ),
                     },
                 ],
-                "model": os.environ.get("AIOS_REPAIR_MODEL", "step-5"),
+                "model": model_name,
                 "temperature": 0,
                 "reasoning_effort": "low",
-                "max_new_tokens": 2048,
+                "max_new_tokens": 4096,
             },
         })
     prompt = (
@@ -154,8 +173,7 @@ def _build_patch_messages(
     peer_sigs = []
     for peer_rel, content in sorted(all_files.items()):
         if peer_rel != rel_path:
-            defs = [ln.strip() for ln in content.splitlines() if ln.strip().startswith("def ")]
-            peer_sigs.append(f"{peer_rel}: {', '.join(defs)}")
+            peer_sigs.append(f"{peer_rel}: {_extract_module_interface(content)}")
     extra_retry = f"\nPrevious attempt failed tests:\n{retry_reason}\n" if retry_reason else ""
     return [
         {
@@ -225,7 +243,7 @@ def _call_retry_patch(
                         "model": model_name,
                         "temperature": 0,
                         "reasoning_effort": "low",
-                        "max_new_tokens": 2048,
+                        "max_new_tokens": 4096,
                     },
                 }
             ],
@@ -374,7 +392,15 @@ def run_repo_stage(
     dynamic_spawn_count = 0
     if stage == 1 and not prime_stage1_cache:
         # Stage 1: dynamic_planner LLM emits JSON spawn_tasks at runtime inside aiosd!
-        planner_prompt, _ = _build_planner_prompt(repo_name, stage, spec_text, snap_before, initial_test, editable)
+        planner_prompt, _ = _build_planner_prompt(
+            repo_name,
+            stage,
+            spec_text,
+            snap_before,
+            initial_test,
+            editable,
+            model_name=model_name,
+        )
         # Keep patchers with peer context in messages while dynamic_planner chooses which modules to spawn.
         tasks = [
             {
@@ -486,7 +512,7 @@ def run_repo_stage(
                     "model": model_name,
                     "temperature": 0,
                     "reasoning_effort": "low",
-                    "max_new_tokens": 2048,
+                    "max_new_tokens": 4096,
                     "messages": _build_patch_messages(
                         repo_name,
                         2 if is_affected else 1,
