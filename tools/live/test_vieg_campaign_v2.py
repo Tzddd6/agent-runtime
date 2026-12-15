@@ -86,7 +86,8 @@ class MockUpstreamV2:
                 west = int(user_txt.split("west=")[1].split(".")[0])
                 content = json.dumps({"branch": "C", "ok": west <= 12})
         else:
-            ok_all = user_txt.count('"ok":false') == 0 and user_txt.count('"ok": false') == 0
+            compact = user_txt.replace("\\", "").replace(" ", "")
+            ok_all = ('"ok":false' not in compact) and ("HOLD_" not in compact)
             content = "SHIP" if ok_all else "HOLD"
 
         prompt_toks = max(16, len(vc2.pack(msgs).encode("utf-8")) // 4)
@@ -158,18 +159,22 @@ class ViegCampaignV2UnitTests(unittest.TestCase):
         def _run(upstream, gate):
             with TemporaryDirectory(prefix="v2-1a-ut-") as tmp:
                 out = Path(tmp) / "s1a"
-                args = _make_args(out=out, suite="1a", tasks_per_batch=1)  # 4 unique tasks x 3 stages
+                # 3 tasks/batch -> 12 unique tasks (6 pre-restart + 6 post-restart, >100 calls per arm,
+                # proving mid-campaign WAL restart restores tenant budget ceilings and preserves accuracy==1.0).
+                args = _make_args(out=out, suite="1a", tasks_per_batch=3)
                 vc2.run_suite_1a(args, upstream, gate)
                 s = json.loads((out / "summary.json").read_text())
                 c = s["comparison"]
-                self.assertEqual(s["unique_tasks"], 4)
+                self.assertEqual(s["unique_tasks"], 12)
+                self.assertEqual(s["baseline"]["accuracy"], 1.0)
+                self.assertEqual(s["vieg"]["accuracy"], 1.0)
                 self.assertLessEqual(c["step_calls_delta_pct"], -50.0)
                 self.assertLessEqual(c["per_call_prompt_tokens_delta_pct"], -60.0)
                 self.assertLessEqual(c["per_call_prompt_bytes_delta_pct"], -50.0)
                 self.assertLess(s["vieg"]["settled_cny"], s["baseline"]["settled_cny"])
                 self.assertEqual(c["stale_or_duplicate"], 0)
                 self.assertEqual(c["accuracy_delta"], 0.0)
-                self.assertGreaterEqual(s["ipc"]["sent"], 24)
+                self.assertGreaterEqual(s["ipc"]["sent"], 72)
                 self.assertEqual(s["ipc"]["delivery_rate"], 1.0)
                 self.assertEqual(s["ipc"]["disconnect_recovery_rate"], 1.0)
                 self.assertTrue((out / "receipts.jsonl").is_file())

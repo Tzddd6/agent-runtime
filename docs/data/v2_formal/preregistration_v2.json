@@ -1,5 +1,5 @@
 {
-  "prereg_version": "v2.1",
+  "prereg_version": "v2.2",
   "created_before_execution": true,
   "freeze_note": "Committed and tagged as v2-prereg before running any v2 NN or host2 reproduction experiment.",
   "frozen_build_sha256": {
@@ -12,7 +12,7 @@
   },
   "script_sha256": {
     "tools/live/v2_common.py": "f4cb0f2c748a420a9a5215f2ca2893ef3260bd76d3450a8d6907cfe2b4221ecf",
-    "tools/live/vieg_campaign_v2.py": "521c40a63db042e8e03e4d479664366b1f98de41db8174adc332fe52c23cf69b",
+    "tools/live/vieg_campaign_v2.py": "68d1d950179bd450779de357635d3ac022f701135f75a102bdc5514afd9a0e6a",
     "tools/nn/context_scale_32.py": "b19de9b7e5523489df161af0b458cd224787843eac0634dce3696f77584282ca",
     "tools/nn/fault_recovery_1000.py": "5a9cf4e84ebc6ec15b9920aa74eb927b2c3e1b7c237e86a6ce8838e9600d093a",
     "tools/nn/schedule_and_isolation.py": "f2b197024a06e2cc8924515710e65606beb79696082e11915bebf73adc593b02",
@@ -98,5 +98,6 @@
       "min_fuzz_probes": 100,
       "max_sandbox_overhead_pct": 10.0
     }
-  }
+  },
+  "supersedes_note": "v2.1-prereg aborted after repeat1/suite1a uncovered harness bug where mid-campaign IPC WAL _restart() omitted re-applying in-memory /api/v2/tenants/budget overrides; all thresholds, sample sizes, and frozen binary SHA256SUMS remain unchanged."
 }

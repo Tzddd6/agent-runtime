@@ -504,12 +504,18 @@ def run_suite_1a(args, upstream, gate):
                         all_tasks.append(t)
 
             # Setup tenants + IPC tokens for all active workflow tenants
+            def apply_budgets_1a():
+                for s in seeds:
+                    for arm_name in ("baseline", "vieg"):
+                        ten = f"ten1a_{arm_name}_{s}"
+                        c_b, _ = srv.req("POST", "/api/v2/tenants/budget", {"tenant_id": ten, "max_calls": 20_000, "max_tokens": 50_000_000})
+                        require(c_b == 200, f"tenant budget failed for {ten}")
+
+            apply_budgets_1a()
             ipc_tokens = {}
             for s in seeds:
                 for arm_name in ("baseline", "vieg"):
                     ten = f"ten1a_{arm_name}_{s}"
-                    c_b, _ = srv.req("POST", "/api/v2/tenants/budget", {"tenant_id": ten, "max_calls": 20_000, "max_tokens": 50_000_000})
-                    require(c_b == 200, f"tenant budget failed for {ten}")
                     c1, t1 = srv.req("POST", "/api/v2/ipc/issue-token", {"tenant_id": ten, "agent": "planner"})
                     c2, t2 = srv.req("POST", "/api/v2/ipc/issue-token", {"tenant_id": ten, "agent": "synthesizer"})
                     c3, t3 = srv.req("POST", "/api/v2/ipc/issue-token", {"tenant_id": ten, "agent": "publisher"})
@@ -620,11 +626,12 @@ def run_suite_1a(args, upstream, gate):
                         task_rows.extend(r_rows)
                         ipc_rows.extend(r_ipc)
                     if h_idx == 0 and arm_idx == 0 and not args.skip_embedded_ipc and len(all_tasks) >= 2:
-                        # Clean WAL disconnect recovery test mid-campaign
+                        # Clean WAL disconnect recovery test mid-campaign + restore in-memory tenant budgets
                         def _restart():
                             with srv_lock:
                                 srv.stop()
                                 srv.start(gate.server_port, gate.secret, args.model)
+                                apply_budgets_1a()
                         ten_probe = f"ten1a_{arm}_{all_tasks[0]['seed']}"
                         toks_p = ipc_tokens[ten_probe]
                         ipc_rows.append(
@@ -1097,9 +1104,12 @@ def run_suite_3b(args, upstream, gate):
                 for i in range(wf_count)
             ]
 
-            for arm_name in ("baseline", "vieg"):
-                c_b, _ = srv.req("POST", "/api/v2/tenants/budget", {"tenant_id": f"ten3b_{arm_name}", "max_calls": 2000, "max_tokens": 5_000_000})
-                require(c_b == 200, "suite3b budget failed")
+            def apply_budgets_3b():
+                for arm_name in ("baseline", "vieg"):
+                    c_b, _ = srv.req("POST", "/api/v2/tenants/budget", {"tenant_id": f"ten3b_{arm_name}", "max_calls": 2000, "max_tokens": 5_000_000})
+                    require(c_b == 200, "suite3b budget failed")
+
+            apply_budgets_3b()
 
             arm_seq = ("baseline", "vieg") if args.arm_order == "baseline_first" else ("vieg", "baseline")
             events = []
@@ -1153,6 +1163,7 @@ def run_suite_3b(args, upstream, gate):
                     t_rec = time.perf_counter_ns()
                     srv.sigkill()
                     srv.start(gate.server_port, gate.secret, args.model)
+                    apply_budgets_3b()
                     rec_c, _ = srv.req("POST", "/api/v2/workflows/reconcile", {"workflow_id": f"3b_{arm}_{tag}_pre", "tasks": prefix_nodes})
                     rec_ms = round((time.perf_counter_ns() - t_rec) / 1e6, 2)
                     require(rec_c == 200, "3b reconcile failed")
