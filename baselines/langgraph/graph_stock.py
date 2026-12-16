@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -9,7 +10,7 @@ import time
 from typing import Any, Dict, List, Optional
 import uuid
 
-from baselines.langgraph.common import ExternalPublishSink, REPOS, read_repo_snapshot
+from baselines.langgraph.common import ExternalPublishSink, REPOS, REPO_ROOT, read_repo_snapshot
 from baselines.langgraph.graph_runner import prepare_stage_initial_state, run_graph_worker
 
 
@@ -117,13 +118,23 @@ def run_langgraph_crash_trial(
         "crash_point": crash_point,
         "crash_flag_file": str(crash_flag),
     }
+    child_env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
     cfg1_path = work_root / "cfg1.json"
     cfg1_path.write_text(
         json.dumps({**cfg_base, "resume": False, "initial_state": init_state, "out_json": str(out1)}),
         encoding="utf-8",
     )
-    p1 = subprocess.run([sys.executable, "-m", "baselines.langgraph.graph_runner", str(cfg1_path)], capture_output=True, text=True, timeout=180)
+    p1 = subprocess.run(
+        [sys.executable, "-m", "baselines.langgraph.graph_runner", str(cfg1_path)],
+        cwd=str(REPO_ROOT),
+        env=child_env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
     killed_sig = p1.returncode
+    if killed_sig >= 0:
+        raise RuntimeError(f"Expected SIGKILL on crash_point={crash_point}, got rc={killed_sig}: {p1.stderr}")
 
     cfg2_path = work_root / "cfg2.json"
     cfg2_path.write_text(
@@ -131,8 +142,17 @@ def run_langgraph_crash_trial(
         encoding="utf-8",
     )
     t_rec0 = time.monotonic()
-    p2 = subprocess.run([sys.executable, "-m", "baselines.langgraph.graph_runner", str(cfg2_path)], capture_output=True, text=True, timeout=180)
+    p2 = subprocess.run(
+        [sys.executable, "-m", "baselines.langgraph.graph_runner", str(cfg2_path)],
+        cwd=str(REPO_ROOT),
+        env=child_env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
     recovery_ms = round((time.monotonic() - t_rec0) * 1000.0, 2)
+    if p2.returncode != 0:
+        raise RuntimeError(f"Resumed LangGraph child failed (rc={p2.returncode}): {p2.stderr}")
 
     res2 = json.loads(out2.read_text(encoding="utf-8")) if (p2.returncode == 0 and out2.is_file()) else {}
     sink = ExternalPublishSink(sink_path)

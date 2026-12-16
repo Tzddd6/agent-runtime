@@ -36,7 +36,7 @@
     "baselines/langgraph/common.py": "11255a246c84fd8e2ebc43a23767e0a76484f10f6ec230c5c08be023ae1804e8",
     "baselines/langgraph/idempotency_store.py": "7523935d307f73db8be336117e70a2459728fe34c0fae1e68610b6817af55611",
     "baselines/langgraph/graph_runner.py": "f93e02612bbc8e6b00de11a725e827427bb81d94b2bd8e5b44618641c55db4d1",
-    "baselines/langgraph/graph_stock.py": "1f47173da475f9b3c7b546f5c2a32bda28f6a1dd58005dd7edcd4d4571eb3284",
+    "baselines/langgraph/graph_stock.py": "26ba7cdb8c65f963d8e9dfe21584aa5b14c84d940b757bf4c91d6d181a9bfc76",
     "baselines/langgraph/graph_hardened.py": "ab088b247dc28f52c6c54b9179b2ddd4ae1576ec5aae449e26fbf5a87760fb67",
     "aios/apps/repo_fixtures.py": "70bdfed008cd7ca094d3af855e01c305ae2e705452fb14ff5c1512a68c12f9c7",
     "aios/apps/repo_repair_app.py": "d07b2806fce0013a30aab95e32c0ad3df51b9ed98678370b4b7e846c8145e0b2",
