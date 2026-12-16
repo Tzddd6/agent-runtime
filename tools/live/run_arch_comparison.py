@@ -422,13 +422,14 @@ def _run_vieg_crash_trials(
                 worker_binary=worker_bin,
             )
             stale_rej = sum(1 for e in s3_c4["vec_audit_events"] if e.get("event") == "stale_rejected")
-            ok_c4 = bool(s3_c4["tests_passed"] and s3_c4["zip_deliverable"]["zip_retest_passed"] and stale_rej > 0 and len(s3_c4["vec_hits"]) == 0)
+            runtime_rec_c4 = bool(stale_rej > 0 and len(s3_c4["vec_hits"]) == 0)
+            ok_c4 = bool(runtime_rec_c4 and s3_c4["tests_passed"] and s3_c4["zip_deliverable"]["zip_retest_passed"])
             events.append({
                 "system": "vieg",
                 "crash_point": "C4_epoch",
                 "rep": rep_idx,
                 "recovered_ok": ok_c4,
-                "runtime_recovered": ok_c4,
+                "runtime_recovered": runtime_rec_c4,
                 "stale_rejections": stale_rej,
                 "stale_results": len(s3_c4["vec_hits"]),
                 "duplicate_publishes": 0,

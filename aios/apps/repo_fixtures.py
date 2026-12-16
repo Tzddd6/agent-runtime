@@ -236,7 +236,7 @@ REPOS: Dict[str, Dict[str, Any]] = {
         "stage1_spec": (
             "1) stock.py: compute available_units = max(0, on_hand - active_reserved - damaged); reserve_units rejects qty <= 0 or qty > available.\n"
             "2) reservations.py: is_expired_hold(created_at, ttl_secs, now_ts, grace_secs=0) returns now_ts >= created_at + ttl_secs + grace_secs; active_reserved_total ignores expired or released holds.\n"
-            "3) reconcile.py: physical_drift(on_hand, damaged, holds, now_ts, counted_physical) equals counted_physical - (on_hand - damaged) and net_sellable(...) matches available_units."
+            "3) reconcile.py: physical_drift(on_hand, damaged, counted_physical) equals counted_physical - (on_hand - damaged) and net_sellable(on_hand, damaged, holds, now_ts, grace_secs=0) matches available_units."
         ),
         "stage2_spec": (
             "Requirement revision (reservations only): default grace_secs in is_expired_hold and active_reserved_total must include grace_secs consistently when passed (already supported) AND strict boundary check enforces ttl_secs + grace_secs + 60 cooldown extension when hold['extended'] is True."
