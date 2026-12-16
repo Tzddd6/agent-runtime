@@ -420,6 +420,7 @@ def run_repo_stage(
                 "id": "dynamic_planner",
                 "agent": "dynamic_planner",
                 "depends_on": ["repo_inspector"],
+                "max_retries": 2,
                 "query_type": "llm",
                 "cacheable": False,
                 "query_data": {
@@ -446,13 +447,15 @@ def run_repo_stage(
                 "id": "code_reviewer",
                 "agent": "code_reviewer",
                 "depends_on": ["dynamic_planner"],
+                "max_retries": 2,
+                "context_byte_budget": 4096,
                 "query_type": "llm",
                 "cacheable": True,
                 "query_data": {
                     "model": model_name,
                     "temperature": 0,
                     "reasoning_effort": "low",
-                    "max_new_tokens": 1024,
+                    "max_new_tokens": 4096,
                     "inject_upstream": True,
                     "messages": [
                         {
@@ -503,6 +506,7 @@ def run_repo_stage(
                 "id": pid,
                 "agent": "file_patcher",
                 "depends_on": ["repo_inspector"],
+                "max_retries": 2,
                 "query_type": "llm",
                 "cacheable": True,
                 "query_data": {
@@ -529,13 +533,15 @@ def run_repo_stage(
                 "id": "code_reviewer",
                 "agent": "code_reviewer",
                 "depends_on": patch_node_ids,
+                "max_retries": 2,
+                "context_byte_budget": 4096,
                 "query_type": "llm",
                 "cacheable": True,
                 "query_data": {
                     "model": model_name,
                     "temperature": 0,
                     "reasoning_effort": "low",
-                    "max_new_tokens": 1024,
+                    "max_new_tokens": 4096,
                     "stage_tag": stage,
                     "inject_upstream": True,
                     "messages": [
@@ -572,6 +578,11 @@ def run_repo_stage(
             "tasks": tasks,
         },
     )
+    if wf_rep.get("states", {}).get("release_publisher") != "succeeded":
+        raise RuntimeError(
+            f"Workflow {wf_id} did not complete release_publisher: "
+            f"states={wf_rep.get('states')} failures={wf_rep.get('failures')}"
+        )
 
     if stage == 1:
         planner_res = wf_rep["results"].get("dynamic_planner", {})

@@ -1,6 +1,6 @@
 {
-  "version": "4.0-arch",
-  "tag": "v4.0-arch-prereg",
+  "version": "4.1-arch",
+  "tag": "v4.1-arch-prereg",
   "created_before_execution": true,
   "host": "NN (openEuler 24.03 LTS)",
   "resource_envelope": {
@@ -35,11 +35,11 @@
     "baselines/langgraph/__init__.py": "e8bdf3e916439a72f1121234895d2ac61fe9c924bf94d6503dd0270d8e25b7b8",
     "baselines/langgraph/common.py": "11255a246c84fd8e2ebc43a23767e0a76484f10f6ec230c5c08be023ae1804e8",
     "baselines/langgraph/idempotency_store.py": "7523935d307f73db8be336117e70a2459728fe34c0fae1e68610b6817af55611",
-    "baselines/langgraph/graph_runner.py": "f93e02612bbc8e6b00de11a725e827427bb81d94b2bd8e5b44618641c55db4d1",
+    "baselines/langgraph/graph_runner.py": "02cd8c4c801c7ab41fd3835da601a180812844f6c57c96b4af86989c6eb65857",
     "baselines/langgraph/graph_stock.py": "26ba7cdb8c65f963d8e9dfe21584aa5b14c84d940b757bf4c91d6d181a9bfc76",
     "baselines/langgraph/graph_hardened.py": "ab088b247dc28f52c6c54b9179b2ddd4ae1576ec5aae449e26fbf5a87760fb67",
     "aios/apps/repo_fixtures.py": "70bdfed008cd7ca094d3af855e01c305ae2e705452fb14ff5c1512a68c12f9c7",
-    "aios/apps/repo_repair_app.py": "d07b2806fce0013a30aab95e32c0ad3df51b9ed98678370b4b7e846c8145e0b2",
+    "aios/apps/repo_repair_app.py": "7373e585c64acb8945475b808c95f3bd773b1f6b725dc8dd24ce6276284409e6",
     "tools/live/run_arch_comparison.py": "32e5d6920db4c339c3a11ed36e7bf417544c9466628e9fc48685379be7322437",
     "tools/verify_arch_comparison.py": "770ed2739ba9359994c97b67be228c6ea6527e6953b5731b4efa73f2710601c3"
   },
@@ -98,5 +98,9 @@
         "vieg_stage3_stale_rejections_gt": 0
       }
     }
+  },
+  "supersedes": {
+    "tag": "v4.0-arch-prereg",
+    "reason": "v4.0 aborted on Exp2 VIEG Stage 2 because code_reviewer used max_new_tokens=1024 with max_retries=0 under reasoning-model deepseek-flash; v4.1 sets symmetric code_reviewer max_tokens=4096, context_byte_budget=4096, max_retries=2 on LLM nodes, and fail-fast workflow state check before side-effect query."
   }
 }

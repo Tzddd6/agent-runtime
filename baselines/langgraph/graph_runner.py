@@ -228,7 +228,7 @@ def build_repair_graph(
                 ),
             },
         ]
-        verdict = llm.chat(msgs, max_tokens=1024)
+        verdict = llm.chat(msgs, max_tokens=4096)
         _maybe_crash(crash_flag_file, crash_point, "C1")
         return {"review_verdict": verdict}
 
