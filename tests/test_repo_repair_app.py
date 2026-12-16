@@ -211,6 +211,7 @@ class EndToEndRepoRepairAppTests(unittest.TestCase):
             batch = run_constrained_batch_comparison(client2, root / "batch", model_name="step-5")
             for pol in ("joint2", "fifo"):
                 self.assertEqual(batch[pol]["admitted_count"], 4, f"{pol}: {batch[pol]}")
+                self.assertEqual(batch[pol]["failed_count"], 0, f"{pol}: {batch[pol]}")
                 self.assertEqual(batch[pol]["rejected_budget_count"], 1)
             self.assertGreaterEqual(batch["joint2"]["on_time_count"], batch["fifo"]["on_time_count"])
 

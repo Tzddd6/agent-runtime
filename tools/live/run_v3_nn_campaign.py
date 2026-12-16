@@ -222,6 +222,7 @@ def main() -> int:
                         "admitted_count": brep["admitted_count"],
                         "on_time_count": brep["on_time_count"],
                         "late_count": brep["late_count"],
+                        "failed_count": brep.get("failed_count", 0),
                         "rejected_budget_count": brep["rejected_budget_count"],
                         "rejected_deadline_count": brep["rejected_deadline_count"],
                         "deferred_events_count": brep["deferred_events_count"],

@@ -775,7 +775,7 @@ def run_constrained_batch_comparison(
             first_rel = editable[0]
             jobs.append({
                 "id": f"{policy}_{jid}",
-                "tenant_id": tenant,
+                "tenant_id": f"{policy}_{tenant}",
                 "arrival_ms": arr,
                 "deadline_ms": dl,
                 "estimated_duration_ms": dur,
@@ -790,6 +790,7 @@ def run_constrained_batch_comparison(
                             "id": "inspect",
                             "agent": "repo_inspector",
                             "query_type": "pure",
+                            "cacheable": False,
                             "query_data": {"repo": repo_name, "source_sha256": snap["source_sha256"]},
                         },
                         {
@@ -797,6 +798,7 @@ def run_constrained_batch_comparison(
                             "agent": "file_patcher",
                             "depends_on": ["inspect"],
                             "query_type": "llm",
+                            "cacheable": False,
                             "query_data": {
                                 "model": model_name,
                                 "temperature": 0,

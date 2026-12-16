@@ -886,6 +886,7 @@ impl ViegRuntime {
             let mut admitted_count = 0u64;
             let mut on_time_count = 0u64;
             let mut late_count = 0u64;
+            let mut failed_count = 0u64;
             let mut rejected_budget_count = 0u64;
             let mut rejected_deadline_count = 0u64;
             let mut deferred_events_count = 0u64;
@@ -1123,12 +1124,17 @@ impl ViegRuntime {
                         feedback.settle(&out.id, finish_ms.saturating_mul(1_000_000), out.ok);
                         let on_time = out.ok && finish_ms <= out.deadline;
                         admitted_count += 1;
-                        if on_time {
+                        let outcome = if !out.ok {
+                            failed_count += 1;
+                            "failed"
+                        } else if on_time {
                             on_time_count += 1;
                             *tenant_on_time.entry(out.tenant.clone()).or_default() += 1;
+                            "on_time"
                         } else {
                             late_count += 1;
-                        }
+                            "late"
+                        };
                         let (seq, admitted_at, wait_ms, def_rounds, def_reasons) =
                             in_flight_meta.remove(&out.id).unwrap_or((0, 0, 0, 0, Vec::new()));
                         let status = if wait_ms > 0 || def_rounds > 0 {
@@ -1151,6 +1157,7 @@ impl ViegRuntime {
                             "defer_reasons": def_reasons,
                             "succeeded": out.ok,
                             "on_time": on_time,
+                            "outcome": outcome,
                         }));
                     }
                 } else if !pending.is_empty() {
@@ -1212,6 +1219,7 @@ impl ViegRuntime {
                 "admitted_count": admitted_count,
                 "on_time_count": on_time_count,
                 "late_count": late_count,
+                "failed_count": failed_count,
                 "rejected_budget_count": rejected_budget_count,
                 "rejected_deadline_count": rejected_deadline_count,
                 "deferred_events_count": deferred_events_count,
@@ -2293,27 +2301,55 @@ async fn execute_subprocess(
         "ok": true,
         "payload": data.get("result_payload").cloned().unwrap_or(Value::Null),
     });
+    let sink_path = data["sink_path"].as_str().filter(|s| !s.is_empty());
+    let sink_line = data["sink_line"].as_str().filter(|s| !s.is_empty());
     let spec = if let Some(ref rpath) = result_path {
         if let Some(parent) = rpath.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        SpawnSpec {
-            program: PathBuf::from("/bin/sh"),
-            args: vec![
-                "-c".into(),
-                "sleep \"$1\"; tmp=\"$2.tmp\"; printf '%s' \"$3\" > \"$tmp\" && mv \"$tmp\" \"$2\""
-                    .into(),
-                "aios-lease-worker".into(),
-                secs.into(),
-                rpath.as_os_str().to_os_string(),
-                durable_payload.to_string().into(),
-            ],
-            env: BTreeMap::new(),
-            cwd: None,
-            stdin_pipe: false,
-            pdeathsig: false,
-            stdout_log: None,
-            stderr_log: None,
+        if let (Some(sp), Some(sl)) = (sink_path, sink_line) {
+            if let Some(sp_parent) = Path::new(sp).parent() {
+                let _ = std::fs::create_dir_all(sp_parent);
+            }
+            SpawnSpec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec![
+                    "-c".into(),
+                    "printf '%s\\n' \"$4\" >> \"$5\"; sleep \"$1\"; tmp=\"$2.tmp\"; printf '%s' \"$3\" > \"$tmp\" && mv \"$tmp\" \"$2\""
+                        .into(),
+                    "aios-lease-worker".into(),
+                    secs.into(),
+                    rpath.as_os_str().to_os_string(),
+                    durable_payload.to_string().into(),
+                    sl.into(),
+                    sp.into(),
+                ],
+                env: BTreeMap::new(),
+                cwd: None,
+                stdin_pipe: false,
+                pdeathsig: false,
+                stdout_log: None,
+                stderr_log: None,
+            }
+        } else {
+            SpawnSpec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec![
+                    "-c".into(),
+                    "sleep \"$1\"; tmp=\"$2.tmp\"; printf '%s' \"$3\" > \"$tmp\" && mv \"$tmp\" \"$2\""
+                        .into(),
+                    "aios-lease-worker".into(),
+                    secs.into(),
+                    rpath.as_os_str().to_os_string(),
+                    durable_payload.to_string().into(),
+                ],
+                env: BTreeMap::new(),
+                cwd: None,
+                stdin_pipe: false,
+                pdeathsig: false,
+                stdout_log: None,
+                stderr_log: None,
+            }
         }
     } else {
         SpawnSpec {
@@ -3042,10 +3078,54 @@ mod tests {
         assert_eq!(rep["policy"], "joint2");
         assert_eq!(rep["admitted_count"], 2);
         assert_eq!(rep["on_time_count"], 2);
+        assert_eq!(rep["late_count"], 0);
+        assert_eq!(rep["failed_count"], 0);
         assert_eq!(rep["rejected_budget_count"], 1);
         assert!(rep["workflow_results"]["wf_admit_small"].is_null());
         assert_eq!(rep["workflow_results"]["job_small"]["states"]["n1"], "succeeded");
         assert_eq!(rep["workflow_results"]["job_heavy"]["states"]["n1"], "succeeded");
+    }
+
+    #[test]
+    fn http_v2_admit_batch_separates_failed_from_late() {
+        let h = HttpHarness::start();
+        let (code, rep) = h.request(
+            "POST",
+            "/api/v2/workflows/admit-batch",
+            Some(&json!({
+                "policy": "fifo",
+                "capacity": {"cpu_milli": 500, "memory_mib": 256, "calls": 4},
+                "execute_live": true,
+                "jobs": [
+                    {
+                        "id": "job_fail",
+                        "tenant_id": "tenant_fail",
+                        "arrival_ms": 0,
+                        "deadline_ms": 20_000,
+                        "estimated_duration_ms": 30,
+                        "cpu_milli": 500,
+                        "memory_mib": 256,
+                        "estimated_calls": 1,
+                        "workflow": {
+                            "workflow_id": "wf_admit_fail",
+                            "tasks": [{
+                                "id": "n1",
+                                "agent": "w1",
+                                "query_type": "pure",
+                                "query_data": {"fail": true}
+                            }]
+                        }
+                    }
+                ]
+            })),
+        );
+        assert_eq!(code, 200, "admit-batch-fail={rep}");
+        assert_eq!(rep["admitted_count"], 1);
+        assert_eq!(rep["failed_count"], 1);
+        assert_eq!(rep["late_count"], 0);
+        assert_eq!(rep["on_time_count"], 0);
+        assert_eq!(rep["decisions"][0]["succeeded"], false);
+        assert_eq!(rep["decisions"][0]["outcome"], "failed");
     }
 
     #[test]
@@ -3144,5 +3224,43 @@ mod tests {
             Some(&json!({"tenant_id": "t_shm", "id": ctx_id, "reader": "patcher"})),
         );
         assert_eq!(code, 403, "revoked reader must be denied: {denied}");
+    }
+
+    #[test]
+    fn http_v2_subprocess_writes_external_sink_and_result() {
+        let h = HttpHarness::start();
+        let sink_dir = tempfile::tempdir().unwrap();
+        let sink_file = sink_dir.path().join("external_sink.jsonl");
+        let sink_line = serde_json::json!({"publish_key": "se_sub_1", "ok": true}).to_string();
+        let (code, rep) = h.request(
+            "POST",
+            "/api/v2/workflows/run",
+            Some(&json!({
+                "workflow_id": "wf_sub_sink",
+                "tenant_id": "t_sub_sink",
+                "tasks": [{
+                    "id": "pub",
+                    "agent": "publisher",
+                    "query_type": "subprocess",
+                    "idempotent": false,
+                    "side_effect_key": "se_sub_1",
+                    "query_data": {
+                        "sleep_ms": 20,
+                        "sink_path": sink_file.to_string_lossy(),
+                        "sink_line": sink_line,
+                        "result_payload": {"published": true}
+                    }
+                }]
+            })),
+        );
+        assert_eq!(code, 200, "wf_sub_sink={rep}");
+        assert_eq!(rep["states"]["pub"], "succeeded");
+        let lines: Vec<String> = std::fs::read_to_string(&sink_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(lines.len(), 1, "expected 1 sink line, got {lines:?}");
+        assert_eq!(lines[0], sink_line);
     }
 }
