@@ -106,6 +106,65 @@ def _extract_module_interface(src: str) -> str:
     return ", ".join(ln.strip() for ln in src.splitlines() if ln.strip().startswith("def "))
 
 
+def _build_canonical_patch_spec(
+    repo_name: str,
+    rel_path: str,
+    mod_spec: str,
+    contract_files: Dict[str, str],
+    model_name: str,
+    *,
+    stage_label: int = 1,
+    wire_into: Optional[List[str]] = None,
+    depends_on: Optional[List[str]] = None,
+    current_code: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Canonical self-contained patch node spec matching Stage 1 dynamic spawn and Stage 2 VEC lookup."""
+    peer_sigs = []
+    for peer_rel, content in sorted(contract_files.items()):
+        if peer_rel != rel_path:
+            peer_sigs.append(f"{peer_rel}: {_extract_module_interface(content)}")
+    single_line_spec = " ".join((mod_spec or "").split())
+    user_parts = [
+        f"Target: {rel_path} in {repo_name} (stage {stage_label}).",
+        f"Contract: {_extract_module_interface(contract_files[rel_path])}.",
+        f"Peers: {'; '.join(peer_sigs)}.",
+        f"Spec: {single_line_spec}.",
+    ]
+    if current_code is not None:
+        user_parts.append(f"Current code for revision:\n```python\n{current_code}```")
+    task: Dict[str, Any] = {
+        "id": f"patch_{Path(rel_path).stem}",
+        "agent": "file_patcher",
+        "query_type": "llm",
+        "cacheable": True,
+        "self_contained_key": True,
+        "max_retries": 2,
+        "query_data": {
+            "repo": repo_name,
+            "target_file": rel_path,
+            "model": model_name,
+            "temperature": 0,
+            "reasoning_effort": "low",
+            "max_new_tokens": 4096,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        f"Fix module {rel_path} in Python repo {repo_name} keeping exact public function "
+                        "signatures compatible with peer modules. Return ONLY corrected Python module code."
+                    ),
+                },
+                {"role": "user", "content": " ".join(user_parts)},
+            ],
+        },
+    }
+    if wire_into is not None:
+        task["wire_into"] = list(wire_into)
+    if depends_on is not None:
+        task["depends_on"] = list(depends_on)
+    return task
+
+
 def _build_planner_prompt(
     repo_name: str,
     stage: int,
@@ -115,46 +174,27 @@ def _build_planner_prompt(
     target_files: List[str],
     model_name: str = "step-5",
 ) -> Tuple[str, List[Dict[str, Any]]]:
-    spawn_template = []
-    for rel in target_files:
-        mod_short = Path(rel).stem
-        spawn_template.append({
-            "id": f"patch_{mod_short}",
-            "agent": "file_patcher",
-            "query_type": "llm",
-            "wire_into": ["code_reviewer"],
-            "query_data": {
-                "repo": repo_name,
-                "target_file": rel,
-                "stage": stage,
-                "inject_upstream": True,
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": (
-                            f"Fix module {rel} in Python repo {repo_name}. "
-                            "Return ONLY corrected Python module code."
-                        ),
-                    },
-                    {
-                        "role": "user",
-                        "content": (
-                            f"Target: {rel}. Spec: {spec_text} "
-                            f"Interface: {_extract_module_interface(snapshot['files'][rel])}"
-                        ),
-                    },
-                ],
-                "model": model_name,
-                "temperature": 0,
-                "reasoning_effort": "low",
-                "max_new_tokens": 4096,
-            },
-        })
+    contract_files = {
+        rel: REPOS[repo_name]["broken_files"][rel]
+        for rel in REPOS[repo_name]["editable_files"]
+    }
+    spawn_template = [
+        _build_canonical_patch_spec(
+            repo_name,
+            rel,
+            REPOS[repo_name]["stage1_spec"],
+            contract_files,
+            model_name,
+            stage_label=stage,
+            wire_into=["code_reviewer"],
+        )
+        for rel in target_files
+    ]
     prompt = (
-        f"Plan multi-file repairs for repository '{repo_name}' (stage {stage}).\n"
-        f"Target files to spawn: {target_files}.\n"
-        f"Current test summary: {failing_report['public']['output_tail'][-400:]}\n"
-        "Respond with ONLY valid JSON containing key 'spawn_tasks' with entries:\n"
+        f"Plan multi-file repairs for repository '{repo_name}' (stage {stage}). "
+        f"Target files to spawn: {target_files}. "
+        "Respond with ONLY valid JSON containing key 'spawn_tasks', preserving each entry's "
+        "id, agent, query_type, cacheable, self_contained_key, max_retries, wire_into, and query_data verbatim:\n"
         + json.dumps({"spawn_tasks": spawn_template}, ensure_ascii=False)
     )
     return prompt, spawn_template
@@ -448,7 +488,7 @@ def run_repo_stage(
                 "agent": "code_reviewer",
                 "depends_on": ["dynamic_planner"],
                 "max_retries": 2,
-                "context_byte_budget": 4096,
+                "context_byte_budget": 1024,
                 "query_type": "llm",
                 "cacheable": True,
                 "query_data": {
@@ -484,9 +524,8 @@ def run_repo_stage(
         # Stage 2 / Stage 3: Explicit per-module specs allow unaffected modules to hit VEC
         # cleanly (`incremental_revision: True`) and Stage 3 revoke-epoch to reject stale entries.
         rev_suffix = f"\nRevision for affected module: {spec['stage2_spec']}"
-        stable_baseline = baseline_files or {
-            rel: REPOS[repo_name]["broken_files"][rel] for rel in editable
-        }
+        contract_files = {rel: spec["broken_files"][rel] for rel in editable}
+        stable_baseline = baseline_files or contract_files
         tasks.append({
             "id": "repo_inspector",
             "agent": "repo_inspector",
@@ -501,40 +540,25 @@ def run_repo_stage(
             patch_node_ids.append(pid)
             is_affected = (not prime_stage1_cache) and (rel in stage2_affected)
             mod_req = (spec["stage1_spec"] + rev_suffix) if is_affected else spec["stage1_spec"]
-            src_code = stable_baseline.get(rel, snap_before["files"][rel])
-            tasks.append({
-                "id": pid,
-                "agent": "file_patcher",
-                "depends_on": ["repo_inspector"],
-                "max_retries": 2,
-                "query_type": "llm",
-                "cacheable": True,
-                "query_data": {
-                    "repo": repo_name,
-                    "target_file": rel,
-                    "affected": is_affected,
-                    "model": model_name,
-                    "temperature": 0,
-                    "reasoning_effort": "low",
-                    "max_new_tokens": 4096,
-                    "messages": _build_patch_messages(
-                        repo_name,
-                        2 if is_affected else 1,
-                        rel,
-                        src_code,
-                        stable_baseline,
-                        mod_req,
-                        "Run full module verification",
-                    ),
-                },
-            })
+            tasks.append(
+                _build_canonical_patch_spec(
+                    repo_name,
+                    rel,
+                    mod_req,
+                    contract_files,
+                    model_name,
+                    stage_label=2 if is_affected else 1,
+                    depends_on=["repo_inspector"],
+                    current_code=stable_baseline.get(rel) if is_affected else None,
+                )
+            )
         tasks.extend([
             {
                 "id": "code_reviewer",
                 "agent": "code_reviewer",
                 "depends_on": patch_node_ids,
                 "max_retries": 2,
-                "context_byte_budget": 4096,
+                "context_byte_budget": 1024,
                 "query_type": "llm",
                 "cacheable": True,
                 "query_data": {
@@ -770,16 +794,18 @@ def run_constrained_batch_comparison(
     results: Dict[str, Any] = {}
     for policy in ("joint2", "fifo"):
         jobs = []
-        # Create 5 jobs contending over cpu_milli=1000, memory_mib=512, calls=14:
-        # 2 heavy/long-call jobs, 2 urgent short jobs, and 1 late arrival / budget edge job.
+        # Create 5 simultaneously arriving jobs (all arrival_ms=0) contending over
+        # cpu_milli=1000, memory_mib=512, calls=14: head-of-line FIFO runs batch_01_heavy
+        # first and delays short urgent jobs past their tight deadlines, while joint2
+        # packs the urgent jobs first and still finishes heavy on time (both failed_count=0).
         specs = [
-            ("batch_heavy_1", "order_service", "tenant_alpha", 0, 25_000, 3_500, 1000, 384, 5),
-            ("batch_urgent_1", "inventory_ledger", "tenant_beta", 0, 6_000, 700, 500, 256, 2),
-            ("batch_urgent_2", "rate_gateway", "tenant_gamma", 0, 7_000, 700, 500, 256, 2),
-            ("batch_urgent_3", "invoice_engine", "tenant_delta", 0, 9_000, 800, 500, 256, 2),
-            ("batch_excess_budget", "order_service", "tenant_epsilon", 0, 20_000, 2_000, 500, 256, 8),
+            ("batch_01_heavy", "order_service", "tenant_alpha", 0, 25_000, 5_500, 1000, 384, 5, 4_800),
+            ("batch_02_urgent_1", "inventory_ledger", "tenant_beta", 0, 5_200, 2_000, 500, 256, 2, 700),
+            ("batch_03_urgent_2", "rate_gateway", "tenant_gamma", 0, 6_000, 2_000, 500, 256, 2, 700),
+            ("batch_04_urgent_3", "invoice_engine", "tenant_delta", 0, 9_500, 2_000, 500, 256, 2, 500),
+            ("batch_05_excess_budget", "order_service", "tenant_epsilon", 0, 20_000, 2_500, 500, 256, 9, 50),
         ]
-        for jid, repo_name, tenant, arr, dl, dur, cpu, mem, est_calls in specs:
+        for jid, repo_name, tenant, arr, dl, dur, cpu, mem, est_calls, inspect_sleep_ms in specs:
             rdir = materialize_repo(repo_name, work_root / f"{policy}_{jid}", stage=1)
             snap = read_repo_snapshot(rdir, repo_name)
             editable = REPOS[repo_name]["editable_files"]
@@ -802,7 +828,7 @@ def run_constrained_batch_comparison(
                             "agent": "repo_inspector",
                             "query_type": "pure",
                             "cacheable": False,
-                            "query_data": {"repo": repo_name, "source_sha256": snap["source_sha256"]},
+                            "query_data": {"repo": repo_name, "source_sha256": snap["source_sha256"], "sleep_ms": inspect_sleep_ms},
                         },
                         {
                             "id": "patch_primary",

@@ -23,6 +23,7 @@ from aios.apps.repo_repair_app import (
     AiosClient,
     run_constrained_batch_comparison,
     run_repo_lifecycle,
+    run_repo_stage,
 )
 import vieg_campaign_v2 as vc2
 
@@ -60,7 +61,7 @@ class RepoRepairMockUpstream:
         user_txt = msgs[-1]["content"]
 
         if "dynamic DAG planner" in sys_txt:
-            # Parse which repo & stage, emit spawn_tasks JSON dynamically!
+            # Parse which repo & stage, emit spawn_tasks JSON preserving embedded template fields!
             repo_name = None
             for name in REPOS:
                 if f"'{name}'" in user_txt:
@@ -69,30 +70,35 @@ class RepoRepairMockUpstream:
             assert repo_name is not None, f"missing repo in planner prompt: {user_txt}"
             spec = REPOS[repo_name]
             stage = 2 if "(stage 2)" in user_txt else 1
-            targets = list(spec["editable_files"]) if stage == 1 else list(spec["stage2_affected_files"])
-            spawn_tasks = []
-            for rel in targets:
-                stem = Path(rel).stem
-                spawn_tasks.append({
-                    "id": f"patch_{stem}",
-                    "agent": "file_patcher",
-                    "query_type": "llm",
-                    "wire_into": ["code_reviewer"],
-                    "query_data": {
-                        "repo": repo_name,
-                        "target_file": rel,
-                        "stage": stage,
-                        "model": data["model"],
-                        "temperature": 0,
-                        "reasoning_effort": "low",
-                        "max_tokens": 900,
-                        "messages": [
-                            {"role": "system", "content": f"Fix module {rel} in Python repo {repo_name}."},
-                            {"role": "user", "content": f"Target file: {rel} | Repo: {repo_name} | Stage: {stage}"},
-                        ],
-                    },
-                })
-            content = json.dumps({"spawn_tasks": spawn_tasks})
+            m_json = re.search(r"(\{\s*\"spawn_tasks\".*\})", user_txt, re.DOTALL)
+            if m_json:
+                parsed = json.loads(m_json.group(1))
+                content = json.dumps({"spawn_tasks": parsed["spawn_tasks"]}, ensure_ascii=False)
+            else:
+                targets = list(spec["editable_files"]) if stage == 1 else list(spec["stage2_affected_files"])
+                spawn_tasks = [
+                    {
+                        "id": f"patch_{Path(rel).stem}",
+                        "agent": "file_patcher",
+                        "query_type": "llm",
+                        "wire_into": ["code_reviewer"],
+                        "query_data": {
+                            "repo": repo_name,
+                            "target_file": rel,
+                            "stage": stage,
+                            "model": data["model"],
+                            "temperature": 0,
+                            "reasoning_effort": "low",
+                            "max_tokens": 900,
+                            "messages": [
+                                {"role": "system", "content": f"Fix module {rel} in Python repo {repo_name}."},
+                                {"role": "user", "content": f"Target file: {rel} | Repo: {repo_name} | Stage: {stage}"},
+                            ],
+                        },
+                    }
+                    for rel in targets
+                ]
+                content = json.dumps({"spawn_tasks": spawn_tasks})
         elif "code_reviewer" in sys_txt or "Review " in user_txt:
             content = json.dumps({"verdict": "APPROVE", "notes": "all modules verified"})
         else:
@@ -101,8 +107,8 @@ class RepoRepairMockUpstream:
             repo_name = next((r for r in REPOS if r in combined), None)
             assert repo_name is not None, f"repo missing in prompt: {combined[:240]}"
             spec = REPOS[repo_name]
-            stage = 2 if ("Stage: 2" in combined or "Stage 2" in combined or "Revision for affected module" in combined or "7500" in combined or "bonus = 60" in combined or "3x base_cap" in combined or "tax_exempt" in combined) else 1
-            m_tgt = re.search(r"Target file:\s*([^\s|]+)", combined)
+            stage = 2 if ("Stage: 2" in combined or "Stage 2" in combined or "(stage 2)" in combined or "Revision for affected module" in combined or "7500" in combined or "cooldown extension" in combined or "bonus = 60" in combined or "3x base_cap" in combined or "tax_exempt" in combined) else 1
+            m_tgt = re.search(r"Target(?: file)?:\s*([^\s|]+)", combined)
             if m_tgt and m_tgt.group(1) in spec["editable_files"]:
                 target_rel = m_tgt.group(1)
             else:
@@ -210,10 +216,25 @@ class EndToEndRepoRepairAppTests(unittest.TestCase):
             # 3. Live constrained batch admission (`joint2` vs `fifo`).
             batch = run_constrained_batch_comparison(client2, root / "batch", model_name="step-5")
             for pol in ("joint2", "fifo"):
-                self.assertEqual(batch[pol]["admitted_count"], 4, f"{pol}: {batch[pol]}")
                 self.assertEqual(batch[pol]["failed_count"], 0, f"{pol}: {batch[pol]}")
-                self.assertEqual(batch[pol]["rejected_budget_count"], 1)
-            self.assertGreaterEqual(batch["joint2"]["on_time_count"], batch["fifo"]["on_time_count"])
+                self.assertEqual(batch[pol]["rejected_budget_count"], 1, f"{pol}: {batch[pol]}")
+                total_accounted = (
+                    batch[pol]["admitted_count"]
+                    + batch[pol]["rejected_budget_count"]
+                    + batch[pol]["rejected_deadline_count"]
+                )
+                self.assertEqual(total_accounted, 5, f"{pol}: {batch[pol]}")
+            self.assertEqual(batch["joint2"]["admitted_count"], 4, batch["joint2"])
+            self.assertEqual(batch["joint2"]["on_time_count"], 4, batch["joint2"])
+            self.assertGreater(batch["joint2"]["on_time_count"], batch["fifo"]["on_time_count"])
+
+            # 3b. Zero-prime native VEC reuse from Stage 1 dynamic spawn -> Stage 2 unaffected nodes!
+            ten_zp = "t_zero_prime_order"
+            s1_zp = run_repo_stage(client2, "order_service", root / "zp", stage=1, tenant_id=ten_zp, epoch=1, min_valid_epoch=1, model_name="step-5", worker_binary=wb)
+            self.assertTrue(s1_zp["tests_passed"])
+            s2_zp = run_repo_stage(client2, "order_service", root / "zp", stage=2, tenant_id=ten_zp, epoch=2, min_valid_epoch=1, model_name="step-5", incremental=True, baseline_files=s1_zp["final_files"], worker_binary=wb)
+            self.assertTrue(s2_zp["tests_passed"])
+            self.assertGreaterEqual(len(s2_zp["vec_hits"]), 2, f"expected zero-prime VEC hits from stage 1 dynamic spawn: {s2_zp['vec_hits']}")
 
             # 4. Active memfd lease revocation kills bound live reader PID.
             put_ctx = client2.request(

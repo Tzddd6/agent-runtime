@@ -155,16 +155,19 @@ def _run_vieg_crash_trials(
             res_c1a = c2.request("POST", "/api/v2/workflows/run", {**spec_c1a, "resume": True})
             rec_ms = round((time.monotonic() - t_rec) * 1000.0, 2)
             se_rec = c2.request("GET", f"/api/v2/side-effects?key={se_c1a}")
+            takeover_c1a = bool((res_c1a["results"].get("work") or {}).get("autonomous_takeover"))
+            ok_c1a = bool(res_c1a["states"]["work"] == "succeeded" and res_c1a["attempts"]["work"] == 1 and takeover_c1a)
             events.append({
                 "system": "vieg",
                 "crash_point": "C1_attach_running",
                 "rep": rep_idx,
-                "recovered_ok": res_c1a["states"]["work"] == "succeeded",
+                "recovered_ok": ok_c1a,
+                "runtime_recovered": ok_c1a,
                 "attempts": res_c1a["attempts"]["work"],
                 "duplicate_publishes": 0,
                 "stale_results": 0,
                 "manual_required": False,
-                "autonomous_takeover": bool((res_c1a["results"].get("work") or {}).get("autonomous_takeover")),
+                "autonomous_takeover": takeover_c1a,
                 "recovery_ms": rec_ms,
                 "side_effect_status": se_rec.get("status"),
             })
@@ -218,6 +221,7 @@ def _run_vieg_crash_trials(
                 "crash_point": "C1_uncertain",
                 "rep": rep_idx,
                 "recovered_ok": rec_ok_u,
+                "runtime_recovered": rec_ok_u,
                 "attempts": res_c1u["attempts"]["work"],
                 "duplicate_publishes": 0,
                 "stale_results": 0,
@@ -302,17 +306,26 @@ def _run_vieg_crash_trials(
             rec_ms_c2 = round((time.monotonic() - t_rec_c2) * 1000.0, 2)
             pub_entries_c2 = sink.entries_for_key(se_c2)
             se_c2_rec = c_c2_after.request("GET", f"/api/v2/side-effects?key={se_c2}")
+            takeover_c2 = bool((res_c2["results"].get("release_publisher") or {}).get("autonomous_takeover"))
+            runtime_rec_c2 = bool(
+                res_c2["states"]["release_publisher"] == "succeeded"
+                and res_c2["attempts"]["release_publisher"] == 1
+                and len(pub_entries_c2) == 1
+                and takeover_c2
+                and se_c2_rec.get("status") == "committed"
+            )
             events.append({
                 "system": "vieg",
                 "crash_point": "C2",
                 "rep": rep_idx,
-                "recovered_ok": bool(res_c2["states"]["release_publisher"] == "succeeded" and zip_ok),
+                "recovered_ok": bool(runtime_rec_c2 and zip_ok),
+                "runtime_recovered": runtime_rec_c2,
                 "attempts": res_c2["attempts"]["release_publisher"],
                 "external_publish_count": len(pub_entries_c2),
                 "duplicate_publishes": max(0, len(pub_entries_c2) - 1),
                 "stale_results": 0,
                 "manual_required": False,
-                "autonomous_takeover": bool((res_c2["results"].get("release_publisher") or {}).get("autonomous_takeover")),
+                "autonomous_takeover": takeover_c2,
                 "recovery_ms": rec_ms_c2,
                 "zip_sha256": zip_sha,
                 "zip_retest_passed": zip_ok,
@@ -358,11 +371,13 @@ def _run_vieg_crash_trials(
             t_rec_c3 = time.monotonic()
             res_c3 = c_c3_after.request("POST", "/api/v2/workflows/run", {**spec_c3, "resume": True})
             rec_ms_c3 = round((time.monotonic() - t_rec_c3) * 1000.0, 2)
+            ok_c3 = bool(res_c3["states"]["release_publisher"] == "succeeded" and res_c3["attempts"]["code_reviewer"] == 1)
             events.append({
                 "system": "vieg",
                 "crash_point": "C3",
                 "rep": rep_idx,
-                "recovered_ok": res_c3["states"]["release_publisher"] == "succeeded",
+                "recovered_ok": ok_c3,
+                "runtime_recovered": ok_c3,
                 "attempts": res_c3["attempts"]["release_publisher"],
                 "upstream_reused": res_c3["attempts"]["code_reviewer"] == 1,
                 "llm_reexec_after_resume": 0,
@@ -407,11 +422,13 @@ def _run_vieg_crash_trials(
                 worker_binary=worker_bin,
             )
             stale_rej = sum(1 for e in s3_c4["vec_audit_events"] if e.get("event") == "stale_rejected")
+            ok_c4 = bool(s3_c4["tests_passed"] and s3_c4["zip_deliverable"]["zip_retest_passed"] and stale_rej > 0 and len(s3_c4["vec_hits"]) == 0)
             events.append({
                 "system": "vieg",
                 "crash_point": "C4_epoch",
                 "rep": rep_idx,
-                "recovered_ok": bool(s3_c4["tests_passed"] and s3_c4["zip_deliverable"]["zip_retest_passed"]),
+                "recovered_ok": ok_c4,
+                "runtime_recovered": ok_c4,
                 "stale_rejections": stale_rej,
                 "stale_results": len(s3_c4["vec_hits"]),
                 "duplicate_publishes": 0,
@@ -467,6 +484,7 @@ def main() -> int:
     parser.add_argument("--spending-limit", type=float, default=3.5)
     parser.add_argument("--exp1-reps", type=int, default=3)
     parser.add_argument("--exp2-reps", type=int, default=1)
+    parser.add_argument("--exp2-repos", default="order_service,inventory_ledger")
     parser.add_argument("--settle-poll-sec", type=float, default=150.0)
     parser.add_argument("--settle-max-wait-sec", type=float, default=450.0)
     parser.add_argument("--allow-mock-host", action="store_true")
@@ -561,12 +579,18 @@ def main() -> int:
                         )
                         res["rep"] = rep_idx
                         res["native_epoch_invalidation"] = False
+                        res["runtime_recovered"] = bool(
+                            res.get("killed_returncode", 0) < 0
+                            and res.get("resumed_returncode") == 0
+                            and res.get("side_effect_status") in ("committed", "deduplicated_by_app_store")
+                        )
                         exp1_events.append({k: v for k, v in res.items() if k != "exec_events"})
                 exp1_events.append({
                     "system": sys_name,
                     "crash_point": "C4_epoch",
                     "rep": 0,
                     "recovered_ok": False,
+                    "runtime_recovered": False,
                     "duplicate_publishes": 0,
                     "stale_results": 0,
                     "manual_required": False,
@@ -596,6 +620,7 @@ def main() -> int:
                     by_cp[cp] = {
                         "trials": len(cevs),
                         "recovered_ok": sum(1 for e in cevs if e.get("recovered_ok")),
+                        "runtime_recovered": sum(1 for e in cevs if e.get("runtime_recovered")),
                         "duplicate_publishes": sum(int(e.get("duplicate_publishes", 0)) for e in cevs),
                         "stale_results": sum(int(e.get("stale_results", 0)) for e in cevs),
                         "manual_required": sum(1 for e in cevs if e.get("manual_required")),
@@ -605,9 +630,10 @@ def main() -> int:
             (exp1_dir / "exp1_summary.json").write_text(json.dumps(exp1_summary, indent=2), encoding="utf-8")
 
             # ------------------------------------------------------------------
-            # Part 2: Experiment 2 — E2E order_service x 3 stages + isolation probes
+            # Part 2: Experiment 2 — Multi-repo E2E (Stage 1->2->3) + isolation probes
             # ------------------------------------------------------------------
-            print(f"[v4-arch] Part 2: Experiment 2 E2E order_service (reps={args.exp2_reps})", flush=True)
+            exp2_repos = [r.strip() for r in args.exp2_repos.split(",") if r.strip()]
+            print(f"[v4-arch] Part 2: Experiment 2 E2E repos={exp2_repos} (reps={args.exp2_reps})", flush=True)
             sink_exp2 = root / "exp2_publish_sink.jsonl"
             exp2_stages: list[dict] = []
             exp2_billing: list[dict] = []
@@ -638,67 +664,43 @@ def main() -> int:
                     hardened_flag = sys_name == "langgraph_hardened"
                     stage_fn = run_hardened_stage if hardened_flag else run_stock_stage
                     for rep_idx in range(args.exp2_reps):
-                        s1 = stage_fn(
-                            repo_name="order_service",
-                            stage=1,
-                            work_root=root / f"exp2_{sys_name}_r{rep_idx}_s1",
-                            base_url=f"http://127.0.0.1:{gate.server_port}/v1",
-                            api_key=gate.secret,
-                            model_name=args.model,
-                            sink_path=sink_exp2,
-                            worker_binary=wb if hardened_flag else None,
-                        )
-                        s2 = stage_fn(
-                            repo_name="order_service",
-                            stage=2,
-                            work_root=root / f"exp2_{sys_name}_r{rep_idx}_s2",
-                            base_url=f"http://127.0.0.1:{gate.server_port}/v1",
-                            api_key=gate.secret,
-                            model_name=args.model,
-                            sink_path=sink_exp2,
-                            worker_binary=wb if hardened_flag else None,
-                            baseline_files=s1["final_files"],
-                        )
-                        s3 = stage_fn(
-                            repo_name="order_service",
-                            stage=3,
-                            work_root=root / f"exp2_{sys_name}_r{rep_idx}_s3",
-                            base_url=f"http://127.0.0.1:{gate.server_port}/v1",
-                            api_key=gate.secret,
-                            model_name=args.model,
-                            sink_path=sink_exp2,
-                            worker_binary=wb if hardened_flag else None,
-                            baseline_files=s1["final_files"],
-                        )
-                        for st_num, st_rep in ((1, s1), (2, s2), (3, s3)):
-                            exp2_stages.append({
-                                "system": sys_name,
-                                "rep": rep_idx,
-                                "stage": st_num,
-                                "tests_passed": st_rep["tests_passed"],
-                                "zip_retest_passed": bool((st_rep.get("zip_deliverable") or {}).get("zip_retest_passed")),
-                                "zip_sha256": (st_rep.get("zip_deliverable") or {}).get("zip_sha256"),
-                                "dynamic_spawn_count": st_rep["dynamic_spawn_count"],
-                                "retries_used": st_rep["retries_used"],
-                                "vec_hits": 0,
-                                "stale_rejections": 0,
-                                "sandbox_backend": st_rep["sandbox_backend"],
-                                "wall_ms": round(st_rep["wall_seconds"] * 1000.0, 2),
-                            })
-                else:
-                    srv_e2 = vc2.AiosdServerV2(args.aiosd_bin, root / "exp2_vieg_aiosd")
-                    srv_e2.start(gate.server_port, gate.secret, args.model)
-                    try:
-                        c_e2 = AiosClient(f"http://127.0.0.1:{srv_e2.port}", csrf_token=srv_e2.csrf, timeout=180.0)
-                        for rep_idx in range(args.exp2_reps):
-                            ten = f"v4_exp2_order_{rep_idx}_{uuid.uuid4().hex[:6]}"
-                            s1 = run_repo_stage(c_e2, "order_service", root / f"exp2_vieg_r{rep_idx}", stage=1, tenant_id=ten, epoch=1, min_valid_epoch=1, model_name=args.model, worker_binary=wb)
-                            s2 = run_repo_stage(c_e2, "order_service", root / f"exp2_vieg_r{rep_idx}", stage=2, tenant_id=ten, epoch=2, min_valid_epoch=1, model_name=args.model, incremental=True, baseline_files=s1["final_files"], worker_binary=wb)
-                            c_e2.request("POST", "/api/v2/tenants/revoke-epoch", {"tenant_id": ten, "max_epoch": 2})
-                            s3 = run_repo_stage(c_e2, "order_service", root / f"exp2_vieg_r{rep_idx}", stage=3, tenant_id=ten, epoch=3, min_valid_epoch=3, model_name=args.model, incremental=True, baseline_files=s1["final_files"], worker_binary=wb)
+                        for repo_name in exp2_repos:
+                            s1 = stage_fn(
+                                repo_name=repo_name,
+                                stage=1,
+                                work_root=root / f"exp2_{sys_name}_{repo_name}_r{rep_idx}_s1",
+                                base_url=f"http://127.0.0.1:{gate.server_port}/v1",
+                                api_key=gate.secret,
+                                model_name=args.model,
+                                sink_path=sink_exp2,
+                                worker_binary=wb if hardened_flag else None,
+                            )
+                            s2 = stage_fn(
+                                repo_name=repo_name,
+                                stage=2,
+                                work_root=root / f"exp2_{sys_name}_{repo_name}_r{rep_idx}_s2",
+                                base_url=f"http://127.0.0.1:{gate.server_port}/v1",
+                                api_key=gate.secret,
+                                model_name=args.model,
+                                sink_path=sink_exp2,
+                                worker_binary=wb if hardened_flag else None,
+                                baseline_files=s1["final_files"],
+                            )
+                            s3 = stage_fn(
+                                repo_name=repo_name,
+                                stage=3,
+                                work_root=root / f"exp2_{sys_name}_{repo_name}_r{rep_idx}_s3",
+                                base_url=f"http://127.0.0.1:{gate.server_port}/v1",
+                                api_key=gate.secret,
+                                model_name=args.model,
+                                sink_path=sink_exp2,
+                                worker_binary=wb if hardened_flag else None,
+                                baseline_files=s1["final_files"],
+                            )
                             for st_num, st_rep in ((1, s1), (2, s2), (3, s3)):
                                 exp2_stages.append({
                                     "system": sys_name,
+                                    "repo": repo_name,
                                     "rep": rep_idx,
                                     "stage": st_num,
                                     "tests_passed": st_rep["tests_passed"],
@@ -706,11 +708,39 @@ def main() -> int:
                                     "zip_sha256": (st_rep.get("zip_deliverable") or {}).get("zip_sha256"),
                                     "dynamic_spawn_count": st_rep["dynamic_spawn_count"],
                                     "retries_used": st_rep["retries_used"],
-                                    "vec_hits": len(st_rep.get("vec_hits", [])),
-                                    "stale_rejections": sum(1 for e in st_rep.get("vec_audit_events", []) if e.get("event") == "stale_rejected"),
+                                    "vec_hits": 0,
+                                    "stale_rejections": 0,
                                     "sandbox_backend": st_rep["sandbox_backend"],
                                     "wall_ms": round(st_rep["wall_seconds"] * 1000.0, 2),
                                 })
+                else:
+                    srv_e2 = vc2.AiosdServerV2(args.aiosd_bin, root / "exp2_vieg_aiosd")
+                    srv_e2.start(gate.server_port, gate.secret, args.model)
+                    try:
+                        c_e2 = AiosClient(f"http://127.0.0.1:{srv_e2.port}", csrf_token=srv_e2.csrf, timeout=180.0)
+                        for rep_idx in range(args.exp2_reps):
+                            for repo_name in exp2_repos:
+                                ten = f"v42_exp2_{repo_name}_{rep_idx}_{uuid.uuid4().hex[:6]}"
+                                s1 = run_repo_stage(c_e2, repo_name, root / f"exp2_vieg_{repo_name}_r{rep_idx}", stage=1, tenant_id=ten, epoch=1, min_valid_epoch=1, model_name=args.model, worker_binary=wb)
+                                s2 = run_repo_stage(c_e2, repo_name, root / f"exp2_vieg_{repo_name}_r{rep_idx}", stage=2, tenant_id=ten, epoch=2, min_valid_epoch=1, model_name=args.model, incremental=True, baseline_files=s1["final_files"], worker_binary=wb)
+                                c_e2.request("POST", "/api/v2/tenants/revoke-epoch", {"tenant_id": ten, "max_epoch": 2})
+                                s3 = run_repo_stage(c_e2, repo_name, root / f"exp2_vieg_{repo_name}_r{rep_idx}", stage=3, tenant_id=ten, epoch=3, min_valid_epoch=3, model_name=args.model, incremental=True, baseline_files=s1["final_files"], worker_binary=wb)
+                                for st_num, st_rep in ((1, s1), (2, s2), (3, s3)):
+                                    exp2_stages.append({
+                                        "system": sys_name,
+                                        "repo": repo_name,
+                                        "rep": rep_idx,
+                                        "stage": st_num,
+                                        "tests_passed": st_rep["tests_passed"],
+                                        "zip_retest_passed": bool((st_rep.get("zip_deliverable") or {}).get("zip_retest_passed")),
+                                        "zip_sha256": (st_rep.get("zip_deliverable") or {}).get("zip_sha256"),
+                                        "dynamic_spawn_count": st_rep["dynamic_spawn_count"],
+                                        "retries_used": st_rep["retries_used"],
+                                        "vec_hits": len(st_rep.get("vec_hits", [])),
+                                        "stale_rejections": sum(1 for e in st_rep.get("vec_audit_events", []) if e.get("event") == "stale_rejected"),
+                                        "sandbox_backend": st_rep["sandbox_backend"],
+                                        "wall_ms": round(st_rep["wall_seconds"] * 1000.0, 2),
+                                    })
                     finally:
                         srv_e2.stop()
                 end_cny = _settle()
@@ -734,7 +764,7 @@ def main() -> int:
                     for row in rows:
                         fh.write(json.dumps(row) + "\n")
 
-            exp2_summary = {"model": args.model, "repo": "order_service", "reps": args.exp2_reps, "systems": {}}
+            exp2_summary = {"model": args.model, "repos": exp2_repos, "reps": args.exp2_reps, "systems": {}}
             bill_map = {b["system"]: b for b in exp2_billing}
             for sys_name in ("langgraph_stock", "langgraph_hardened", "vieg"):
                 sts = [s for s in exp2_stages if s["system"] == sys_name]

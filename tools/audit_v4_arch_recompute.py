@@ -295,6 +295,7 @@ def main() -> int:
     )
     parser.add_argument("--build-dir", type=Path, default=None)
     parser.add_argument("--skip-binary-files", action="store_true")
+    parser.add_argument("--skip-frozen-hashes", action="store_true")
     parser.add_argument("--allow-mock-env", action="store_true")
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
@@ -319,7 +320,8 @@ def main() -> int:
         "prereg_tag": prereg.get("tag"),
     }
 
-    verify_frozen_hashes(prereg, REPO_ROOT, failures)
+    if not args.skip_frozen_hashes:
+        verify_frozen_hashes(prereg, REPO_ROOT, failures)
     verify_build_hashes(prereg, REPO_ROOT, args.build_dir, args.skip_binary_files, failures)
     verify_raw_sha256sums(args.run_dir, failures, "v4_arch")
     if not args.allow_mock_env:

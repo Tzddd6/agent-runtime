@@ -1171,25 +1171,29 @@ impl NativeWorkflowEngine {
         if versions.verifier_version == "v1" && verifier_version != "v1" {
             versions.verifier_version = verifier_version.to_owned();
         }
-        let mut dep_roots = Vec::with_capacity(spec.depends_on.len());
-        let mut sorted_deps = spec.depends_on.clone();
-        sorted_deps.sort();
-        for dep_id in sorted_deps {
-            if let Some(dep_node) = dag.get(&dep_id) {
-                let res_digest = dep_node
-                    .result
-                    .as_ref()
-                    .map(canonical_value_digest)
-                    .unwrap_or_else(|| "none".to_owned());
-                let ctx = dep_node.context_ref.as_deref().unwrap_or("");
-                dep_roots.push((dep_id, res_digest, ctx.to_owned()));
+        let context_root = if spec.self_contained_key {
+            "self_contained".to_owned()
+        } else {
+            let mut dep_roots = Vec::with_capacity(spec.depends_on.len());
+            let mut sorted_deps = spec.depends_on.clone();
+            sorted_deps.sort();
+            for dep_id in sorted_deps {
+                if let Some(dep_node) = dag.get(&dep_id) {
+                    let res_digest = dep_node
+                        .result
+                        .as_ref()
+                        .map(canonical_value_digest)
+                        .unwrap_or_else(|| "none".to_owned());
+                    let ctx = dep_node.context_ref.as_deref().unwrap_or("");
+                    dep_roots.push((dep_id, res_digest, ctx.to_owned()));
+                }
             }
-        }
-        let context_root = sha256_hex(
-            serde_json::to_string(&dep_roots)
-                .unwrap_or_default()
-                .as_bytes(),
-        );
+            sha256_hex(
+                serde_json::to_string(&dep_roots)
+                    .unwrap_or_default()
+                    .as_bytes(),
+            )
+        };
         let input_digest = sha256_hex(
             serde_json::to_string(&json!({
                 "query_type": spec.query_type,

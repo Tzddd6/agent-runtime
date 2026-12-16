@@ -1934,20 +1934,47 @@ impl ViegTaskExecutor {
     }
 }
 
-fn render_upstream_context(upstream: &BTreeMap<String, Value>) -> String {
+fn render_upstream_context(
+    upstream: &BTreeMap<String, Value>,
+    budget_bytes: Option<usize>,
+) -> String {
     if upstream.is_empty() {
         return String::new();
     }
     let mut parts = Vec::with_capacity(upstream.len());
     for (dep_id, val) in upstream {
-        let summary = if let Some(content) = val.get("content").and_then(Value::as_str) {
+        let summary = if let Some(msg) = val
+            .get("response")
+            .and_then(|r| r.get("response_message"))
+            .and_then(Value::as_str)
+        {
+            let ok = val
+                .get("response")
+                .and_then(|r| r.get("finished"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let digest = &sha256_hex(msg.as_bytes())[..12];
+            let collapsed = msg.split_whitespace().collect::<Vec<_>>().join(" ");
+            let preview: String = collapsed.chars().take(160).collect();
+            format!("ok={ok} chars={} sha256={digest} preview={preview}", msg.chars().count())
+        } else if let Some(content) = val.get("content").and_then(Value::as_str) {
             content.to_owned()
         } else {
             serde_json::to_string(val).unwrap_or_default()
         };
         parts.push(format!("[{dep_id}] {summary}"));
     }
-    parts.join("\n")
+    let rendered = parts.join("\n");
+    if let Some(limit) = budget_bytes {
+        if rendered.len() > limit {
+            let mut end = limit;
+            while end > 0 && !rendered.is_char_boundary(end) {
+                end -= 1;
+            }
+            return format!("{}...[truncated]", &rendered[..end]);
+        }
+    }
+    rendered
 }
 
 fn extract_json_object_text(raw: &str) -> Option<&str> {
@@ -2038,7 +2065,11 @@ fn parse_and_validate_dynamic_plan(
     Ok(())
 }
 
-fn inject_upstream_budget_view(query_data: &mut Value, upstream: &BTreeMap<String, Value>) {
+fn inject_upstream_budget_view(
+    query_data: &mut Value,
+    upstream: &BTreeMap<String, Value>,
+    budget_bytes: Option<usize>,
+) {
     let Some(obj) = query_data.as_object_mut() else {
         return;
     };
@@ -2046,7 +2077,7 @@ fn inject_upstream_budget_view(query_data: &mut Value, upstream: &BTreeMap<Strin
         .remove("inject_upstream")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let rendered = render_upstream_context(upstream);
+    let rendered = render_upstream_context(upstream, budget_bytes);
     let mut replaced = false;
     if let Some(messages) = obj.get_mut("messages").and_then(Value::as_array_mut) {
         for msg in messages.iter_mut() {
@@ -2124,7 +2155,7 @@ impl WorkflowTaskExecutor for ViegTaskExecutor {
                     query_data.as_object_mut().map(|m| m.remove("dynamic_plan"));
                     query_data.as_object_mut().map(|m| m.remove("allowed_wire_into"));
                     if query_type == "llm" {
-                        inject_upstream_budget_view(&mut query_data, &upstream);
+                        inject_upstream_budget_view(&mut query_data, &upstream, task.context_byte_budget);
                     }
                     let req = json!({
                         "query_type": query_type,
@@ -2880,7 +2911,7 @@ mod tests {
             "inject_upstream": true,
             "messages": [{"role": "user", "content": "Review:\n{{UPSTREAM_CONTEXT}}"}]
         });
-        inject_upstream_budget_view(&mut q1, &upstream);
+        inject_upstream_budget_view(&mut q1, &upstream, None);
         assert!(q1.get("inject_upstream").is_none());
         let text = q1["messages"][0]["content"].as_str().unwrap();
         assert!(text.contains("[dep_a] {\"summary\":\"ok\"}"));
@@ -2890,7 +2921,7 @@ mod tests {
             "inject_upstream": true,
             "messages": [{"role": "user", "content": "Finalize"}]
         });
-        inject_upstream_budget_view(&mut q2, &upstream);
+        inject_upstream_budget_view(&mut q2, &upstream, None);
         assert!(q2.get("inject_upstream").is_none());
         assert!(q2["messages"][0]["content"]
             .as_str()
@@ -3262,5 +3293,37 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), 1, "expected 1 sink line, got {lines:?}");
         assert_eq!(lines[0], sink_line);
+    }
+
+    #[test]
+    fn budget_view_summarizes_llm_syscalls_and_enforces_byte_budget() {
+        let mut upstream = BTreeMap::new();
+        upstream.insert(
+            "patch_pricing".to_owned(),
+            json!({
+                "syscall_id": "s1",
+                "response": {
+                    "finished": true,
+                    "response_message": "def f():\n    return 42\n".repeat(40),
+                    "metadata": {"usage": {"total_tokens": 500}}
+                }
+            }),
+        );
+        upstream.insert(
+            "patch_shipping".to_owned(),
+            json!({
+                "syscall_id": "s2",
+                "response": {
+                    "finished": true,
+                    "response_message": "def g():\n    return 99\n".repeat(40),
+                }
+            }),
+        );
+        let full = render_upstream_context(&upstream, None);
+        assert!(full.contains("ok=true chars="), "full={full}");
+        assert!(!full.contains("metadata"), "must strip noisy syscall envelope: {full}");
+        let capped = render_upstream_context(&upstream, Some(120));
+        assert!(capped.ends_with("...[truncated]"), "capped={capped}");
+        assert!(capped.len() <= 120 + "...[truncated]".len());
     }
 }

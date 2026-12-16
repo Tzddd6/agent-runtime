@@ -173,6 +173,8 @@ pub struct DagNodeSpec {
     pub cacheable: bool,
     #[serde(default)]
     pub idempotent: bool,
+    #[serde(default)]
+    pub self_contained_key: bool,
 }
 
 impl DagNodeSpec {
@@ -197,6 +199,7 @@ impl DagNodeSpec {
             side_effect_key: None,
             cacheable: true,
             idempotent: false,
+            self_contained_key: false,
         }
     }
 
@@ -738,17 +741,31 @@ impl WorkflowDag {
 
 /// Deterministic SHA-256 digest of a node's execution-defining specification fields.
 pub fn canonical_node_spec_digest(spec: &DagNodeSpec) -> String {
-    let payload = serde_json::json!({
-        "id": spec.id,
-        "agent": spec.agent_name(),
-        "depends_on": spec.depends_on,
-        "contract": spec.contract,
-        "query_type": spec.query_type,
-        "query_data": spec.query_data,
-        "versions": spec.versions,
-        "side_effect_key": spec.side_effect_key,
-        "cacheable": spec.cacheable,
-    });
+    let payload = if spec.self_contained_key {
+        serde_json::json!({
+            "id": spec.id,
+            "agent": spec.agent_name(),
+            "contract": spec.contract,
+            "query_type": spec.query_type,
+            "query_data": spec.query_data,
+            "versions": spec.versions,
+            "side_effect_key": spec.side_effect_key,
+            "cacheable": spec.cacheable,
+            "self_contained_key": true,
+        })
+    } else {
+        serde_json::json!({
+            "id": spec.id,
+            "agent": spec.agent_name(),
+            "depends_on": spec.depends_on,
+            "contract": spec.contract,
+            "query_type": spec.query_type,
+            "query_data": spec.query_data,
+            "versions": spec.versions,
+            "side_effect_key": spec.side_effect_key,
+            "cacheable": spec.cacheable,
+        })
+    };
     sha256_hex(serde_json::to_string(&payload).unwrap_or_default().as_bytes())
 }
 

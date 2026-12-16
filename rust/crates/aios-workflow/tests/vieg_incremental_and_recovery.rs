@@ -426,3 +426,107 @@ async fn capability_registry_issues_binds_and_revokes_tenant_epoch() {
     assert!(!registry.is_active(&revoked[0].handle_id));
     assert_eq!(hook.revoked_ids.lock().len(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dynamic_spawn_self_contained_node_reuses_vec_in_incremental_revision() {
+    let dir = tempdir().unwrap();
+    let vec_store = Arc::new(VecStore::open(&dir.path().join("vec.sqlite3")).unwrap());
+    let engine = NativeWorkflowEngine::new(
+        make_drf(),
+        Arc::new(AtomicBool::new(true)),
+        Some(dir.path().join("cp")),
+    )
+    .unwrap()
+    .with_vec_store(Arc::clone(&vec_store));
+
+    let exec_counts = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+    let exec_counts_c = Arc::clone(&exec_counts);
+    let executor = Arc::new(
+        move |spec: DagNodeSpec, _: BTreeMap<String, Value>, _: u32| -> TaskFuture {
+            let counts = Arc::clone(&exec_counts_c);
+            Box::pin(async move {
+                *counts.lock().entry(spec.id.clone()).or_default() += 1;
+                if spec.id == "planner" {
+                    let mut child = node("patch_pricing", "file_patcher", &[], json!({"file": "pricing.py"}));
+                    child.self_contained_key = true;
+                    child.wire_into = vec!["join".to_owned()];
+                    return Ok(json!({
+                        "planned": true,
+                        "spawn_tasks": [child],
+                    }));
+                }
+                Ok(json!({"node": spec.id, "ok": true}))
+            })
+        },
+    );
+
+    let stage1 = vec![
+        node("planner", "planner", &[], json!({"stage": 1})),
+        node("join", "reviewer", &["planner"], json!({"stage": 1})),
+    ];
+    let rep1 = engine
+        .run_workflow(
+            "wf_dyn_sc_1",
+            stage1,
+            WorkflowRunOptions {
+                tenant_id: "t_dyn_sc".to_owned(),
+                epoch: 1,
+                min_valid_epoch: 1,
+                ..Default::default()
+            },
+            executor.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rep1.states.get("patch_pricing").map(String::as_str), Some("succeeded"));
+    assert_eq!(exec_counts.lock().get("patch_pricing").copied(), Some(1));
+
+    // Stage 2: static node under a DIFFERENT parent ("inspector") with identical self-contained payload hits VEC!
+    let mut static_child = node("patch_pricing", "file_patcher", &["inspector"], json!({"file": "pricing.py"}));
+    static_child.self_contained_key = true;
+    let stage2 = vec![
+        node("inspector", "inspector", &[], json!({"stage": 2})),
+        static_child.clone(),
+        node("join", "reviewer", &["patch_pricing"], json!({"stage": 2})),
+    ];
+    let rep2 = engine
+        .run_workflow(
+            "wf_dyn_sc_2",
+            stage2,
+            WorkflowRunOptions {
+                tenant_id: "t_dyn_sc".to_owned(),
+                epoch: 2,
+                min_valid_epoch: 1,
+                incremental_revision: true,
+                ..Default::default()
+            },
+            executor.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(rep2.vec_hits.contains(&"patch_pricing".to_owned()), "vec_hits={:?}", rep2.vec_hits);
+    assert_eq!(exec_counts.lock().get("patch_pricing").copied(), Some(1));
+
+    // Stage 3: min_valid_epoch=3 rejects stale epoch-1 entry cleanly!
+    let rep3 = engine
+        .run_workflow(
+            "wf_dyn_sc_3",
+            vec![
+                node("inspector", "inspector", &[], json!({"stage": 3})),
+                static_child,
+            ],
+            WorkflowRunOptions {
+                tenant_id: "t_dyn_sc".to_owned(),
+                epoch: 3,
+                min_valid_epoch: 3,
+                incremental_revision: true,
+                ..Default::default()
+            },
+            executor,
+        )
+        .await
+        .unwrap();
+    assert!(!rep3.vec_hits.contains(&"patch_pricing".to_owned()));
+    assert_eq!(exec_counts.lock().get("patch_pricing").copied(), Some(2));
+    assert!(vec_store.audit_log(Some("t_dyn_sc"), 20).unwrap().iter().any(|e| e["event"] == "stale_rejected"));
+}
