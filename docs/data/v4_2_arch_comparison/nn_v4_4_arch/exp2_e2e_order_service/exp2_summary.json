@@ -1,0 +1,52 @@
+{
+  "model": "deepseek-flash",
+  "repos": [
+    "order_service",
+    "inventory_ledger"
+  ],
+  "reps": 1,
+  "systems": {
+    "langgraph_stock": {
+      "stages_total": 6,
+      "tests_passed_count": 6,
+      "zip_retest_passed_count": 6,
+      "calls": 29,
+      "prompt_tokens": 16756,
+      "total_tokens": 44119,
+      "settled_cny": 0.12,
+      "p95_stage_ms": 56362.0,
+      "dynamic_spawns_total": 10,
+      "vec_hits_total": 0,
+      "stale_rejections_total": 0,
+      "isolation_violations": 3
+    },
+    "langgraph_hardened": {
+      "stages_total": 6,
+      "tests_passed_count": 6,
+      "zip_retest_passed_count": 6,
+      "calls": 26,
+      "prompt_tokens": 14201,
+      "total_tokens": 36353,
+      "settled_cny": 0.1,
+      "p95_stage_ms": 15053.0,
+      "dynamic_spawns_total": 10,
+      "vec_hits_total": 0,
+      "stale_rejections_total": 0,
+      "isolation_violations": 0
+    },
+    "vieg": {
+      "stages_total": 6,
+      "tests_passed_count": 6,
+      "zip_retest_passed_count": 6,
+      "calls": 22,
+      "prompt_tokens": 13679,
+      "total_tokens": 32657,
+      "settled_cny": 0.08,
+      "p95_stage_ms": 15632.0,
+      "dynamic_spawns_total": 6,
+      "vec_hits_total": 4,
+      "stale_rejections_total": 10,
+      "isolation_violations": 0
+    }
+  }
+}

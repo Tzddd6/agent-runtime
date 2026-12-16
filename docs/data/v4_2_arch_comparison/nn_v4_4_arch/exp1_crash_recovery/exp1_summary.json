@@ -1,0 +1,128 @@
+{
+  "reps": 3,
+  "systems": {
+    "langgraph_stock": {
+      "C1": {
+        "trials": 3,
+        "recovered_ok": 3,
+        "runtime_recovered": 3,
+        "duplicate_publishes": 0,
+        "stale_results": 0,
+        "manual_required": 0,
+        "p95_recovery_ms": 5954.27
+      },
+      "C2": {
+        "trials": 3,
+        "recovered_ok": 3,
+        "runtime_recovered": 3,
+        "duplicate_publishes": 3,
+        "stale_results": 0,
+        "manual_required": 0,
+        "p95_recovery_ms": 3300.92
+      },
+      "C3": {
+        "trials": 3,
+        "recovered_ok": 3,
+        "runtime_recovered": 3,
+        "duplicate_publishes": 0,
+        "stale_results": 0,
+        "manual_required": 0,
+        "p95_recovery_ms": 3208.04
+      },
+      "C4_epoch": {
+        "trials": 1,
+        "recovered_ok": 0,
+        "runtime_recovered": 0,
+        "duplicate_publishes": 0,
+        "stale_results": 0,
+        "manual_required": 0,
+        "p95_recovery_ms": 0.0
+      }
+    },
+    "langgraph_hardened": {
+      "C1": {
+        "trials": 3,
+        "recovered_ok": 3,
+        "runtime_recovered": 3,
+        "duplicate_publishes": 0,
+        "stale_results": 0,
+        "manual_required": 0,
+        "p95_recovery_ms": 5696.28
+      },
+      "C2": {
+        "trials": 3,
+        "recovered_ok": 3,
+        "runtime_recovered": 3,
+        "duplicate_publishes": 0,
+        "stale_results": 0,
+        "manual_required": 0,
+        "p95_recovery_ms": 3028.49
+      },
+      "C3": {
+        "trials": 3,
+        "recovered_ok": 3,
+        "runtime_recovered": 3,
+        "duplicate_publishes": 0,
+        "stale_results": 0,
+        "manual_required": 0,
+        "p95_recovery_ms": 3205.61
+      },
+      "C4_epoch": {
+        "trials": 1,
+        "recovered_ok": 0,
+        "runtime_recovered": 0,
+        "duplicate_publishes": 0,
+        "stale_results": 0,
+        "manual_required": 0,
+        "p95_recovery_ms": 0.0
+      }
+    },
+    "vieg": {
+      "C1_attach_running": {
+        "trials": 3,
+        "recovered_ok": 3,
+        "runtime_recovered": 3,
+        "duplicate_publishes": 0,
+        "stale_results": 0,
+        "manual_required": 0,
+        "p95_recovery_ms": 1131.79
+      },
+      "C1_uncertain": {
+        "trials": 3,
+        "recovered_ok": 3,
+        "runtime_recovered": 3,
+        "duplicate_publishes": 0,
+        "stale_results": 0,
+        "manual_required": 3,
+        "p95_recovery_ms": 4.89
+      },
+      "C2": {
+        "trials": 3,
+        "recovered_ok": 2,
+        "runtime_recovered": 3,
+        "duplicate_publishes": 0,
+        "stale_results": 0,
+        "manual_required": 0,
+        "p95_recovery_ms": 1283.29
+      },
+      "C3": {
+        "trials": 3,
+        "recovered_ok": 3,
+        "runtime_recovered": 3,
+        "duplicate_publishes": 0,
+        "stale_results": 0,
+        "manual_required": 0,
+        "p95_recovery_ms": 1131.8
+      },
+      "C4_epoch": {
+        "trials": 3,
+        "recovered_ok": 3,
+        "runtime_recovered": 3,
+        "duplicate_publishes": 0,
+        "stale_results": 0,
+        "manual_required": 0,
+        "p95_recovery_ms": 0.0
+      }
+    }
+  }
+}
