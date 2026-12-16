@@ -22,6 +22,7 @@ if str(REPO_ROOT) not in sys.path:
 from aios.apps.repo_fixtures import (
     REPOS,
     apply_module_updates,
+    apply_valid_module_updates,
     materialize_repo,
     package_verified_zip,
     read_repo_snapshot,

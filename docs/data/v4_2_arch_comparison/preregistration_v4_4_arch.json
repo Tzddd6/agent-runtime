@@ -1,0 +1,112 @@
+{
+  "version": "4.4-arch",
+  "tag": "v4.4-arch-prereg",
+  "created_before_execution": true,
+  "host": "NN (openEuler 24.03 LTS)",
+  "resource_envelope": {
+    "cpu_quota": "200%",
+    "cpu_max": "200000 100000",
+    "memory_max": "1G",
+    "memory_max_bytes": 1073741824
+  },
+  "llm": {
+    "provider": "deepseek",
+    "model": "deepseek-flash",
+    "temperature": 0,
+    "reasoning_effort": "low",
+    "max_tokens_cap": 4096
+  },
+  "langgraph_packages": {
+    "langgraph": "1.3.3",
+    "langgraph-checkpoint-sqlite": "3.2.0",
+    "openai": "3.69.1",
+    "checkpointer": "langgraph.checkpoint.sqlite.SqliteSaver",
+    "durability": "sync"
+  },
+  "build_dir_nn": "/var/tmp/nn-bcae/v4.2-arch-build",
+  "build_sha256sums_rel": "docs/data/v4_2_arch_comparison/v4.2-arch-build/SHA256SUMS",
+  "build_sha256sums_hash": "bff454c0fda23a5b081a92b9cecdb3c009e6ccb387f4522460a36549ae12314d",
+  "binary_sha256": {
+    "aiosd": "98669aaf28b219dd16970a9301c93d95bb706240a4b1b404551ddddd4374308d",
+    "aios-worker": "0f64674a6d6c82f4ed34918454e52e6506cf7183ae47d65226ba83cb49548ca4",
+    "aios-model-service": "83823298171812e804c8ff75dc8144149a3cb149616507c7f766039748b8c9bb"
+  },
+  "frozen_hashes": {
+    "baselines/langgraph/requirements.lock": "6a81b32a02c1a1f2f64dd0fc7f7b6c539a0c9f3bcce900641117307daae38bcf",
+    "baselines/langgraph/__init__.py": "e8bdf3e916439a72f1121234895d2ac61fe9c924bf94d6503dd0270d8e25b7b8",
+    "baselines/langgraph/common.py": "a8a421214783119ae56cc884c5878ba13b24db74db9bfc50b8200c261cc8936c",
+    "baselines/langgraph/idempotency_store.py": "7523935d307f73db8be336117e70a2459728fe34c0fae1e68610b6817af55611",
+    "baselines/langgraph/graph_runner.py": "0e12ea95f7de2769bde53b40b920827b66376742c5f5fe9746a7cfcca36352a4",
+    "baselines/langgraph/graph_stock.py": "26ba7cdb8c65f963d8e9dfe21584aa5b14c84d940b757bf4c91d6d181a9bfc76",
+    "baselines/langgraph/graph_hardened.py": "ab088b247dc28f52c6c54b9179b2ddd4ae1576ec5aae449e26fbf5a87760fb67",
+    "aios/apps/repo_fixtures.py": "4e45bf66be6d8c46ebad5025b15d40c58a0d0f522c17bfe94c2b9cd7b818c719",
+    "aios/apps/repo_repair_app.py": "d0d23900b7de670896fc5dde5e597c4d89201c676dddd767c2906e85f37c37d7",
+    "tools/live/run_arch_comparison.py": "cbb542aaa93859214ad944e7caeb788f5db569665b4f495406bb246060dba2e5",
+    "tools/verify_v4_2_arch.py": "e32ec70eb12110d7d64cde69c1e1ba01c0ef865b82f22b8ca5eff7311988c574"
+  },
+  "experiments": {
+    "part0_fixed_batch": {
+      "policies": [
+        "joint2",
+        "fifo"
+      ],
+      "tenant_isolation": "{policy}_{tenant}",
+      "cacheable": false,
+      "pass_criteria": {
+        "joint2_failed_count": 0,
+        "fifo_failed_count": 0,
+        "joint2_on_time_gte_fifo": true
+      }
+    },
+    "part1_exp1_crash_recovery": {
+      "repo": "order_service",
+      "reps": 3,
+      "crash_points_langgraph": [
+        "C1",
+        "C2",
+        "C3",
+        "C4_epoch"
+      ],
+      "crash_points_vieg": [
+        "C1_attach_running",
+        "C1_uncertain",
+        "C2",
+        "C3",
+        "C4_epoch"
+      ],
+      "pass_criteria": {
+        "vieg_c2_duplicate_publishes": 0,
+        "vieg_c2_external_publish_count_per_trial": 1,
+        "vieg_c2_runtime_recovered_all_trials": true,
+        "vieg_c1_uncertain_honest_manual_required": true,
+        "vieg_c4_stale_rejections_gt": 0,
+        "vieg_c4_stale_results": 0
+      }
+    },
+    "part2_exp2_e2e": {
+      "repos": [
+        "order_service",
+        "inventory_ledger"
+      ],
+      "stages": [
+        1,
+        2,
+        3
+      ],
+      "reps": 1,
+      "fairness_note": "Same DeepSeek model, order_service + inventory_ledger fixtures, and baseline_files=s1.final_files across all 3 systems without hidden cache priming; VIEG uses canonical self_contained_key for zero-prime dynamic-to-static VEC reuse and compact BudgetView (1024-byte budget) for code_reviewer.",
+      "pass_criteria": {
+        "vieg_tests_passed_count": 6,
+        "vieg_zip_retest_passed_count": 6,
+        "vieg_vec_hits_total_gte": 4,
+        "vieg_stale_rejections_total_gte": 8,
+        "langgraph_hardened_isolation_violations": 0,
+        "vieg_isolation_violations": 0
+      }
+    }
+  },
+  "supersedes": {
+    "tag": "v4.3-arch-prereg",
+    "reason": "v4.3 aborted in Part 2 langgraph_stock Stage 1 retry on an uncaught SyntaxError from truncated LLM output; v4.4 adds symmetric apply_valid_module_updates syntax-error feedback to both LangGraph and VIEG retry loops with zero Rust or threshold changes."
+  }
+}

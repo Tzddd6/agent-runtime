@@ -30,7 +30,7 @@ import uuid
 
 from aios.apps.repo_fixtures import (
     REPOS,
-    apply_module_updates,
+    apply_valid_module_updates,
     materialize_repo,
     package_verified_zip,
     read_repo_snapshot,
@@ -624,13 +624,16 @@ def run_repo_stage(
                 updates[rel] = code
 
     retries_used = 0
-    _, _, diff_text = apply_module_updates(repo_dir, repo_name, updates, snap_before["files"])
+    _, _, diff_text, syntax_errors = apply_valid_module_updates(repo_dir, repo_name, updates, snap_before["files"])
     test_res = run_repo_tests_sandboxed(repo_dir, worker_binary=worker_binary)
 
-    while not test_res["success"] and retries_used < max_retries:
+    while (not test_res["success"] or syntax_errors) and retries_used < max_retries:
         retries_used += 1
         snap_curr = read_repo_snapshot(repo_dir, repo_name)
         retry_targets = editable if stage == 1 else list(stage2_affected)
+        tail = test_res["public"]["output_tail"]
+        if syntax_errors:
+            tail = f"{tail}\nRejected invalid Python modules:\n" + "\n".join(syntax_errors)
         retry_updates: Dict[str, str] = {}
         for rel in retry_targets:
             code = _call_retry_patch(
@@ -643,15 +646,16 @@ def run_repo_stage(
                 snap_curr["files"][rel],
                 snap_curr["files"],
                 spec_text,
-                test_res["public"]["output_tail"],
+                tail,
                 retries_used,
                 epoch,
                 model_name,
             )
             if code:
                 retry_updates[rel] = code
+        syntax_errors = []
         if retry_updates:
-            _, _, diff_text = apply_module_updates(repo_dir, repo_name, retry_updates, snap_before["files"])
+            _, _, diff_text, syntax_errors = apply_valid_module_updates(repo_dir, repo_name, retry_updates, snap_before["files"])
         test_res = run_repo_tests_sandboxed(repo_dir, worker_binary=worker_binary)
 
     # Ensure deterministic ZIP deliverable matches final tested repository state.

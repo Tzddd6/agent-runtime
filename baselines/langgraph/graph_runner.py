@@ -29,7 +29,7 @@ from baselines.langgraph.common import (
     ExternalPublishSink,
     GateLLMClient,
     REPOS,
-    apply_module_updates,
+    apply_valid_module_updates,
     extract_spawn_plan,
     materialize_repo,
     package_verified_zip,
@@ -182,13 +182,16 @@ def build_repair_graph(
         editable = list(spec["editable_files"])
         stage2_affected = set(spec["stage2_affected_files"])
         updates = {rel: code for rel, code in (state.get("patches") or {}).items() if code}
-        _, _, diff_text = apply_module_updates(rdir, repo_name, updates, state["baseline_files"])
+        _, _, diff_text, syntax_errors = apply_valid_module_updates(rdir, repo_name, updates, state["baseline_files"])
         test_res = _run_tests(rdir)
         retries_used = 0
-        while not test_res["success"] and retries_used < max_retries:
+        while (not test_res["success"] or syntax_errors) and retries_used < max_retries:
             retries_used += 1
             snap_curr = read_repo_snapshot(rdir, repo_name)
             retry_targets = editable if stage == 1 else list(stage2_affected)
+            tail = test_res["public"]["output_tail"]
+            if syntax_errors:
+                tail = f"{tail}\nRejected invalid Python modules:\n" + "\n".join(syntax_errors)
             retry_updates: Dict[str, str] = {}
             for rel in retry_targets:
                 msgs = _build_patch_messages(
@@ -198,14 +201,15 @@ def build_repair_graph(
                     snap_curr["files"][rel],
                     snap_curr["files"],
                     state["spec_text"],
-                    test_res["public"]["output_tail"],
-                    retry_reason=f"Retry #{retries_used}: public unittest failures observed",
+                    tail,
+                    retry_reason=f"Retry #{retries_used}: public unittest or syntax failures observed",
                 )
                 code = _extract_python_code(llm.chat(msgs, max_tokens=4096))
                 if code:
                     retry_updates[rel] = code
+            syntax_errors = []
             if retry_updates:
-                _, _, diff_text = apply_module_updates(rdir, repo_name, retry_updates, state["baseline_files"])
+                _, _, diff_text, syntax_errors = apply_valid_module_updates(rdir, repo_name, retry_updates, state["baseline_files"])
             test_res = _run_tests(rdir)
         return {
             "unified_diff": diff_text,

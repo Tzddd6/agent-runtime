@@ -18,7 +18,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "tools/live"))
 
-from aios.apps.repo_fixtures import REPOS, find_aios_worker_binary
+from aios.apps.repo_fixtures import REPOS, apply_valid_module_updates, find_aios_worker_binary, materialize_repo, read_repo_snapshot
 from aios.apps.repo_repair_app import (
     AiosClient,
     run_constrained_batch_comparison,
@@ -263,6 +263,28 @@ class EndToEndRepoRepairAppTests(unittest.TestCase):
 
         self._with_aiosd_and_gate(_run)
 
+    def test_apply_valid_module_updates_rejects_syntax_error_safely(self):
+        with tempfile.TemporaryDirectory(prefix="aios_syntax_ut_") as tmp:
+            rdir = materialize_repo("order_service", Path(tmp) / "order", stage=1)
+            snap = read_repo_snapshot(rdir, "order_service")
+            orig_refunds = snap["files"]["src/order_service/refunds.py"]
+            all_files, _, _, errs = apply_valid_module_updates(
+                rdir,
+                "order_service",
+                {
+                    "src/order_service/pricing.py": REPOS["order_service"]["reference_stage1"]["src/order_service/pricing.py"],
+                    "src/order_service/refunds.py": "def broken(:\n",
+                },
+                snap["files"],
+            )
+            self.assertEqual(len(errs), 1)
+            self.assertIn("refunds.py", errs[0])
+            self.assertEqual(all_files["src/order_service/refunds.py"], orig_refunds)
+            self.assertEqual(
+                all_files["src/order_service/pricing.py"].strip(),
+                REPOS["order_service"]["reference_stage1"]["src/order_service/pricing.py"].strip(),
+            )
+
     def test_live_aiosd_sigkill_autonomous_attach_running_takeover(self):
         def _run(upstream, gate, aiosd, client, root):
             se_key = "se_live_orphan_takeover_1"
@@ -329,6 +351,28 @@ class EndToEndRepoRepairAppTests(unittest.TestCase):
             self.assertEqual(se["status"], "committed")
 
         self._with_aiosd_and_gate(_run)
+
+    def test_apply_valid_module_updates_rejects_syntax_error_safely(self):
+        with tempfile.TemporaryDirectory(prefix="aios_syntax_ut_") as tmp:
+            rdir = materialize_repo("order_service", Path(tmp) / "order", stage=1)
+            snap = read_repo_snapshot(rdir, "order_service")
+            orig_refunds = snap["files"]["src/order_service/refunds.py"]
+            all_files, _, _, errs = apply_valid_module_updates(
+                rdir,
+                "order_service",
+                {
+                    "src/order_service/pricing.py": REPOS["order_service"]["reference_stage1"]["src/order_service/pricing.py"],
+                    "src/order_service/refunds.py": "def broken(:\n",
+                },
+                snap["files"],
+            )
+            self.assertEqual(len(errs), 1)
+            self.assertIn("refunds.py", errs[0])
+            self.assertEqual(all_files["src/order_service/refunds.py"], orig_refunds)
+            self.assertEqual(
+                all_files["src/order_service/pricing.py"].strip(),
+                REPOS["order_service"]["reference_stage1"]["src/order_service/pricing.py"].strip(),
+            )
 
 
 if __name__ == "__main__":

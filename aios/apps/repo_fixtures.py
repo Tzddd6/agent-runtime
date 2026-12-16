@@ -834,6 +834,26 @@ def apply_module_updates(
     return all_files, all_hashes, "\n".join(diffs)
 
 
+def apply_valid_module_updates(
+    repo_dir: Path,
+    repo_name: str,
+    updates: Dict[str, str],
+    baseline_files: Dict[str, str],
+) -> Tuple[Dict[str, str], Dict[str, str], str, List[str]]:
+    """Validates and applies each candidate module individually, returning syntax/validation errors instead of raising."""
+    valid_updates: Dict[str, str] = {}
+    syntax_errors: List[str] = []
+    for raw_path, code in updates.items():
+        try:
+            rel = _safe_rel_path(repo_name, raw_path)
+            clean = _validate_python_module(rel, code)
+            valid_updates[rel] = clean
+        except (SyntaxError, ValueError) as exc:
+            syntax_errors.append(f"{raw_path}: {exc}")
+    all_files, all_hashes, diff_text = apply_module_updates(repo_dir, repo_name, valid_updates, baseline_files)
+    return all_files, all_hashes, diff_text, syntax_errors
+
+
 def _run_suite_file(
     repo_dir: Path,
     test_rel: str,
