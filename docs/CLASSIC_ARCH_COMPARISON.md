@@ -4,14 +4,14 @@
 
 > [!IMPORTANT]
 > **预注册演进与零勘误闭环（透明留痕）**：
-> 为避免任何事后改阈值嫌疑，历史提交、冻结构建哈希、重冻结标签及中间实验产物全部保留在仓库与 git 历史中：
+> 全部历史预注册冻结提交与标签（`v4.0-arch-prereg` → `v4.4-arch-prereg`）均完整保留在 git 历史中，工作区目录仅保留干净零勘误的 **`v4.4-arch-prereg`** 正式构建与实测证据集：
 >
 > | 阶段标签 | 冻结构建 / 审计状态 | 变更原因与唯一改动面（实验阈值从未放宽） |
 > | --- | --- | --- |
-> | `v4.0-arch-prereg`（`91b4fc0a`） | `v4-arch-build` | 初版 `code_reviewer` 上限 `1024` tokens 且 `max_retries=0`，Stage 2 触发 reasoning token 截断失败。 |
-> | `v4.1-arch-prereg`（`a7ae3c39`） | `v4-arch-build`（见 [audit_report_v4.json](data/v4_arch_comparison/audit_report_v4.json)） | 对称调整 `max_tokens=4096` 与 `max_retries=2`；Exp1/Exp2 首轮跑通，但因初版 [verify_arch_comparison.py](../tools/verify_arch_comparison.py) 字段名 bug、单仓库（`order_service`）规模、以及尚无运行时跨静态/动态阶段零预热 VEC 复用到同一标准键而保留 5 项勘误记录。 |
-> | `v4.2-arch-prereg` | **`v4.2-arch-build`**（[SHA256SUMS](data/v4_2_arch_comparison/v4.2-arch-build/SHA256SUMS)，`bff454c0...`） | 在 Rust 运行时新增两项核心机制：(1) `DagNodeSpec.self_contained_key` 使 Stage 1 动态派生节点与 Stage 2 静态节点对齐同一稳定 `VecStore` 执行键，实现零预热原生 VEC 复用；(2) `render_upstream_context` 将上游 LLM 系统调用摘要压缩为紧凑 `BudgetView`（`code_reviewer` 上限 `1024 B`）。 |
-> | `v4.3-arch-prereg` | `v4.2-arch-build`（未修改 Rust） | Part 2 扩至双仓库（`order_service` + `inventory_ledger` × 3 阶段）且 Part 0 设为同刻 `arrival_ms=0` 资源竞争；运行中因 `deepseek-flash` 输出截断在 `langgraph_stock` Stage 1 重试路径触发未捕获 `SyntaxError` 中止。 |
+> | `v4.0-arch-prereg`（`91b4fc0a`） | `v4-arch-build`（见 git 历史） | 初版 `code_reviewer` 上限 `1024` tokens 且 `max_retries=0`，Stage 2 触发 reasoning token 截断失败。 |
+> | `v4.1-arch-prereg`（`a7ae3c39`） | `v4-arch-build`（已由 `v4.4` 替代） | 对称调整 `max_tokens=4096` 与 `max_retries=2`；Exp1/Exp2 首轮跑通，但因初版 [verify_arch_comparison.py](../tools/verify_arch_comparison.py) 字段名 bug、单仓库规模及尚无零预热 VEC 跨阶段统一键而保留 5 项勘误记录。 |
+> | `v4.2-arch-prereg`（`ed754fa1`） | **`v4.2-arch-build`**（[SHA256SUMS](data/v4_2_arch_comparison/v4.2-arch-build/SHA256SUMS)，`bff454c0...`） | 在 Rust 运行时新增两项核心机制：(1) `DagNodeSpec.self_contained_key` 使 Stage 1 动态派生节点与 Stage 2 静态节点对齐同一稳定 `VecStore` 执行键，实现零预热原生 VEC 复用；(2) `render_upstream_context` 将上游 LLM 系统调用摘要压缩为紧凑 `BudgetView`（`code_reviewer` 上限 `1024 B`）。 |
+> | `v4.3-arch-prereg`（`315f1546`） | `v4.2-arch-build`（已由 `v4.4` 替代） | Part 2 扩至双仓库（`order_service` + `inventory_ledger` × 3 阶段）且 Part 0 设为同刻 `arrival_ms=0` 资源竞争；运行中因 `deepseek-flash` 输出截断在 `langgraph_stock` Stage 1 重试路径触发未捕获 `SyntaxError` 中止。 |
 > | **`v4.4-arch-prereg`**（`c01efd50`） | **`v4.2-arch-build`（未修改 Rust，零勘误通过）** | 在 `aios/apps/repo_fixtures.py` 新增 `apply_valid_module_updates` 并对称接入 LangGraph 与 VIEG 重试循环以将语法错误反馈给 LLM；修复 `inventory_ledger` `stage1_spec` `physical_drift` 参数签名笔误；由冻结 [preregistration_v4_4_arch.json](data/v4_2_arch_comparison/preregistration_v4_4_arch.json) 先行落盘打 tag 后一次跑完，NN 全二进制审计与本地审计均输出 **`"passed": true, "failures": []`**。 |
 
 ---

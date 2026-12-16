@@ -133,7 +133,7 @@ def _write_v42_fixture(root: Path) -> tuple[Path, Path]:
     )
     _seal(run_dir)
 
-    sums_rel = "docs/data/v4_arch_comparison/v4-arch-build/SHA256SUMS"
+    sums_rel = "docs/data/v4_2_arch_comparison/v4.2-arch-build/SHA256SUMS"
     prereg_path = root / "prereg.json"
     prereg_path.write_text(
         json.dumps({

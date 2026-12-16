@@ -9,3 +9,5 @@ rust/crates/*/target/
 *.pyc
 *.pyo
 captured-benchmark-prompts.json
+.pytest_cache/
+tests/.pytest_cache/
