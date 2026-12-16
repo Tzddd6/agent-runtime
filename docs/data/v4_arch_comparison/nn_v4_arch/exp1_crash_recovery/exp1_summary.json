@@ -1,0 +1,115 @@
+{
+  "reps": 3,
+  "systems": {
+    "langgraph_stock": {
+      "C1": {
+        "trials": 3,
+        "recovered_ok": 3,
+        "duplicate_publishes": 0,
+        "stale_results": 0,
+        "manual_required": 0,
+        "p95_recovery_ms": 4850.94
+      },
+      "C2": {
+        "trials": 3,
+        "recovered_ok": 3,
+        "duplicate_publishes": 3,
+        "stale_results": 0,
+        "manual_required": 0,
+        "p95_recovery_ms": 3046.01
+      },
+      "C3": {
+        "trials": 3,
+        "recovered_ok": 2,
+        "duplicate_publishes": 0,
+        "stale_results": 0,
+        "manual_required": 0,
+        "p95_recovery_ms": 3277.6
+      },
+      "C4_epoch": {
+        "trials": 1,
+        "recovered_ok": 0,
+        "duplicate_publishes": 0,
+        "stale_results": 0,
+        "manual_required": 0,
+        "p95_recovery_ms": 0.0
+      }
+    },
+    "langgraph_hardened": {
+      "C1": {
+        "trials": 3,
+        "recovered_ok": 3,
+        "duplicate_publishes": 0,
+        "stale_results": 0,
+        "manual_required": 0,
+        "p95_recovery_ms": 4558.63
+      },
+      "C2": {
+        "trials": 3,
+        "recovered_ok": 3,
+        "duplicate_publishes": 0,
+        "stale_results": 0,
+        "manual_required": 0,
+        "p95_recovery_ms": 2823.2
+      },
+      "C3": {
+        "trials": 3,
+        "recovered_ok": 3,
+        "duplicate_publishes": 0,
+        "stale_results": 0,
+        "manual_required": 0,
+        "p95_recovery_ms": 3036.35
+      },
+      "C4_epoch": {
+        "trials": 1,
+        "recovered_ok": 0,
+        "duplicate_publishes": 0,
+        "stale_results": 0,
+        "manual_required": 0,
+        "p95_recovery_ms": 0.0
+      }
+    },
+    "vieg": {
+      "C1_attach_running": {
+        "trials": 3,
+        "recovered_ok": 3,
+        "duplicate_publishes": 0,
+        "stale_results": 0,
+        "manual_required": 0,
+        "p95_recovery_ms": 1137.43
+      },
+      "C1_uncertain": {
+        "trials": 3,
+        "recovered_ok": 3,
+        "duplicate_publishes": 0,
+        "stale_results": 0,
+        "manual_required": 3,
+        "p95_recovery_ms": 4.26
+      },
+      "C2": {
+        "trials": 3,
+        "recovered_ok": 2,
+        "duplicate_publishes": 0,
+        "stale_results": 0,
+        "manual_required": 0,
+        "p95_recovery_ms": 1284.07
+      },
+      "C3": {
+        "trials": 3,
+        "recovered_ok": 3,
+        "duplicate_publishes": 0,
+        "stale_results": 0,
+        "manual_required": 0,
+        "p95_recovery_ms": 1134.29
+      },
+      "C4_epoch": {
+        "trials": 3,
+        "recovered_ok": 3,
+        "duplicate_publishes": 0,
+        "stale_results": 0,
+        "manual_required": 0,
+        "p95_recovery_ms": 0.0
+      }
+    }
+  }
+}

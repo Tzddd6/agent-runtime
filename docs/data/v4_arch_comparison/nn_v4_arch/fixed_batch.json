@@ -1,0 +1,22 @@
+{
+  "joint2": {
+    "admitted_count": 4,
+    "on_time_count": 4,
+    "late_count": 0,
+    "failed_count": 0,
+    "rejected_budget_count": 1,
+    "rejected_deadline_count": 0,
+    "deferred_events_count": 6,
+    "jain_fairness": 0.8
+  },
+  "fifo": {
+    "admitted_count": 4,
+    "on_time_count": 4,
+    "late_count": 0,
+    "failed_count": 0,
+    "rejected_budget_count": 1,
+    "rejected_deadline_count": 0,
+    "deferred_events_count": 4,
+    "jain_fairness": 0.8
+  }
+}
