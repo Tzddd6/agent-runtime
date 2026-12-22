@@ -1,8 +1,8 @@
-# Agent Runtime
+# VIEG Runtime
 
 **v1.0** · [下载源码](https://github.com/Tzddd6/agent-runtime/releases/tag/v1.0) · [工程修复演示](docs/native-engineering-demo.md) · [实验报告](REPORT.md) · [MIT 许可](LICENSE)
 
-Agent Runtime 是面向多智能体的 Rust 运行时，在 openEuler 上管理任务依赖、资源预算、进程隔离和故障恢复。核心服务 `aiosd` 用可验证增量执行图（VIEG）记录每个任务的输入、依赖和验证结果。
+VIEG Runtime 是运行在 openEuler 上的多智能体运行时，使用 Rust 实现。它通过可验证增量执行图（Verifiable Incremental Execution Graph，VIEG）记录任务依赖、输入和验证结果。守护进程 `aiosd` 负责调度任务、分配资源预算、隔离进程和恢复中断的工作流。
 
 以修复订单服务为例，多个智能体分别诊断失败用例、修改代码、审查补丁并交付 ZIP。需求变更后，运行时复用仍然有效的结果，重新执行受影响的节点。发布中断时，运行时查询发布记录，确定能否继续交付。
 
@@ -49,7 +49,7 @@ AIOS_ENGINEERING_PYTHON="$(command -v python3)" AIOS_ENGINEERING_ROOT="$PWD" \
 | --- | ---: | ---: | ---: |
 | LangGraph 原生组 | 29 | 44,119 | ¥0.12 |
 | LangGraph 加固组 | 26 | 36,353 | ¥0.10 |
-| Agent Runtime | 22 | 32,657 | ¥0.08 |
+| VIEG Runtime | 22 | 32,657 | ¥0.08 |
 
 [实验设计与逐项结果](docs/CLASSIC_ARCH_COMPARISON.md) · [批量任务审计记录](docs/data/v3_formal/audit_report_v3.json)
 
