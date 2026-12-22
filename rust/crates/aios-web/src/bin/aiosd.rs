@@ -451,7 +451,7 @@ impl Backend for ConsoleRuntime {
                 return Reply::json(
                     200,
                     json!({
-                        "runtime": "AIOS-Rust-v0.2.0-R6.7",
+                        "runtime": concat!("AIOS-Rust-v", env!("CARGO_PKG_VERSION")),
                         "mcp_stdio": mcp::PROTOCOL_VERSION,
                         "subsystems": [
                             {"name": "aios-scheduler", "status": "native_active", "policy": self.policy},

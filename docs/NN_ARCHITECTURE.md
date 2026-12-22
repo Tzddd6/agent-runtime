@@ -20,7 +20,7 @@ SDK 在调用前预扣次数和 token，收到有效用量后只校正 token。�
 - **默认配置**　每智能体 100 次、200,000 token。订单基准固定用 `order_service_patcher_agent`，准备单用 1 次，按每单调用 1 次计算，最多再处理 99 单。
 - **[单租户容量实验](../rust/crates/aios-web/src/bin/aiosd/order_budget.rs)**　`AIOS_NN_ORDER_MAX_CALLS=121` 将该身份的调用上限改为 121 次，仅限 `default` 租户。准备后剩 120 次，token 上限不变。
 
-[工作包准入和实验性订单排序](JOINT2.md)默认关闭。包级预约与 SDK 的实际调用授权分别记账。
+[工作包准入和实验性订单排序](JOINT.md)默认关闭。包级预约与 SDK 的实际调用授权分别记账。
 
 ## 执行边界
 

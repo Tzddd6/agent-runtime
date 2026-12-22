@@ -334,7 +334,7 @@ def analyze(matrix, base, all_policies):
         events = read(path/'events.json')
         streams[name] = tasks, events, row['scenario'], row['seed']
         inputs[name] = dict(capacity=data['capacity'], frames=frames(path, tasks, events))
-    require(len(inputs) == (len(seeds)+2)*len(audited['capacities']), 'missing Joint 2.0 arm')
+    require(len(inputs) == (len(seeds)+2)*len(audited['capacities']), 'missing Joint arm')
     with tempfile.TemporaryDirectory(prefix='joint2-replay-') as td:
         binary, build = compile_replay(Path(td), ledger)
         build['workspace_ledger_sha256'] = digest((ROOT/LEDGER).read_bytes())
@@ -382,7 +382,7 @@ def analyze(matrix, base, all_policies):
         probe_sha256={p.name: digest(p.read_bytes()) for p in
                       (Path(__file__), Path(__file__).with_suffix('.rs'))},
         observed_plan_and_batch_matches=len(measured)+len(warmup),
-        scope='Original Joint 2.0 states only. No counterfactual is fed back. Changes are not '
+        scope='Original Joint states only. No counterfactual is fed back. Changes are not '
               'realized throughput, fairness, model spend or causal end-to-end improvements.',
         definitions={
             'contested': 'At least two individually startable jobs under raw gates and current free resources.',

@@ -108,7 +108,7 @@ impl Feedback {
         true
     }
 
-    /// Joint 2.0 shares the exact estimator and service ledger with balanced.
+    /// Joint shares the exact estimator and service ledger with balanced.
     /// Predicted releases affect only projections, never current reservations.
     pub fn joint2(&self, now: u64, ready: &[Job], free: Resources, cap: Resources) -> Plan {
         let (mut plan, _, _) = self.forecast(now, ready, free, cap);

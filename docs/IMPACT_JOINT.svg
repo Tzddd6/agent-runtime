@@ -48,7 +48,7 @@
 <text x="474.5" y="242" fill="#037267" font-size="18" font-weight="600" text-anchor="middle">E 按时</text>
 <text x="857" y="243" fill="#162e3d" font-size="19" font-weight="500" text-anchor="middle">3 / 6</text>
 <text x="1001" y="243" fill="#162e3d" font-size="20" font-weight="600" text-anchor="middle">10 / 24</text>
-<text x="28" y="305" fill="#162e3d" font-size="19" font-weight="500" text-anchor="start">初版 Joint</text>
+<text x="28" y="305" fill="#162e3d" font-size="19" font-weight="500" text-anchor="start">静态联合调度</text>
 <rect x="180" y="273" width="94" height="49" rx="5" fill="#eef1f3"/>
 <rect x="279" y="273" width="94" height="49" rx="5" fill="#eef1f3"/>
 <rect x="378" y="273" width="94" height="49" rx="5" fill="#eef1f3"/>
@@ -67,7 +67,7 @@
 <text x="672.5" y="304" fill="#037267" font-size="18" font-weight="600" text-anchor="middle">F 按时</text>
 <text x="857" y="305" fill="#162e3d" font-size="19" font-weight="500" text-anchor="middle">4 / 6</text>
 <text x="1001" y="305" fill="#162e3d" font-size="20" font-weight="600" text-anchor="middle">14 / 24</text>
-<text x="28" y="367" fill="#162e3d" font-size="19" font-weight="700" text-anchor="start">Joint 2.0</text>
+<text x="28" y="367" fill="#162e3d" font-size="19" font-weight="700" text-anchor="start">Joint</text>
 <rect x="180" y="335" width="94" height="49" rx="5" fill="#eef1f3"/>
 <rect x="279" y="335" width="94" height="49" rx="5" fill="#eef1f3"/>
 <rect x="378" y="335" width="94" height="49" rx="5" fill="#eef1f3"/>

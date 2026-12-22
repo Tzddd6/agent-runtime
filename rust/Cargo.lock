@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "aios-cgroup"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "aios-proto",
  "arc-swap",
@@ -37,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "aios-harmony"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "aios-proto",
  "parking_lot",
@@ -51,7 +51,7 @@ dependencies = [
 
 [[package]]
 name = "aios-ipc"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "aios-proto",
  "bytes",
@@ -69,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "aios-memory"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "dashmap",
  "parking_lot",
@@ -77,7 +77,7 @@ dependencies = [
 
 [[package]]
 name = "aios-model-service"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "reqwest",
  "rustix",
@@ -90,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "aios-proto"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "proptest",
  "serde",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "aios-py"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "aios-cgroup",
  "aios-ipc",
@@ -123,7 +123,7 @@ dependencies = [
 
 [[package]]
 name = "aios-scheduler"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "aios-proto",
  "criterion",
@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "aios-storage"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "aios-proto",
  "bytes",
@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "aios-web"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "aios-cgroup",
  "aios-harmony",
@@ -192,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "aios-worker"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "aios-cgroup",
  "aios-ipc",
@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "aios-workflow"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "aios-cgroup",
  "aios-proto",
