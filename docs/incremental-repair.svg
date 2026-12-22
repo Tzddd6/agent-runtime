@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="286" viewBox="0 0 940 286" role="img" aria-labelledby="title desc">
+  <title id="title">订单服务的增量修复</title>
+  <desc id="desc">包邮门槛变更后，复用定价和退款两个节点，重新执行运费节点，最终 ZIP 独立复验通过。</desc>
+  <rect width="940" height="286" rx="15" fill="#0d1726"/>
+  <g font-family="ui-monospace,Consolas,monospace" font-size="16" fill="#a9bfd6">
+    <text x="32" y="37">order_service / stage 2</text>
+    <text x="908" y="37" text-anchor="end">5.010 s</text>
+    <path d="M32 55H908" stroke="#2b3c50"/>
+    <g fill="none" stroke="#607790" stroke-width="2">
+      <path d="M220 166H250V102H290M250 166V230H290M605 102H645V230H605M645 166H690"/>
+      <path d="M220 166H290M605 166H690" stroke="#fbb96f"/>
+    </g>
+    <g fill="#16263a" stroke="#3c526b">
+      <rect x="32" y="125" width="188" height="82" rx="9"/>
+      <rect x="690" y="125" width="218" height="82" rx="9"/>
+      <rect x="290" y="78" width="315" height="48" rx="8"/>
+      <rect x="290" y="206" width="315" height="48" rx="8"/>
+      <rect x="290" y="142" width="315" height="48" rx="8" fill="#34291f" stroke="#fbb96f"/>
+    </g>
+    <g font-size="19" fill="#f2f7ff">
+      <text x="311" y="109">pricing.py</text>
+      <text x="311" y="173">shipping.py</text>
+      <text x="311" y="237">refunds.py</text>
+      <text x="126" y="185" text-anchor="middle">5000 → 7500</text>
+    </g>
+    <g font-family="system-ui,sans-serif" font-size="17" text-anchor="middle">
+      <text x="126" y="155">包邮门槛（分）</text>
+      <text x="799" y="155">ZIP 独立复验</text>
+      <g fill="#72e3c1" font-weight="600">
+        <text x="799" y="185">通过</text>
+        <text x="547" y="108">复用</text>
+        <text x="547" y="236">复用</text>
+      </g>
+      <text x="547" y="172" font-weight="600" fill="#fbb96f">重新执行</text>
+    </g>
+  </g>
+</svg>

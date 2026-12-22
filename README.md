@@ -1,59 +1,92 @@
-# VIEG Runtime
+<h1 align="center">VIEG Runtime</h1>
 
-**v1.0** · [下载源码](https://github.com/Tzddd6/agent-runtime/releases/tag/v1.0) · [工程修复演示](docs/native-engineering-demo.md) · [实验报告](REPORT.md) · [MIT 许可](LICENSE)
+<p align="center"><strong>面向多智能体的增量执行与故障恢复运行时</strong></p>
 
-VIEG Runtime 是运行在 openEuler 上的多智能体运行时，使用 Rust 实现。它通过可验证增量执行图（Verifiable Incremental Execution Graph，VIEG）记录任务依赖、输入和验证结果。守护进程 `aiosd` 负责调度任务、分配资源预算、隔离进程和恢复中断的工作流。
+<p align="center">
+  <a href="https://github.com/Tzddd6/agent-runtime/releases/tag/v1.0">下载 v1.0</a> ·
+  <a href="#运行一次工程修复">快速开始</a> ·
+  <a href="docs/NN_ARCHITECTURE.md">架构</a> ·
+  <a href="REPORT.md">实验报告</a> ·
+  <a href="LICENSE">MIT 许可</a>
+</p>
 
-以修复订单服务为例，多个智能体分别诊断失败用例、修改代码、审查补丁并交付 ZIP。需求变更后，运行时复用仍然有效的结果，重新执行受影响的节点。发布中断时，运行时查询发布记录，确定能否继续交付。
+**需求改了一处，哪些智能体需要重跑？** VIEG 把每个智能体的工作拆成可独立验证的任务。输入和依赖仍然有效时，运行时复用已验证的结果。发生变化的任务及其下游节点按依赖顺序重新执行。
+
+在订单服务的[增量修复实验](aios/apps/repo_fixtures.py)中，包邮门槛从 5,000 分提高到 7,500 分。VIEG 重新执行运费模块的修复任务，复用定价和退款模块的结果，再对交付包独立运行测试。
+
+![订单服务增量修复耗时 5.010 秒。定价和退款节点复用，运费节点重跑，ZIP 复验通过。](docs/incremental-repair.svg)
+
+[查看本次执行记录](docs/data/v4_2_arch_comparison/nn_v4_4_arch/exp2_e2e_order_service/exp2_stages.jsonl) · [对比三个系统的分阶段耗时](docs/CLASSIC_ARCH_COMPARISON.md#双仓库修复)
+
+## 工作原理
+
+VIEG 是可验证增量执行图（Verifiable Incremental Execution Graph）的缩写。它用一张图记录任务之间的依赖、每个节点的输入和验证结果。Rust 守护进程 `aiosd` 在 openEuler 上执行这张图。
+
+- **调度**　多个任务同时就绪时，[Joint](docs/JOINT.md) 根据 CPU、内存、模型调用额度和截止时间决定哪些任务可以并行启动。
+- **复用**　[执行引擎](rust/crates/aios-workflow/src/engine.rs) 在复用前检查输入、依赖和版本。撤销一批缓存后，即使输入相同，运行时也会拒绝旧结果。
+- **共享与隔离**　智能体通过 [memfd](rust/crates/aios-ipc/src/unix_fd.rs) 共享只读上下文。工具在独立进程中执行，沙箱限制文件访问和网络连接。
+- **恢复**　服务重启后可以接管仍在运行的任务。若进程在发布后、提交状态前退出，运行时会查询[发布账本](docs/NN_ARCHITECTURE.md#重启与恢复)。已确认的发布直接复用，状态未知的操作交给人工确认。
 
 ## 运行一次工程修复
 
-在 Linux x86-64 上准备 Rust 稳定版、Cargo、C/C++ 编译工具链和 Python 3.11+。下载并解压源码，在仓库根目录执行以下命令。仓库随附 Rust 依赖，演示使用固定补丁，无需模型密钥。
+本地演示使用固定补丁，无需模型密钥。你可以在控制台查看订单服务从测试失败到交付 ZIP 的全过程。
+
+**环境**　Linux x86-64、Rust 稳定版与 Cargo、C/C++ 编译工具链、Python 3.11+。源码内含 Rust 依赖。
+
+**1. 获取源码并构建**
 
 ```bash
+git clone --depth 1 --branch v1.0 https://github.com/Tzddd6/agent-runtime.git
+cd agent-runtime
 export CARGO_TARGET_DIR="$PWD/rust/target"
 (cd rust && cargo build --release --offline --locked \
   -p aios-web --bin aiosd -p aios-worker --bin aios-worker --bin aios-worker-v3 \
   -p aios-model-service --bin aios-model-service -p aios-cgroup --bin aios-psi-preempt)
+```
+
+**2. 在同一终端启动服务**
+
+```bash
 AIOS_ENGINEERING_PYTHON="$(command -v python3)" AIOS_ENGINEERING_ROOT="$PWD" \
   AIOS_ENGINEERING_ONLINE=0 AIOS_OFFLINE_CHAT=1 \
   ./rust/target/release/aiosd --port 18892 --data-dir "$(mktemp -d)"
 ```
 
-打开[本地控制台](http://127.0.0.1:18892/console/)，提交 `order_service`。在任务页查看失败断言、修改的三个源文件和测试结果，然后下载 ZIP。在新目录解压交付包，执行 `python3 -B -m unittest discover -s tests -v`，应通过 3 个公开用例。
+**3. 验证交付结果**
 
-## 运行机制
+打开[本地控制台](http://127.0.0.1:18892/console/)，提交 `order_service`。查看失败断言和三个源文件的补丁，下载 ZIP 并解压。在解压目录运行以下命令，预期 3 个公开用例全部通过。
 
-| 环节 | 运行时的处理方式 | 实现 |
-| --- | --- | --- |
-| 任务调度 | 按依赖关系确定可执行节点，结合资源配额、模型预算和截止时间安排执行 | [工作流引擎](rust/crates/aios-workflow/src/engine.rs) |
-| 增量执行 | 通过稳定执行键查找已验证结果，校验依赖和撤销代次后复用 | [VEC 存储](rust/crates/aios-storage/src/vec_store.rs) |
-| 上下文传递 | 用 BudgetView 提取下游需要的字段，通过 memfd 共享只读数据 | [上下文存储](rust/crates/aios-storage/src/context_store.rs) |
-| 隔离与恢复 | 在独立进程中运行工具，重启后接管存活任务。受管发布通过账本去重，结果无法判定时转人工确认 | [执行与恢复](docs/NN_ARCHITECTURE.md) |
+```bash
+python3 -B -m unittest discover -s tests -v
+```
 
-## 实验
+继续尝试[中断发布并恢复同一个任务](docs/native-engineering-demo.md#验证发布中断后的恢复)，检查 ZIP 的摘要、修改时间和发布次数。
 
-实验在 openEuler 24.03 LTS 上运行，资源限额为 2 vCPU、1 GiB 内存。在线任务使用 DeepSeek Flash。以下结果按实验分别统计。
+## 实验结果
 
-| 实验 | 方法 | 观测结果 |
-| --- | --- | --- |
-| 资源竞争 | 同一批任务同时到达，对比 [Joint](docs/JOINT.md) 与 FIFO | 按时完成 4 项和 2 项，Jain 公平性指数分别为 0.80 和 0.40 |
-| 崩溃恢复 | 在执行、发布和提交等边界强制终止进程 | 外部写入后、工作流提交前强杀的 3 次试验中，运行时恢复 3 次，完整复验通过 2 次，重复发布 0 次 |
-| 双仓库修复 | 订单与库存服务各执行首次修复、增量修改和失效重验，共 1 轮 | 三组均通过 6 次独立复验。VIEG 复用 4 次，拦截过期结果 10 次 |
-| 沙箱隔离 | 测试越界读、越界写和 TCP 外连 | VIEG 拦截全部 3 项，工作区内的合法访问成功 |
-| 批量任务与重启 | 四仓库修复、32 项多模块修复、128 项任务跨重启执行 | 四仓库复验通过 12/12，跨重启结果校验通过 2,351/2,351 |
+### 双仓库修复
 
-双仓库修复使用相同的模型参数和任务输入。原生组使用 LangGraph 持久化检查点，加固组额外实现应用层发布去重和沙箱隔离。
+在 openEuler 24.03 LTS 上，三组系统使用相同的 2 vCPU、1 GiB 内存和 `deepseek-flash` 模型参数。订单与库存服务各跑一轮，每轮包含首次修复、增量修改和缓存撤销后重验。加固组在 LangGraph 持久化检查点的基础上增加了发布去重与沙箱隔离。
 
-| 系统 | 模型调用 | 总 Token | 实测费用 |
-| --- | ---: | ---: | ---: |
-| LangGraph 原生组 | 29 | 44,119 | ¥0.12 |
-| LangGraph 加固组 | 26 | 36,353 | ¥0.10 |
-| VIEG Runtime | 22 | 32,657 | ¥0.08 |
+| 系统 | ZIP 独立复验 | 模型调用 | 重试 | 总 Token | 结算费用 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| VIEG Runtime | 6/6 | **22** | **0** | **32,657** | **¥0.08** |
+| LangGraph 加固组 | 6/6 | 26 | 4 | 36,353 | ¥0.10 |
+| LangGraph 原生组 | 6/6 | 29 | 5 | 44,119 | ¥0.12 |
 
-[实验设计与逐项结果](docs/CLASSIC_ARCH_COMPARISON.md) · [批量任务审计记录](docs/data/v3_formal/audit_report_v3.json)
+两次增量修改共复用 **4 个节点**。撤销缓存后，运行时拦截了 **10 次**过期结果。[完整对照表](docs/CLASSIC_ARCH_COMPARISON.md) · [原始审计结果](docs/data/v4_2_arch_comparison/audit_report_v4_4.json)
 
-## 复核与测试
+### 调度、恢复与隔离
+
+| 实验 | 观察结果 |
+| --- | --- |
+| [资源竞争](docs/data/v4_2_arch_comparison/nn_v4_4_arch/fixed_batch.json) | 5 个作业同时到达，两种策略均拒绝 1 个超预算作业。其余 4 个作业中，Joint 按时完成 4 个，FIFO 完成 2 个。 |
+| [发布中断](docs/data/v4_2_arch_comparison/nn_v4_4_arch/exp1_crash_recovery/exp1_events.jsonl) | 外部写入后强杀进程，3 次均恢复运行，重复发布 0 次。完整复验通过 2 次，另一次在强杀前已有单测失败。 |
+| [沙箱隔离](docs/data/v4_2_arch_comparison/nn_v4_4_arch/exp2_e2e_order_service/exp2_probes.json) | 越界读、越界写和 TCP 外连均被拦截，工作区内的合法访问成功。 |
+| [批量任务与重启](REPORT.md#批量任务与应用验证) | 四仓库 12 个阶段全部通过复验。32 组多模块修复准确率为 100%。128 项任务跨重启执行，2,351 次缓存复验全部通过。 |
+
+<details>
+<summary><strong>复核实验记录与运行测试</strong></summary>
 
 在干净的源码目录中核对文件清单和架构对照实验记录。审计命令读取仓内数据，跳过实验主机上的二进制文件，成功时输出 `"passed": true`。
 
@@ -72,15 +105,14 @@ python3 -B tools/verify_v4_2_arch.py \
 python3 -m pytest tests tools/live tools/nn -q
 ```
 
-## 代码导航
+</details>
 
-| 目录 | 内容 |
-| --- | --- |
-| [rust/crates](rust/crates/) | 守护进程、调度器、工作流、存储、进程通信和 Python 绑定 |
-| [aios/apps](aios/apps/) · [examples](examples/) | 多智能体应用与示例 |
-| [runtime](runtime/) · [cerebrum](cerebrum/) | 控制台、工程协议与 Python 客户端 |
-| [baselines/langgraph](baselines/langgraph/) | 两组 LangGraph 对照实现 |
-| [tests](tests/) · [tools](tools/) | 测试、实验脚本与审计工具 |
-| [docs/data](docs/data/) | 实验方案、运行记录与审计结果。路径中的版本号标识实验协议 |
+## 开发指南
 
-第三方依赖及其许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- **了解一次任务的执行过程**　从[订单服务示例](docs/native-engineering-demo.md)读到[运行时架构](docs/NN_ARCHITECTURE.md)，再查看[多仓库修复应用](aios/apps/repo_repair_app.py)。
+- **修改运行时**　[rust/crates](rust/crates/) 包含调度器、工作流、存储、进程通信和 Python 绑定。[runtime](runtime/) 提供控制台与工程协议。
+- **复查实验**　[实验索引](REPORT.md) 列出数据与复核命令。[baselines/langgraph](baselines/langgraph/) 包含两组对照实现。
+
+## 许可
+
+项目采用 [MIT 许可](LICENSE)。第三方依赖及其许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
