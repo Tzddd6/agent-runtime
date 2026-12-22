@@ -1,4 +1,6 @@
-# Agent Runtime v1.0 架构对照实验
+# 架构对照实验
+
+[实验方案](data/preregistration_v4_4_arch.json) · [构建摘要](../../docs/data/v4_2_arch_comparison/v4.2-arch-build/SHA256SUMS) · [对照实现](../../baselines/langgraph/)
 
 三组系统在 openEuler 24.03 LTS 上运行，每组限用 2 vCPU 和 1 GiB 内存。实验使用同一网关调用 `deepseek-flash`，温度为 0，推理强度为 low，输出上限为 4,096 个 Token。各组使用相同的任务、判题规则和重试上限。
 
@@ -36,7 +38,7 @@
 
 隔离测试分别尝试越界读取、越界写入和建立 TCP 连接。原生组允许了三项操作，加固组和 VIEG 均拦截了三项操作。三组均允许工作区内的合法访问。
 
-[阶段记录](data/v4_2_arch_comparison/nn_v4_4_arch/exp2_e2e_order_service/exp2_stages.jsonl) · [计费记录](data/v4_2_arch_comparison/nn_v4_4_arch/exp2_e2e_order_service/exp2_billing.jsonl) · [隔离探针](data/v4_2_arch_comparison/nn_v4_4_arch/exp2_e2e_order_service/exp2_probes.json)
+[阶段记录](data/nn_v4_4_arch/exp2_e2e_order_service/exp2_stages.jsonl) · [计费记录](data/nn_v4_4_arch/exp2_e2e_order_service/exp2_billing.jsonl) · [隔离探针](data/nn_v4_4_arch/exp2_e2e_order_service/exp2_probes.json)
 
 ## 进程崩溃与恢复
 
@@ -60,7 +62,7 @@
 
 另设 C4 缓存撤销检查。VIEG 在 3 次同输入重跑中每次拦截 5 个失效结果，陈旧命中为零。两组 LangGraph 配置均未提供对应的 epoch 撤销接口。
 
-[故障事件](data/v4_2_arch_comparison/nn_v4_4_arch/exp1_crash_recovery/exp1_events.jsonl) · [恢复汇总](data/v4_2_arch_comparison/nn_v4_4_arch/exp1_crash_recovery/exp1_summary.json)
+[故障事件](data/nn_v4_4_arch/exp1_crash_recovery/exp1_events.jsonl) · [恢复汇总](data/nn_v4_4_arch/exp1_crash_recovery/exp1_summary.json)
 
 ## 同刻到达批次
 
@@ -73,4 +75,7 @@
 
 FIFO 先执行重任务，释放资源时已超过两个紧急作业的截止时间。Joint 先并发处理紧急作业，再执行重任务。两组已接纳作业均按时完成。
 
-[调度记录](data/v4_2_arch_comparison/nn_v4_4_arch/fixed_batch_decisions.jsonl) · [预注册方案](data/v4_2_arch_comparison/preregistration_v4_4_arch.json) · [审计结果](data/v4_2_arch_comparison/audit_report_v4_4.json) · [实验索引](../REPORT.md)
+[调度记录](data/nn_v4_4_arch/fixed_batch_decisions.jsonl) · [预注册方案](data/preregistration_v4_4_arch.json) · [审计结果](data/audit_report_v4_4.json) · [实验索引](../README.md)
+
+
+补充测量表包括[模型调用](online.csv)、[配对记录](paired.csv)和[服务数量](services.csv)。这三张表单独核算。

@@ -6,7 +6,7 @@ from math import isfinite
 from pathlib import Path
 from statistics import mean, median
 
-DOCS = Path(__file__).resolve().parents[1] / "docs"
+EXPERIMENTS = Path(__file__).resolve().parents[1] / "experiments"
 SEEDS, LOADS = range(473202, 473210), ("calls", "cpu", "memory")
 POLICIES = "fifo drf edf adaptive fewest joint balanced joint2".split()
 DECIMALS = {"jain", "min_rate", "elapsed_ms", "cpu_ms", "wall_ms", "llm_ms", "latency_ns"}
@@ -18,7 +18,9 @@ def check(ok, detail):
 
 
 def table(name, columns, **axes):
-    path = DOCS / ("IMPACT_MEASUREMENTS.csv" if name == "nn" else f"data/{name}.csv")
+    folder = {"nn": "scheduling", "mechanism": "scheduling",
+              "memory": "memory", "readers": "memory"}.get(name, "comparison")
+    path = EXPERIMENTS / folder / f"{name}.csv"
     row = namedtuple("Row", columns)
     with path.open(encoding="utf-8-sig", newline="") as stream:
         reader = csv.reader(stream, strict=True)
@@ -64,7 +66,7 @@ def scheduling():
         valid, long, late, spent = totals[p]
         cpu_ms = sum(r.cpu_ms for r in group)
         unit_cost = f"{cpu_ms/valid:.0f} ms" if valid else "无按时包"
-        print(f"NN {p:8} 按时 {valid}/{24*len(group)}，长包 {long}，迟到 {late}，调用 {spent}，"
+        print(f"测试主机 {p:8} 按时 {valid}/{24*len(group)}，长包 {long}，迟到 {late}，调用 {spent}，"
               f"预算不足 {sum(r.budget for r in group)}，时间不足 {sum(r.slack for r in group)}，"
               f"计量 CPU {cpu_ms/1000:.2f} s，每按时包 {unit_cost}，"
               f"每百调用 {100*valid/spent:.2f} 包，Jain {mean(r.jain for r in group):.3f}")

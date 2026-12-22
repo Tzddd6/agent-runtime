@@ -5,8 +5,8 @@
 <p align="center">
   <a href="https://github.com/Tzddd6/agent-runtime/releases/tag/v1.0">下载 v1.0</a> ·
   <a href="#运行一次工程修复">快速开始</a> ·
-  <a href="docs/NN_ARCHITECTURE.md">架构</a> ·
-  <a href="REPORT.md">实验报告</a> ·
+  <a href="docs/ARCHITECTURE.md">架构</a> ·
+  <a href="experiments/README.md">实验报告</a> ·
   <a href="LICENSE">MIT 许可</a>
 </p>
 
@@ -16,7 +16,7 @@
 
 ![订单服务增量修复耗时 5.010 秒。定价和退款节点复用，运费节点重跑，ZIP 复验通过。](docs/incremental-repair.svg)
 
-[查看本次执行记录](docs/data/v4_2_arch_comparison/nn_v4_4_arch/exp2_e2e_order_service/exp2_stages.jsonl) · [对比三个系统的分阶段耗时](docs/CLASSIC_ARCH_COMPARISON.md#双仓库修复)
+[查看本次执行记录](experiments/comparison/data/nn_v4_4_arch/exp2_e2e_order_service/exp2_stages.jsonl) · [对比三个系统的分阶段耗时](experiments/comparison/README.md#双仓库修复)
 
 ## 工作原理
 
@@ -25,7 +25,7 @@ VIEG 是可验证增量执行图（Verifiable Incremental Execution Graph）的�
 - **调度**　多个任务同时就绪时，[Joint](docs/JOINT.md) 根据 CPU、内存、模型调用额度和截止时间决定哪些任务可以并行启动。
 - **复用**　[执行引擎](rust/crates/aios-workflow/src/engine.rs) 在复用前检查输入、依赖和版本。撤销一批缓存后，即使输入相同，运行时也会拒绝旧结果。
 - **共享与隔离**　智能体通过 [memfd](rust/crates/aios-ipc/src/unix_fd.rs) 共享只读上下文。工具在独立进程中执行，沙箱限制文件访问和网络连接。
-- **恢复**　服务重启后可以接管仍在运行的任务。若进程在发布后、提交状态前退出，运行时会查询[发布账本](docs/NN_ARCHITECTURE.md#重启与恢复)。已确认的发布直接复用，状态未知的操作交给人工确认。
+- **恢复**　服务重启后可以接管仍在运行的任务。若进程在发布后、提交状态前退出，运行时会查询[发布账本](docs/ARCHITECTURE.md#重启与恢复)。已确认的发布直接复用，状态未知的操作交给人工确认。
 
 ## 运行一次工程修复
 
@@ -36,7 +36,7 @@ VIEG 是可验证增量执行图（Verifiable Incremental Execution Graph）的�
 **1. 获取源码并构建**
 
 ```bash
-git clone --depth 1 --branch v1.0 https://github.com/Tzddd6/agent-runtime.git
+git clone --depth 1 https://github.com/Tzddd6/agent-runtime.git
 cd agent-runtime
 export CARGO_TARGET_DIR="$PWD/rust/target"
 (cd rust && cargo build --release --offline --locked \
@@ -64,6 +64,8 @@ python3 -B -m unittest discover -s tests -v
 
 ## 实验结果
 
+[调度](experiments/scheduling/) · [增量执行](experiments/incremental/) · [共享内存](experiments/memory/) · [通信](experiments/communication/) · [恢复](experiments/recovery/) · [隔离](experiments/isolation/) · [架构对照](experiments/comparison/)
+
 ### 双仓库修复
 
 在 openEuler 24.03 LTS 上，三组系统使用相同的 2 vCPU、1 GiB 内存和 `deepseek-flash` 模型参数。订单与库存服务各跑一轮，每轮包含首次修复、增量修改和缓存撤销后重验。加固组在 LangGraph 持久化检查点的基础上增加了发布去重与沙箱隔离。
@@ -74,29 +76,28 @@ python3 -B -m unittest discover -s tests -v
 | LangGraph 加固组 | 6/6 | 26 | 4 | 36,353 | ¥0.10 |
 | LangGraph 原生组 | 6/6 | 29 | 5 | 44,119 | ¥0.12 |
 
-两次增量修改共复用 **4 个节点**。撤销缓存后，运行时拦截了 **10 次**过期结果。[完整对照表](docs/CLASSIC_ARCH_COMPARISON.md) · [原始审计结果](docs/data/v4_2_arch_comparison/audit_report_v4_4.json)
+两次增量修改共复用 **4 个节点**。撤销缓存后，运行时拦截了 **10 次**过期结果。[完整对照表](experiments/comparison/README.md) · [原始审计结果](experiments/comparison/data/audit_report_v4_4.json)
 
 ### 调度、恢复与隔离
 
 | 实验 | 观察结果 |
 | --- | --- |
-| [资源竞争](docs/data/v4_2_arch_comparison/nn_v4_4_arch/fixed_batch.json) | 5 个作业同时到达，两种策略均拒绝 1 个超预算作业。其余 4 个作业中，Joint 按时完成 4 个，FIFO 完成 2 个。 |
-| [发布中断](docs/data/v4_2_arch_comparison/nn_v4_4_arch/exp1_crash_recovery/exp1_events.jsonl) | 外部写入后强杀进程，3 次均恢复运行，重复发布 0 次。完整复验通过 2 次，另一次在强杀前已有单测失败。 |
-| [沙箱隔离](docs/data/v4_2_arch_comparison/nn_v4_4_arch/exp2_e2e_order_service/exp2_probes.json) | 越界读、越界写和 TCP 外连均被拦截，工作区内的合法访问成功。 |
-| [批量任务与重启](REPORT.md#批量任务与应用验证) | 四仓库 12 个阶段全部通过复验。32 组多模块修复准确率为 100%。128 项任务跨重启执行，2,351 次缓存复验全部通过。 |
+| [资源竞争](experiments/comparison/data/nn_v4_4_arch/fixed_batch.json) | 5 个作业同时到达，两种策略均拒绝 1 个超预算作业。其余 4 个作业中，Joint 按时完成 4 个，FIFO 完成 2 个。 |
+| [发布中断](experiments/comparison/data/nn_v4_4_arch/exp1_crash_recovery/exp1_events.jsonl) | 外部写入后强杀进程，3 次均恢复运行，重复发布 0 次。完整复验通过 2 次，另一次在强杀前已有单测失败。 |
+| [沙箱隔离](experiments/comparison/data/nn_v4_4_arch/exp2_e2e_order_service/exp2_probes.json) | 越界读、越界写和 TCP 外连均被拦截，工作区内的合法访问成功。 |
+| [批量任务与重启](experiments/incremental/README.md) | 四仓库 12 个阶段全部通过复验。32 组多模块修复准确率为 100%。128 项任务跨重启执行，2,351 次缓存复验全部通过。 |
 
 <details>
 <summary><strong>复核实验记录与运行测试</strong></summary>
 
-在干净的源码目录中核对文件清单和架构对照实验记录。审计命令读取仓内数据，跳过实验主机上的二进制文件，成功时输出 `"passed": true`。
+在干净的源码目录中核对文件清单，离线复算架构对照、应用批量、跨主机记录与补充表。各批次构建、输入和校验范围见[实验索引](experiments/README.md)。
 
 ```bash
 python3 -B tools/verify_tree.py --root .
-python3 -B tools/verify_v4_2_arch.py \
-  --run-dir docs/data/v4_2_arch_comparison/nn_v4_4_arch \
-  --prereg docs/data/v4_2_arch_comparison/preregistration_v4_4_arch.json \
-  --skip-binary-files
+python3 -B experiments/verify.py
 ```
+
+系统测量的两轮完整审计另加 `--include-systems`。第二轮重校验记录覆盖 1,172/2,351，原始审计未通过。
 
 运行 Rust 工作区测试和 Python 测试（需安装 pytest）。
 
@@ -109,9 +110,9 @@ python3 -m pytest tests tools/live tools/nn -q
 
 ## 开发指南
 
-- **了解一次任务的执行过程**　从[订单服务示例](docs/native-engineering-demo.md)读到[运行时架构](docs/NN_ARCHITECTURE.md)，再查看[多仓库修复应用](aios/apps/repo_repair_app.py)。
+- **了解一次任务的执行过程**　从[订单服务示例](docs/native-engineering-demo.md)读到[运行时架构](docs/ARCHITECTURE.md)，再查看[多仓库修复应用](aios/apps/repo_repair_app.py)。
 - **修改运行时**　[rust/crates](rust/crates/) 包含调度器、工作流、存储、进程通信和 Python 绑定。[runtime](runtime/) 提供控制台与工程协议。
-- **复查实验**　[实验索引](REPORT.md) 列出数据与复核命令。[baselines/langgraph](baselines/langgraph/) 包含两组对照实现。
+- **复查实验**　[实验索引](experiments/README.md) 列出数据与复核命令。[baselines/langgraph](baselines/langgraph/) 包含两组对照实现。
 
 ## 许可
 

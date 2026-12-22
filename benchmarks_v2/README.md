@@ -1,6 +1,6 @@
 # B1–B6 离线评测
 
-`run_all.py` 运行下表六条离线赛道。B5B 付费模型流程未实现。[发布审计](../tools/live/README.md)、[专项实验](../docs/IMPACT.md)与[版本验收](../docs/N3_SHARDED.md)各有独立入口。
+`run_all.py` 运行下表六条离线赛道。正式数据和复核命令见[实验索引](../experiments/README.md)。
 
 | 赛道 | 测量对象 | 统计口径 |
 | --- | --- | --- |

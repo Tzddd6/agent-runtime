@@ -1,6 +1,6 @@
 # Official LangGraph Baselines (`LangGraph-stock` & `LangGraph-hardened`)
 
-Runnable baselines used in `docs/CLASSIC_ARCH_COMPARISON.md` under `v4.0-arch-prereg`.
+[Experiment design and results](../../experiments/comparison/README.md) · [Frozen dependencies](requirements.lock)
 
 - **Locked dependencies**: [`requirements.lock`](requirements.lock) (`langgraph==1.3.3`, `langgraph-checkpoint-sqlite==3.2.0`, `openai==3.69.1`).
 - **`LangGraph-stock`** (`graph_stock.py`): Uses official `langgraph.graph.StateGraph`, persistent on-disk `SqliteSaver` checkpoints, official `Send` dynamic fan-out, identical DeepSeek (`deepseek-flash`) prompts, identical `order_service` fixtures, and standard Python subprocess tests with NO custom compensation.
