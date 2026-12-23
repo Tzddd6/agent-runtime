@@ -1,24 +1,16 @@
-<h1 align="center">VIEG Runtime · proj03-NN</h1>
+<h1 align="center">VIEG Runtime</h1>
 
 <p align="center"><strong>面向多智能体的增量执行与故障恢复运行时</strong></p>
+<p align="center">openEuler 24.03 LTS　·　Rust　·　Python SDK　·　proj03-NN</p>
 
 <p align="center">
-  <a href="docs/PROJECT.md">技术报告与赛题对照</a> ·
+  <a href="https://github.com/Tzddd6/agent-runtime/releases/tag/v1.1.0">下载源码</a> ·
   <a href="#运行一次工程修复">快速开始</a> ·
-  <a href="docs/ARCHITECTURE.md">架构</a> ·
-  <a href="experiments/README.md">七组实验</a> ·
-  <a href="docs/DEVELOPMENT.md">研发记录与 AI 工具说明</a> ·
-  <a href="LICENSE">MIT 许可</a>
+  <a href="docs/PROJECT.md">技术报告</a> ·
+  <a href="rust/README.md">源码导读</a> ·
+  <a href="experiments/README.md">实验数据</a> ·
+  <a href="docs/ACCEPTANCE.md">离线复验</a>
 </p>
-
-**2026 年全国大学生计算机系统能力大赛 · 操作系统设计赛 · 中西部与华南区域赛 · 功能挑战赛道**
-
-| 赛题 | 参赛信息 |
-| --- | --- |
-| proj03 · 面向多智能体的操作系统级执行时（Agent Runtime） | 哈尔滨工业大学（深圳） · 不想变成男娘队 · `T2026181239912994` |
-| 任务 | 在国产开源操作系统上统一管理智能体的执行、动态依赖、资源、上下文与通信，隔离单体故障，并以复杂应用验证效果。 |
-| 目标平台 | openEuler 24.03 LTS · Linux x86-64 · cgroup v2 |
-| 演示视频（百度网盘） | 录制中，分享链接尚未发布。[文字演示与复判步骤](docs/native-engineering-demo.md) |
 
 **需求改了一处，哪些智能体需要重跑？** VIEG 把每个智能体的工作拆成可独立验证的任务。输入和依赖仍然有效时，运行时复用已验证的结果。发生变化的任务及其下游节点按依赖顺序重新执行。
 
@@ -27,6 +19,18 @@
 ![订单服务增量修复耗时 5.010 秒。定价和退款节点复用，运费节点重跑，ZIP 复验通过。](docs/incremental-repair.svg)
 
 [查看本次执行记录](experiments/comparison/data/nn_v4_4_arch/exp2_e2e_order_service/exp2_stages.jsonl) · [对比三个系统的分阶段耗时](experiments/comparison/README.md#双仓库修复)
+
+## 参赛信息
+
+2026 年全国大学生计算机系统能力大赛 · 操作系统设计赛 · 中西部与华南区域赛 · 功能挑战赛道
+
+| 项目 | 内容 |
+|---|---|
+| 赛题 | **proj03 · 面向多智能体的操作系统级执行时（Agent Runtime）** |
+| 任务 | 在国产开源操作系统上统一调度多智能体任务，管理资源、上下文与通信，隔离单体故障并验证复杂应用。 |
+| 队伍 | 哈尔滨工业大学（深圳） · 不想变成男娘队 · `T2026181239912994` |
+| 演示视频 | 百度网盘分享链接待录制完成后补充。[命令行演示步骤](docs/native-engineering-demo.md) |
+| 过程文档 | [研发记录与 AI 工具使用说明](docs/DEVELOPMENT.md) |
 
 ## 工作原理
 
@@ -127,17 +131,11 @@ python3 -B -m pytest -p no:cacheprovider tests tools/live tools/nn -q -rs
 
 | 入口 | 内容 |
 | --- | --- |
-| [rust/crates](rust/crates/) | 12 个 Rust 模块。服务入口、调度、工作流、存储、进程及 IPC |
-| [aios/apps](aios/apps/) · [runtime](runtime/) · [cerebrum](cerebrum/) | 工程应用、HTTP 协议、Python 兼容接口 |
+| [rust](rust/) | 12 个 Rust 模块。服务入口、调度、工作流、存储、进程及 IPC |
+| [aios](aios/) · [runtime](runtime/) · [cerebrum](cerebrum/) | 工程应用、HTTP 协议、Python 兼容接口 |
 | [tests](tests/) · [tools](tools/README.md) | 回归测试、复核工具、实机验收和专项诊断 |
 | [experiments](experiments/) · [benchmarks_v2](benchmarks_v2/) · [baselines](baselines/langgraph/) | 七组实验、离线工作负载、两种 LangGraph 对照 |
-| [复验手册](docs/ACCEPTANCE.md) | 安装依赖、检查源码、委派回归、断点恢复与结果核对 |
-
-## 开发指南
-
-- **了解一次任务的执行过程**　从[订单服务示例](docs/native-engineering-demo.md)读到[运行时架构](docs/ARCHITECTURE.md)，再查看[多仓库修复应用](aios/apps/repo_repair_app.py)。
-- **修改运行时**　[rust/crates](rust/crates/) 包含调度器、工作流、存储、进程通信和 Python 绑定。[runtime](runtime/) 提供本地 API 与工程协议。
-- **复查实验**　[实验索引](experiments/README.md) 列出数据与复核命令。[baselines/langgraph](baselines/langgraph/) 包含两组对照实现。
+| [docs](docs/) · [examples](examples/) | 技术报告、架构、工程示例与复验手册 |
 
 ## 许可
 
