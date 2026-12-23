@@ -7,7 +7,7 @@
 | 目的 | 条件 | 入口 |
 |---|---|---|
 | 核对文件并复算历史记录 | Python 3.11+，标准库 | 下方两条命令 |
-| 在网页修复订单 | Linux x86-64，Rust 稳定版、Cargo、GCC、G++、Python 开发包 | [离线演示](../README.md#运行一次工程修复) |
+| 命令行修复订单 | Linux x86-64，Rust 稳定版、Cargo、GCC、G++、Python 开发包 | [离线演示](../README.md#运行一次工程修复) |
 | 重新构建、测试、注入故障 | 上述工具，用户级 systemd、cgroup v2 委派、私有网络命名空间、已准备的 Python 测试环境 | [离线检查脚本](../tools/check_submission.sh) |
 
 从解压目录或 Git 仓库根目录执行。脚本检查所有文件，先核对干净源码，再开始构建。Git 元数据不计入清单。不要把虚拟环境、下载的依赖、录屏或测试日志放进交付目录。
@@ -17,11 +17,11 @@ python3 -B tools/verify_tree.py --root .
 python3 -B experiments/verify.py
 ```
 
-第一条要求 `ok=true`。第二条复算架构、应用、第二台主机及补充表，列出当前源码与采集时的差异，未核验历史主机的二进制本体。单独运行 `python3 -B experiments/verify.py --include-systems` 会因[历史记录缺口](DEVELOPMENT.md#服务重启后的重校验计数)返回非零。保留这次失败的完整记录。
+第一条要求 `ok=true`。第二条复算架构、应用、本版保留的系统套件，列出当前源码与采集时的差异，未核验历史主机的二进制本体。按[历史归档说明](../experiments/README.md#历史审计限制)复核旧两轮记录时会因[历史记录缺口](DEVELOPMENT.md#服务重启后的重校验计数)返回非零。保留这次失败的完整记录。
 
 ## 准备完整回归环境
 
-随源码提供 Cargo 依赖。Python 的第三方依赖用于完整回归和 LangGraph 对照，网页固定补丁演示不依赖云端模型。先在相同 Python 小版本、处理器架构与兼容 Linux 环境中准备 wheel，带入测试机，放在仓库外。以下示例使用 Python 3.11。
+随源码提供 Cargo 依赖。Python 的第三方依赖用于完整回归和 LangGraph 对照，命令行固定补丁演示不依赖云端模型。先在相同 Python 小版本、处理器架构与兼容 Linux 环境中准备 wheel，带入测试机，放在仓库外。以下示例使用 Python 3.11。
 
 ```bash
 # 联网准备阶段

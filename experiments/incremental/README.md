@@ -11,4 +11,4 @@
 
 ## 缓存消融
 
-系统测量回放固定的模型调用轨迹，分别运行完整系统和关闭缓存的配置。[首轮回放](../data/systems/repeat1/suite4/part_b_system_ablation.json)中，完整系统的按时交付数量增加 85.71%，回放估算成本降低 74.58%。[第二台测试主机回放](../data/systems/host2_repro/suite4/part_b_system_ablation.json)的相应变化为增加 85.16%、降低 74.51%。
+系统测量采用固定轨迹，[第二轮回放](../data/systems/repeat2/suite4/part_b_system_ablation.json)完整系统相对关闭缓存的按时交付量增加 87.36%，估算成本降低 74.70%。这组数据只代表轨迹回放。

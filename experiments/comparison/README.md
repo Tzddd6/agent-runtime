@@ -77,5 +77,4 @@ FIFO 先执行重任务，释放资源时已超过两个紧急作业的截止时
 
 [调度记录](data/nn_v4_4_arch/fixed_batch_decisions.jsonl) · [预注册方案](data/preregistration_v4_4_arch.json) · [审计结果](data/audit_report_v4_4.json) · [实验索引](../README.md)
 
-
-补充测量表包括[模型调用](online.csv)、[配对记录](paired.csv)和[服务数量](services.csv)。这三张表单独核算。
+[返回七组实验](../README.md)

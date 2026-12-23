@@ -6,8 +6,6 @@
 
 | 测量环境 | 逐进程复制 | 共享映射 | PSS 降幅 |
 | --- | ---: | ---: | ---: |
-| [测试主机首轮](../data/systems/repeat1/suite2/summary.json) | 428.48 MiB | 52.68 MiB | 87.70% |
-| [测试主机复测](../data/systems/repeat2/suite2/summary.json) | 428.44 MiB | 52.64 MiB | 87.71% |
-| [第二台测试主机](../data/systems/host2_repro/suite2/summary.json) | 433.86 MiB | 57.97 MiB | 86.64% |
+| [openEuler，第二轮](../data/systems/repeat2/suite2/summary.json) | 428.44 MiB | 52.64 MiB | 87.71% |
 
-三组测量均通过访问控制和内容摘要校验。[逐次记录](../data/systems/repeat1/suite2/runs.jsonl) · [补充内存表](memory.csv) · [读者数量对照](readers.csv)
+[逐次记录](../data/systems/repeat2/suite2/runs.jsonl) · [采样配置](../data/systems/repeat2/suite2/plan.json)

@@ -1,4 +1,4 @@
-//! Browser chat lifecycle and durable turn orchestration.
+//! Chat API lifecycle and durable turn orchestration.
 
 use super::{records::Records, sdk::Sdk};
 use aios_model_service::client::CancelHandle;

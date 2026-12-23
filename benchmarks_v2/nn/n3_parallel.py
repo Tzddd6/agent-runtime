@@ -1019,7 +1019,7 @@ def _prepare_target(base_url, scans, fixture):
 
     def call(route):
         status, raw = console_request(base_url, route, timeout=TIMEOUT_S)
-        scans.check("pages" if route in {"/", "/console/"} else "responses", raw)
+        scans.check("responses", raw)
         return status, raw
 
     status, raw = call("/api/chat/status")
@@ -1037,9 +1037,9 @@ def _prepare_target(base_url, scans, fixture):
     scans.check("responses", raw)
     if saved != [200, 200] or status != 200:
         raise RuntimeError("unavailable loopback model profile")
-    for route in ("/", "/console/"):
+    for route in ("/api/status", "/core/status"):
         if call(route)[0] != 200:
-            raise RuntimeError("fixture page did not load")
+            raise RuntimeError("status endpoint unavailable")
 
 
 def run(args):

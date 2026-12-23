@@ -1,6 +1,6 @@
 # 原生聊天与会话恢复
 
-按[根目录说明](../README.md#运行一次工程修复)构建。若已启动工程演示，直接打开[聊天页](http://127.0.0.1:18892/)。单独演示聊天时，在仓库根目录执行下列命令。
+按[根目录说明](../README.md#运行一次工程修复)构建。单独运行聊天 API 时，在仓库根目录执行下列命令。服务启动后会打印本机状态接口地址。
 
 ```bash
 AIOS_OFFLINE_CHAT=1 ./rust/target/release/aiosd \
@@ -15,4 +15,4 @@ AIOS_OFFLINE_CHAT=1 ./rust/target/release/aiosd \
 python3 -B tools/validate_native_chat.py rust/target/release/aiosd
 ```
 
-需要外部模型时，关闭离线模式并在控制台显式选择配置。凭据由同目录的 `aios-model-service` 在内存中管理。服务退出后需重新配置。真实模型的计量与复核流程见[在线实验说明](../tools/live/README.md)。
+需要外部模型时，关闭离线模式并通过模型配置 API 选择配置。凭据由同目录的 `aios-model-service` 在内存中管理。服务退出后需重新配置。真实模型的计量与复核流程见[在线实验说明](../tools/live/README.md)。

@@ -1,4 +1,4 @@
-"""Isolated targets shared by the Phase 5 browser and pressure-test runners."""
+"""Isolated targets shared by the Phase 5 API and pressure-test runners."""
 
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -157,7 +157,7 @@ def standalone(args, data_dir, out_dir):
                 line = lines.get(timeout=12)
             except Empty as exc:
                 raise RuntimeError("aiosd readiness timed out") from exc
-            match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/console/", (line or "").strip())
+            match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/(?:api/status|console/)", (line or "").strip())
             if not match or proc.poll() is not None:
                 raise RuntimeError(f"aiosd did not report a live loopback listener (exit={proc.poll()})")
             port = int(match[1])

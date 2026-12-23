@@ -89,8 +89,8 @@ class Standalone:
             url = events.get(timeout=15).strip()
         except queue.Empty:
             raise RuntimeError("aiosd did not report its loopback URL") from None
-        assert re.fullmatch(r"http://127\.0\.0\.1:\d+/console/", url), url
-        self.url = url.removesuffix("/console/")
+        assert re.fullmatch(r"http://127\.0\.0\.1:\d+/api/status", url), url
+        self.url = url.removesuffix("/api/status")
         state = self.get("/api/status")
         self.csrf = state["csrf"]
         assert state["native_engineering_offline"] is configured, state
@@ -306,8 +306,12 @@ def run(args):
             assert recovered["wal_recovery"]["zip_publish_count"] == 0
             assert "publish_delivery" in recovered["wal_recovery"]["reused_nodes"]
             assert archive.stat().st_mtime_ns == original_mtime
-            assert server.request(f"/api/jobs/{job_id}/download") == raw
+            downloaded = server.request(f"/api/jobs/{job_id}/download")
+            assert downloaded == raw
             server.post({**PRESET, "resume_job_id": job_id}, expected=409)
+            if args.save_zip:
+                with args.save_zip.open("xb") as output:
+                    output.write(downloaded)
             archive.write_bytes(raw + b"tamper-check")
             server.request(f"/api/jobs/{job_id}/download", expected=409)
             print(json.dumps({
@@ -338,7 +342,12 @@ def main():
     parser.add_argument("--concurrency-check", action="store_true", help="Also verify four isolated concurrent submissions")
     parser.add_argument("--loopback-provider", action="store_true",
                         help="Exercise the online mode using a fixed provider stub on localhost port 11434")
+    parser.add_argument("--save-zip", type=Path, help="Save the verified offline ZIP to a new file")
     args = parser.parse_args()
+    if not __debug__:
+        parser.error("validation requires Python assertions")
+    if args.save_zip and args.save_zip.exists():
+        parser.error("--save-zip must name a new file")
     if args.loopback_provider and not args.cgroup_root:
         parser.error("--loopback-provider requires --cgroup-root")
     args.binary = args.binary.resolve(strict=True)

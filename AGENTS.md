@@ -22,9 +22,9 @@
 
 ## 交付与实验
 
-产品版本为 VIEG Runtime v1.0。按[实验索引](experiments/README.md)维护系统测量、应用批量、架构对照数据与七份补充 CSV。保留各批次的原始记录、预注册方案和构建摘要。中间草稿和已被替代的实验留在 Git 历史中。
+产品版本为 VIEG Runtime v1.0。按[实验索引](experiments/README.md)维护系统测量、应用批量和架构对照数据。保留各批次的原始记录、预注册方案和构建摘要。中间草稿和已被替代的实验留在 Git 历史中。
 
-在干净目录执行 `python3 -B tools/verify_tree.py --root .`。运行 `python3 -B experiments/verify.py --include-systems` 可检查全部批次。系统测量第二轮存在重校验计数缺口，原始审计未通过。在线模型仅由测试主机授权进程发起。
+在干净目录执行 `python3 -B tools/verify_tree.py --root .`。运行 `python3 -B experiments/verify.py` 检查随附的完整专题记录。复核早期全部系统实验需显式提供历史数据目录，详见实验索引。系统测量第二轮存在重校验计数缺口，原始审计未通过。在线模型仅由测试主机授权进程发起。
 
 ## 赛题对照（A 级：面向多智能体的操作系统级执行时）
 

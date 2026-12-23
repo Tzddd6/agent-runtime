@@ -1,4 +1,4 @@
-"""Loopback console backed by the native AIOS workflow engine."""
+"""Loopback HTTP API backed by the native AIOS workflow engine."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -29,7 +29,6 @@ from cerebrum.tool.apis import ToolQuery
 from runtime.launch import AIOSKernelRuntime
 from runtime.web_dispatch import ConsoleDispatcher, json_reply
 
-STATIC = Path(__file__).with_name('static').resolve()
 
 
 def _default_agent_hub() -> AgentHub:
@@ -382,26 +381,6 @@ def create_server(console, port=18892):
         def do_GET(self):
             if not self.local():
                 return
-            path = urlsplit(self.path).path
-            if path == '/favicon.ico':
-                self.send_response(204)
-                self.send_header('Content-Length', '0')
-                self.end_headers()
-                return
-            if path == '/':
-                html = (STATIC / 'chat.html').read_text(encoding='utf-8')
-                html = html.replace('/static/chat.js', '/static/native-chat.js').replace('</head>', '<script src="/static/vendor/katex/katex.min.js" defer></script><script src="/static/markdown.js" defer></script><link rel="stylesheet" href="/static/vendor/katex/katex.min.css"></head>')
-                return self.respond((200, 'text/html; charset=utf-8', html.encode(), None))
-            if path in ('/console', '/console/'):
-                html = (STATIC / 'console.html').read_text(encoding='utf-8')
-                html = html.replace('</body>', '<script src="/static/native-console.js"></script></body>')
-                return self.respond((200, 'text/html; charset=utf-8', html.encode(), None))
-            if path.startswith('/static/'):
-                target = (STATIC / path.removeprefix('/static/')).resolve()
-                media = {'.css': 'text/css', '.js': 'application/javascript', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf'}
-                if not target.is_relative_to(STATIC) or not target.is_file() or target.suffix not in media:
-                    return self.respond(json_reply(404, {'error': '资源不存在'}))
-                return self.respond((200, media[target.suffix], target.read_bytes(), None))
             self.respond(dispatcher.get(self.path))
 
         def do_POST(self):
@@ -463,7 +442,7 @@ def main():
         console = NativeConsole(kernel, args.data_dir / 'jobs')
         try:
             with create_server(console, args.port) as server:
-                print(f'http://127.0.0.1:{server.server_port}/console/', flush=True)
+                print(f'http://127.0.0.1:{server.server_port}/api/status', flush=True)
                 try:
                     server.serve_forever()
                 except KeyboardInterrupt:

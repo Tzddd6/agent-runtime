@@ -268,7 +268,7 @@ def server(args, attempts):
                 poller.register(proc.stdout, selectors.EVENT_READ)
                 check(poller.select(20), "daemon startup timeout")
             url = proc.stdout.readline().decode().strip()
-            match = re.fullmatch(r"http://127\.0\.0\.1:(\d+)/console/", url)
+            match = re.fullmatch(r"http://127\.0\.0\.1:(\d+)/(?:api/status|console/)", url)
             check(match, "missing local daemon URL (see aiosd.log)")
             port = int(match[1])
             csrf = json.loads(request(port, "/api/status")[1])["csrf"]

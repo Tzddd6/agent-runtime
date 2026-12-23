@@ -49,19 +49,11 @@ class Phase5WebContractTest(unittest.TestCase):
         finally:
             connection.close()
 
-    def test_html_assets_status_and_loopback_validation(self):
+    def test_api_only_status_and_loopback_validation(self):
         with self.console() as (console, port):
-            status, headers, html = self.exchange(port, 'GET', '/')
-            self.assertEqual(status, 200)
-            self.assertIn('text/html', next(value for name, value in headers.items() if name.lower() == 'content-type'))
-            for asset in (b'/static/native-chat.js', b'/static/vendor/katex/katex.min.js', b'/static/markdown.js'):
-                self.assertIn(asset, html)
-            for route in ('/console', '/console/'):
-                code, _, body = self.exchange(port, 'GET', route)
-                self.assertEqual(code, 200)
-                self.assertIn(b'/static/native-console.js', body)
-            self.assertEqual(self.exchange(port, 'GET', '/absent')[0], 404)
-            self.assertEqual(self.exchange(port, 'GET', '/static/vendor/katex/katex.min.css')[0], 200)
+            for route in ('/', '/console', '/console/', '/static/chat.js', '/favicon.ico', '/absent'):
+                with self.subTest(route=route):
+                    self.assertEqual(self.exchange(port, 'GET', route)[0], 404)
             code, headers, status_json = self.exchange(port, 'GET', '/api/status')
             self.assertEqual(code, 200)
             security = {name.lower(): value for name, value in headers.items()}

@@ -30,7 +30,7 @@ def server(binary, work):
 
     threading.Thread(target=wait_for_port, daemon=True).start()
     try:
-        if not ready.wait(10) or not (port := re.search(rb"127\.0\.0\.1:(\d+)/console/", output[0])):
+        if not ready.wait(10) or not (port := re.search(rb"127\.0\.0\.1:(\d+)/(?:api/status|console/)", output[0])):
             raise RuntimeError("aiosd did not start")
         yield int(port[1])
     finally:

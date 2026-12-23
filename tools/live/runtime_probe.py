@@ -253,7 +253,7 @@ def launch(binary, upstream, model, cgroup=None):
 
                 def capture():
                     for line in proc.stdout:
-                        if match := re.search(r'http://127\.0\.0\.1:(\d+)/console/', line):
+                        if match := re.search(r'http://127\.0\.0\.1:(\d+)/(?:api/status|console/)', line):
                             ready.put(int(match[1]))
                     ready.put(None)
                 reader = threading.Thread(target=capture, daemon=True)

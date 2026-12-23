@@ -2,7 +2,6 @@
 
 #![deny(unsafe_code)]
 
-mod assets;
 pub mod engineering;
 mod fast_status;
 
@@ -218,9 +217,6 @@ impl Server {
             .local_addr()?
             .port();
         let snapshots = ArcSwap::from_pointee(Snapshots::collect(backend.as_ref(), mode));
-        if mode == Mode::Console {
-            assets::preload();
-        }
         let state = Arc::new(HttpState {
             port_text: port.to_string(),
             mode,
@@ -517,15 +513,6 @@ fn truthy(value: &Value) -> bool {
 async fn get(state: &Arc<HttpState>, uri: &Uri, last_event_id: Option<usize>) -> Response {
     let path = uri.path();
     if state.mode == Mode::Console {
-        if path == "/favicon.ico" {
-            return Reply::bytes(204, "image/x-icon", vec![]).response();
-        }
-        if let Some(asset) = assets::asset(path) {
-            return asset.response();
-        }
-        if path.starts_with("/static/") {
-            return error(404, "资源不存在");
-        }
         if path == "/api/status" {
             return state.snapshots.load().console.clone().unwrap().response();
         }

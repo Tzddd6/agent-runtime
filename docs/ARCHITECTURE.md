@@ -30,7 +30,7 @@ VIEG Runtime 在 openEuler 上执行多智能体工作流。应用提交任务�
 
 工程判题通过 `aios-worker --sandbox-exec` 在独立进程中运行生成的代码。[沙箱](../rust/crates/aios-cgroup/src/linux/sandbox.rs)限制文件访问与网络连接。当内核返回 Landlock `ENOSYS` 时，运行时使用用户、挂载和网络命名空间，配合只读根目录与 seccomp 隔离执行。
 
-[本地工程演示](native-engineering-demo.md)使用固定补丁。可在控制台查看执行者 PID、资源组路径与判题结果，并下载 ZIP 复验。
+[本地工程演示](native-engineering-demo.md)使用固定补丁。命令行输出执行者 PID 和判题结果。启用 cgroup 委派后可核对资源组路径。
 
 ## 重启与恢复
 

@@ -71,23 +71,28 @@ fn response(
 const CSRF: &str = "X-AgentRT-CSRF: test-token\r\n";
 
 #[test]
-fn guards_assets_and_rpc_contract() {
+fn guards_api_only_routes_and_rpc_contract() {
     let (server, _) = server(Mode::Console);
     let host = format!("127.0.0.1:{}", server.port());
     let get = |path: &str| response(&server, "GET", path, &host, "", "");
     let post = |path: &str, headers: &str, body: &str| {
         response(&server, "POST", path, &host, headers, body)
     };
-    let chat = get("/");
-    assert!(chat.contains("/static/native-chat.js") && chat.contains("katex.min.js"));
-    assert!(get("/console/").contains("/static/native-console.js"));
-    assert!(get("/static/vendor/katex/fonts/KaTeX_Main-Regular.woff2").contains("font/woff2"));
-    assert!(get("/static/unknown.css").starts_with("HTTP/1.1 404"));
-    assert!(get("/missing").starts_with("HTTP/1.1 404"));
-    assert!(
-        chat.contains("cache-control: no-store")
-            && chat.contains("x-content-type-options: nosniff")
-    );
+    for removed in [
+        "/",
+        "/console",
+        "/console/",
+        "/static/chat.js",
+        "/favicon.ico",
+        "/missing",
+    ] {
+        assert!(get(removed).starts_with("HTTP/1.1 404"), "{removed}");
+    }
+    let status = get("/api/status");
+    assert!(status.starts_with("HTTP/1.1 200"));
+    assert!(status.contains("application/json"));
+    assert!(status.contains("cache-control: no-store"));
+    assert!(status.contains("x-content-type-options: nosniff"));
     assert!(response(&server, "GET", "/", "example.invalid", "", "").starts_with("HTTP/1.1 403"));
     assert!(post("/api/jobs", "", "{}").starts_with("HTTP/1.1 403"));
     assert!(post("/api/jobs", "X-AgentRT-CSRF: bad\r\n", "{}").starts_with("HTTP/1.1 403"));

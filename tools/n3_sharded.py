@@ -334,7 +334,7 @@ def run_stress(target, args, result):
 
         def call(route, payload=None, csrf=None):
             status, raw = console_request(base_url, route, payload, csrf, timeout=TIMEOUT)
-            scans.check("pages" if route in {"/", "/console/"} else "responses", raw)
+            scans.check("responses", raw)
             return status, raw
 
         def json_call(route, payload=None, csrf=None):
@@ -363,9 +363,9 @@ def run_stress(target, args, result):
             result["initial_select_status"] = profile("select", {"id": "phase5a"})[0]
             if result["profiles_saved"] != [200, 200] or result["initial_select_status"] != 200:
                 raise RuntimeError("unavailable loopback model profile")
-            for route in ("/", "/console/"):
+            for route in ("/api/status", "/core/status"):
                 if call(route)[0] != 200:
-                    raise RuntimeError("fixture page did not load")
+                    raise RuntimeError("status endpoint unavailable")
 
             for count in (160, 1000):
                 batch = parallel_reads(base_url, args.read_route, count, scans)

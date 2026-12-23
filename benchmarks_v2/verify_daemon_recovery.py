@@ -100,7 +100,7 @@ def _daemon(source, artifacts, data, attempts, fixture):
             if not ready.select(timeout=15):
                 raise TimeoutError("aiosd emitted no readiness frame")
             line = proc.stdout.readline()
-        match = re.fullmatch(rb"http://127\.0\.0\.1:(\d+)/console/\r?\n", line)
+        match = re.fullmatch(rb"http://127\.0\.0\.1:(\d+)/(?:api/status|console/)\r?\n", line)
         if not match:
             diagnostics.seek(0)
             raise StartupRefused(diagnostics.read(4096).decode(errors="replace").strip() or "Missing loopback readiness frame")

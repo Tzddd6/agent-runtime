@@ -21,5 +21,5 @@ for entry in filter(None, entries):
     records.append(f"{sha256(path.read_bytes()).hexdigest()}  {path.as_posix()}\n")
 subprocess.run(["git", "diff", "--exit-code", "--quiet", "--", ".", ":(exclude)FILES.sha256"], check=True)
 manifest = root / "FILES.sha256"
-manifest.write_text("".join(records))
+manifest.write_bytes("".join(records).encode("utf-8"))
 print(len(records), sha256(manifest.read_bytes()).hexdigest())

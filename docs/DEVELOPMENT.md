@@ -14,9 +14,9 @@
 
 ## 服务重启后的重校验计数
 
-系统测量首轮和第二轮调换了两个实现的执行顺序。测量程序在第一组执行到一半时重启服务，检查断连后的消息恢复。第二轮由 VIEG 先运行。其[分阶段流水](../experiments/data/systems/repeat2/suite1a/tasks.jsonl)中，前半程有 1,179 次命中，后半程有 1,172 次。[汇总](../experiments/data/systems/repeat2/suite1a/summary.json)只记录到 1,172 次重校验通过、0 次失败，缺口与前半程命中数相同。
+系统测量首轮和第二轮调换了两个实现的执行顺序。测量程序在第一组执行到一半时重启服务，检查断连后的消息恢复。第二轮由 VIEG 先运行。其[分阶段流水](https://github.com/Tzddd6/agent-runtime/blob/b2d121f7fffdb37757e9f06bd0c21a31e95cefb0/experiments/data/systems/repeat2/suite1a/tasks.jsonl)中，前半程有 1,179 次命中，后半程有 1,172 次。[汇总](https://github.com/Tzddd6/agent-runtime/blob/b2d121f7fffdb37757e9f06bd0c21a31e95cefb0/experiments/data/systems/repeat2/suite1a/summary.json)只记录到 1,172 次重校验通过、0 次失败，缺口与前半程命中数相同。
 
-早期实现启动时清零内存计数。现有 [VecStore](../rust/crates/aios-storage/src/vec_store.rs) 从 SQLite 重新加载统计，单测 `stats_and_audit_log_survive_reopen_and_recommit_after_revoke` 覆盖重开数据库和撤销后再提交。[应用批量实验](../experiments/data/applications/nn_v3/suite1a/summary.json)另行记录了 2,351 次重校验通过。两批记录分别保留，缺少的 1,179 次无法追补。
+早期实现启动时清零内存计数。现有 [VecStore](../rust/crates/aios-storage/src/vec_store.rs) 从 SQLite 重新加载统计，单测 `stats_and_audit_log_survive_reopen_and_recommit_after_revoke` 覆盖重开数据库和撤销后再提交。[应用批量实验](../experiments/data/applications/nn_v3/suite1a/summary.json)另行记录了 2,351 次重校验通过。两批记录分开归档，缺少的 1,179 次无法追补。
 
 ## 如何区分运行时收益和模型波动
 

@@ -90,7 +90,7 @@ def daemon(binary, data_dir, work, name, timeout_ms=9000):
         try:
             deadline = time.monotonic() + 20
             while proc.poll() is None and time.monotonic() < deadline:
-                match = re.search(rb"http://127\.0\.0\.1:(\d+)/console/", log_path.read_bytes())
+                match = re.search(rb"http://127\.0\.0\.1:(\d+)/(?:api/status|console/)", log_path.read_bytes())
                 if match:
                     break
                 time.sleep(0.05)
@@ -170,11 +170,9 @@ def test_chat(binary, work):
     crash = payload(chat, "req_crash", SLOW_PROMPT)
 
     with daemon(binary, data_dir, work, "initial") as (api, proc):
-        with api.request("/") as response:
-            require(response.status == 200, "browser chat page is unavailable")
-            page = response.read()
-            require(b"chatForm" in page and b"/static/native-chat.js" in page,
-                    "native browser chat form is unavailable")
+        for route in ("/", "/console/", "/static/chat.js"):
+            with api.request(route) as response:
+                require(response.status == 404, "unexpected UI resource at " + route)
         with api.request("/api/chat/turns", first) as response:
             completed, deltas = finish(frames(response), "succeeded")
         answer = completed["answer"]

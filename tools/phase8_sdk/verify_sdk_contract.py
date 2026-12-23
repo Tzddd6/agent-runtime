@@ -130,7 +130,7 @@ def standalone(binary, root, env, cgroup):
 
         def wait_url():
             for line in server.stdout:
-                if match := re.search(r"http://127\.0\.0\.1:(\d+)/console/", line):
+                if match := re.search(r"http://127\.0\.0\.1:(\d+)/(?:api/status|console/)", line):
                     ready.put(int(match[1]))
                     return
             ready.put(None)

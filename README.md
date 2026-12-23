@@ -39,7 +39,7 @@ VIEG 是可验证增量执行图（Verifiable Incremental Execution Graph）的�
 
 ## 运行一次工程修复
 
-本地演示使用固定补丁，无需模型密钥。你可以在控制台查看订单服务从测试失败到交付 ZIP 的全过程。
+命令行演示使用固定补丁，不需要模型密钥。脚本在本机回环接口临时启动服务，提交订单修复，核对中断恢复和测试结果，并保存下载的 ZIP。
 
 **环境**　Linux x86-64、Rust 稳定版与 Cargo、C/C++ 编译工具链、Python 3.11+。源码内含 Rust 依赖。
 
@@ -58,23 +58,23 @@ export CARGO_TARGET_DIR="$PWD/rust/target"
   -p aios-model-service --bin aios-model-service -p aios-cgroup --bin aios-psi-preempt)
 ```
 
-**2. 在同一终端启动服务**
+**2. 运行订单修复并下载产物**
 
 ```bash
-AIOS_ENGINEERING_PYTHON="$(command -v python3)" AIOS_ENGINEERING_ROOT="$PWD" \
-  AIOS_ENGINEERING_ONLINE=0 AIOS_OFFLINE_CHAT=1 \
-  ./rust/target/release/aiosd --port 18892 --data-dir "$(mktemp -d)"
+DEMO="$(mktemp -d)"
+python3 -B tools/validate_native_engineering.py --binary "$CARGO_TARGET_DIR/release/aiosd" --save-zip "$DEMO/order.zip"
 ```
 
-**3. 验证交付结果**
+观察 `baseline_failures`、`independent_public`、`heldout` 和 `model_calls`。脚本在发布后注入中断，重启后核对同一份交付物，并检查第二次恢复请求被拒绝。
 
-打开[本地控制台](http://127.0.0.1:18892/console/)，提交 `order_service`。查看失败断言和三个源文件的补丁，下载 ZIP 并解压。在解压目录运行以下命令，预期 3 个公开用例全部通过。
+**3. 在新目录独立复判**
 
 ```bash
-python3 -B -m unittest discover -s tests -v
+python3 -m zipfile -e "$DEMO/order.zip" "$DEMO/unpacked"
+(cd "$DEMO/unpacked" && PYTHONPATH="$PWD/src" python3 -B -m unittest discover -s tests -v)
 ```
 
-继续尝试[中断发布并恢复同一个任务](docs/native-engineering-demo.md#验证发布中断后的恢复)，检查 ZIP 的摘要、修改时间和发布次数。
+预期 3 个公开用例全部通过。2 个保留用例由受控判题环境执行，未放进交付物。[工程协议与恢复记录](docs/native-engineering-demo.md) · [聊天 API 与流式传输](docs/native-chat.md)
 
 ## 实验结果
 
@@ -104,14 +104,14 @@ python3 -B -m unittest discover -s tests -v
 <details>
 <summary><strong>复核实验记录与运行测试</strong></summary>
 
-在干净的源码目录中核对文件清单，离线复算架构对照、应用批量、跨主机记录与补充表。各批次构建、输入和校验范围见[实验索引](experiments/README.md)。
+在干净的源码目录中核对文件清单，离线复算架构对照、应用批量和三个系统套件。各批次构建、输入和校验范围见[实验索引](experiments/README.md)。
 
 ```bash
 python3 -B tools/verify_tree.py --root .
 python3 -B experiments/verify.py
 ```
 
-系统测量的两轮完整审计另加 `--include-systems`。第二轮重校验记录覆盖 1,172/2,351，原始审计未通过。
+历史系统实验中有一批缓存重校验记录不完整。详见[原审计与归档说明](experiments/README.md#历史审计限制)。
 
 完整回归需使用 Linux 和独立的 Python 环境。先安装 [LangGraph 对照与 pytest 锁定依赖](baselines/langgraph/requirements.lock)，再按上文构建发布版。断网验收前可在相同架构与 Python 版本的联网机器准备 wheel，详见[复验手册](docs/ACCEPTANCE.md)。
 
@@ -128,7 +128,7 @@ python3 -B -m pytest -p no:cacheprovider tests tools/live tools/nn -q -rs
 | 入口 | 内容 |
 | --- | --- |
 | [rust/crates](rust/crates/) | 12 个 Rust 模块。服务入口、调度、工作流、存储、进程及 IPC |
-| [aios/apps](aios/apps/) · [runtime](runtime/) · [cerebrum](cerebrum/) | 工程应用、网页与协议、Python 兼容接口 |
+| [aios/apps](aios/apps/) · [runtime](runtime/) · [cerebrum](cerebrum/) | 工程应用、HTTP 协议、Python 兼容接口 |
 | [tests](tests/) · [tools](tools/README.md) | 回归测试、复核工具、实机验收和专项诊断 |
 | [experiments](experiments/) · [benchmarks_v2](benchmarks_v2/) · [baselines](baselines/langgraph/) | 七组实验、离线工作负载、两种 LangGraph 对照 |
 | [复验手册](docs/ACCEPTANCE.md) | 安装依赖、检查源码、委派回归、断点恢复与结果核对 |
@@ -136,7 +136,7 @@ python3 -B -m pytest -p no:cacheprovider tests tools/live tools/nn -q -rs
 ## 开发指南
 
 - **了解一次任务的执行过程**　从[订单服务示例](docs/native-engineering-demo.md)读到[运行时架构](docs/ARCHITECTURE.md)，再查看[多仓库修复应用](aios/apps/repo_repair_app.py)。
-- **修改运行时**　[rust/crates](rust/crates/) 包含调度器、工作流、存储、进程通信和 Python 绑定。[runtime](runtime/) 提供控制台与工程协议。
+- **修改运行时**　[rust/crates](rust/crates/) 包含调度器、工作流、存储、进程通信和 Python 绑定。[runtime](runtime/) 提供本地 API 与工程协议。
 - **复查实验**　[实验索引](experiments/README.md) 列出数据与复核命令。[baselines/langgraph](baselines/langgraph/) 包含两组对照实现。
 
 ## 许可

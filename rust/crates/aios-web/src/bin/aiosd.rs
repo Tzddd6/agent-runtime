@@ -713,7 +713,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         csrf,
         backend.clone(),
     )?;
-    println!("http://127.0.0.1:{}/console/", server.port());
+    println!("http://127.0.0.1:{}/api/status", server.port());
     io::Write::flush(&mut io::stdout())?;
     let result = runtime.block_on(shutdown_signal());
     backend.chat.shutdown();
