@@ -1,4 +1,6 @@
-# Agent Runtime 开发规则
+# VIEG Runtime 开发规则
+
+[代码结构](rust/README.md) · [开发记录](docs/DEVELOPMENT.md) · [验收条件](docs/ACCEPTANCE.md)
 
 目标是让多个智能体在资源与模型预算受限时可靠交付：把 Agent 执行做成可验证、可撤销、可恢复、可复用的执行对象；故障后不重复工作、不重复副作用。优先消除重复启动、复制和持久化，缩短关键路径上的排队时间。主路径是 Rust `aiosd`、一次性隔离 worker 和薄 Python SDK `_aios_native`。保留 Python 兼容路径和真实判题能力。
 
