@@ -1,4 +1,6 @@
-# B1–B6 离线评测
+# 离线基准 · B1–B6
+
+[运行入口](run_all.py) · [订单独立判题](nn/order_judge.py) · [断点恢复](nn/order_resume.py)
 
 `run_all.py` 运行下表六条离线赛道。正式数据和复核命令见[实验索引](../experiments/README.md)。
 
