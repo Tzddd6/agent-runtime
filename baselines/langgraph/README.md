@@ -1,4 +1,6 @@
-# Official LangGraph Baselines (`LangGraph-stock` & `LangGraph-hardened`)
+# LangGraph 对照实现
+
+[原生组](graph_stock.py)与[加固组](graph_hardened.py)共用[图执行器](graph_runner.py)。加固组额外处理发布去重和沙箱隔离。
 
 [Experiment design and results](../../experiments/comparison/README.md) · [Frozen dependencies](requirements.lock)
 
