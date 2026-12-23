@@ -1,13 +1,19 @@
+# Local tools
 .concord/
 .zcode/
 .v2c/
-.playwright-mcp/
+.venv/
 benchmarks_v2/.bench-venv/
+
+# Build output and test caches
 rust/target/
 rust/crates/*/target/
 **/__pycache__/
 *.pyc
 *.pyo
-captured-benchmark-prompts.json
 .pytest_cache/
-tests/.pytest_cache/
+captured-benchmark-prompts.json
+
+# Local credentials
+.env
+.env.local

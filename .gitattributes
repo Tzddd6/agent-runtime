@@ -1,1 +1,7 @@
+# Keep the bytes used by FILES.sha256 identical on every platform.
 * -text
+rust/vendor/** linguist-vendored
+rust/licenses/** linguist-vendored
+experiments/**/data/** linguist-generated
+experiments/data/** linguist-generated
+FILES.sha256 linguist-generated
