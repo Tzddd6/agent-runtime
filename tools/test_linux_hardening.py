@@ -25,18 +25,17 @@ Four hard-isolation gates (plan §7 Stage N2 / §4.6):
                         the next call is rejected and the DRF reservation is **kept**
                         until explicit reconciliation.
 
-On non-Linux hosts (or when ``--cgroup-root`` is absent) the suite skips with exit
-code 0 and still writes a JSON report when ``--out`` is given, so the file is safe
-to import/run on Windows development machines.
+Non-Linux hosts and missing subtrees produce an explicit precondition failure.
 
 CLI contract::
 
     python -B tools/test_linux_hardening.py --cgroup-root /sys/fs/cgroup/.../workers \
         --out "$ART/n2_linux_hardening.json" [--chaos-rounds 60] [--concurrency 32]
 
-Exit codes: ``0`` pass or skip, ``1`` one or more hard assertions failed,
+Exit codes: ``0`` pass, ``1`` one or more hard assertions failed,
 ``2`` misconfiguration (cgroup root exists but is not a delegated cgroup v2 subtree,
-or ``AIOS_BACKEND=rust`` without a working ``_aios_native`` extension).
+or ``AIOS_BACKEND=rust`` without a working ``_aios_native`` extension),
+``4`` Linux or delegated cgroup root unavailable.
 """
 
 from __future__ import annotations
@@ -1023,20 +1022,6 @@ def _write_report(out: Optional[str], report: Dict[str, Any]) -> None:
     path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
-def _skip(reason: str, out: Optional[str]) -> int:
-    report = {
-        "schema": SCHEMA,
-        "generated_at": _now(),
-        "status": "skipped",
-        "reason": reason,
-        "platform": platform.platform(),
-        "python": platform.python_version(),
-    }
-    _write_report(out, report)
-    print("LINUX_HARDENING " + json.dumps({"status": "skipped", "reason": reason}), flush=True)
-    return 0
-
-
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="AIOS Phase 3 Stage N2 hard-isolation acceptance (Linux cgroup v2 only)."
@@ -1055,14 +1040,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    if platform.system().lower() != "linux":
-        return _skip(f"requires Linux (host is {platform.system() or 'unknown'})", args.out)
-    if not args.cgroup_root:
-        return _skip("--cgroup-root was not provided", args.out)
-
+    if not args.cgroup_root or not args.out:
+        parser.error("Linux checks require --cgroup-root and --out")
     root = Path(args.cgroup_root)
-    if not root.is_dir():
-        return _skip(f"cgroup root does not exist: {root}", args.out)
+    if sys.platform != "linux" or not root.is_dir():
+        from tools.acceptance_common import credential_findings, git_binding
+        probe = evaluate_preconditions(root)
+        report = {"schema": SCHEMA, "status": "precondition_failed", "precondition": probe,
+                  "generated_at_utc": _now(), "git": git_binding(PROJECT_ROOT)}
+        report["credentials"] = {"findings": credential_findings(json.dumps(report))}
+        _write_report(args.out, report)
+        print(probe["reason_code"], file=sys.stderr)
+        return 4
 
     state = _delegation_state(root)
     probe = evaluate_preconditions(root)

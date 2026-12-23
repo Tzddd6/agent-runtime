@@ -21,3 +21,5 @@
 - [原生验收](FINAL_CHECK_RUST.sh)包含早期测试机的专用性能门槛。脚本名中的阶段号对应测试协议。原生验收和恢复检查仍会调用 [R6.7 兼容检查](verify_r67_all4_features.py)。
 
 旧版双层交付包校验器、独立外部题库驱动和另一套早期 Linux 加固脚本保留在精简前的 Git 历史中。当前的四项隔离检查统一使用 `test_linux_hardening.py`。
+
+旧版 Phase 6 验收模拟器以 111 项和三臂冒烟为固定条件，已随旧版留在 Git 历史中。当前入口的命令行保护检查见 [test_check_submission.py](tests/test_check_submission.py)。清单、篡改、权限、资源组及失败退出另有独立测试。

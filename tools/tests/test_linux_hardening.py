@@ -12,6 +12,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT))
 
 import tools.test_linux_hardening as h
+from tools import acceptance_common as parsers_api
 
 TOOL_PATH = PROJECT_ROOT / "tools" / "test_linux_hardening.py"
 
@@ -43,7 +44,7 @@ def _make_fake_cgroup_root(
     if subtree_control_is_dir:
         (root / "cgroup.subtree_control").mkdir(exist_ok=True)
     elif include_subtree_control:
-        (root / "cgroup.subtree_control").write_text("", encoding="utf-8")
+        (root / "cgroup.subtree_control").write_text("+cpu +memory +pids", encoding="utf-8")
     if include_procs:
         (root / "cgroup.procs").write_text("", encoding="utf-8")
     return sysfs, root
@@ -103,7 +104,7 @@ class TestLinuxHardeningContract(unittest.TestCase):
             )
 
     def test_correct_parsers_valid_inputs(self) -> None:
-        cpu = h.parse_cpu_stat(
+        cpu = parsers_api.parse_cpu_stat(
             "usage_usec 12345\n"
             "nr_periods 4\n"
             "nr_throttled 1\n"
@@ -120,7 +121,7 @@ class TestLinuxHardeningContract(unittest.TestCase):
             self.assertEqual(cpu[key], expected)
             self.assertTrue(_is_strict_int(cpu[key]), msg=f"{key} not int: {cpu[key]!r}")
 
-        mem = h.parse_memory_events(
+        mem = parsers_api.parse_memory_events(
             "low 1\nhigh 2\nmax 3\noom 4\noom_kill 5\n"
         )
         self.assertIsInstance(mem, dict)
@@ -134,13 +135,13 @@ class TestLinuxHardeningContract(unittest.TestCase):
             self.assertEqual(mem[key], expected)
             self.assertTrue(_is_strict_int(mem[key]), msg=f"{key} not int: {mem[key]!r}")
 
-        pids = h.parse_pids_events("max 17\n")
+        pids = parsers_api.parse_pids_events("max 17\n")
         self.assertIsInstance(pids, dict)
         self.assertIn("max", pids)
         self.assertEqual(pids["max"], 17)
         self.assertTrue(_is_strict_int(pids["max"]))
 
-        cg_events = h.parse_cgroup_events("populated 1\nfrozen 0\n")
+        cg_events = parsers_api.parse_cgroup_events("populated 1\nfrozen 0\n")
         self.assertEqual(cg_events, {"populated": 1, "frozen": 0})
         for key, value in cg_events.items():
             self.assertTrue(_is_strict_int(value), msg=f"{key} not int: {value!r}")
@@ -158,14 +159,10 @@ class TestLinuxHardeningContract(unittest.TestCase):
                     cg_root,
                     "--out",
                     str(out_json),
-                    "--rounds",
+                    "--chaos-rounds",
                     "8",
                     "--concurrency",
                     "32",
-                    "--fork-children",
-                    "4",
-                    "--child-lifetime",
-                    "15",
                 ],
                 timeout=300,
             )
@@ -177,24 +174,12 @@ class TestLinuxHardeningContract(unittest.TestCase):
             self.assertTrue(out_json.is_file(), msg="output JSON not written")
             report = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertEqual(report.get("schema"), "aios.linux_hardening.v1")
-            self.assertEqual(report.get("enforcement"), "cgroup_v2")
-            self.assertEqual(report.get("status"), "passed")
-            self.assertIs(report.get("zero_orphan_cgroups"), True)
-            tests = report.get("tests") or []
-            self.assertEqual(len(tests), 4)
-            expected_ids = {
-                "fork_bomb_pids_max",
-                "concurrent_spawn_32",
-                "chaos_stability_600",
-                "cleanup_failure_quarantine",
-            }
-            self.assertEqual({t.get("id") for t in tests}, expected_ids)
-            for test_entry in tests:
-                self.assertEqual(
-                    test_entry.get("status"),
-                    "pass",
-                    msg=f"test did not pass: {test_entry}",
-                )
+            self.assertEqual(report["status"], "passed")
+            self.assertEqual(set(report["sections"]), {"fork_bomb", "concurrency_32", "chaos", "quarantine"})
+            self.assertFalse(report["failures"])
+            self.assertTrue(report["assertions"])
+            self.assertTrue(all(item["ok"] for item in report["assertions"]))
+            self.assertFalse([p for p in Path(cg_root).iterdir() if p.is_dir()])
 
     # ------------------------------------------------------------------
     # Category 2: Content tampering / broken input
@@ -249,7 +234,7 @@ class TestLinuxHardeningContract(unittest.TestCase):
             sibling.mkdir()
             (sibling / "cgroup.controllers").write_text("cpu memory pids\n", encoding="utf-8")
             (sibling / "cgroup.kill").write_text("", encoding="utf-8")
-            (sibling / "cgroup.subtree_control").write_text("", encoding="utf-8")
+            (sibling / "cgroup.subtree_control").write_text("+cpu +memory +pids", encoding="utf-8")
             (sibling / "cgroup.procs").write_text("", encoding="utf-8")
 
             # Prefix string-collision sibling (starts with "<sysfs>" as a string, not a subpath)
@@ -261,7 +246,7 @@ class TestLinuxHardeningContract(unittest.TestCase):
             # Put valid cgroup files in sysfs itself so only the "strictly below" check rejects it
             (sysfs / "cgroup.controllers").write_text("cpu memory pids\n", encoding="utf-8")
             (sysfs / "cgroup.kill").write_text("", encoding="utf-8")
-            (sysfs / "cgroup.subtree_control").write_text("", encoding="utf-8")
+            (sysfs / "cgroup.subtree_control").write_text("+cpu +memory +pids", encoding="utf-8")
             (sysfs / "cgroup.procs").write_text("", encoding="utf-8")
 
             cases = [
@@ -284,10 +269,10 @@ class TestLinuxHardeningContract(unittest.TestCase):
 
     def test_tamper_parsers_malformed_and_binary_inputs(self) -> None:
         parsers = [
-            ("parse_cpu_stat", h.parse_cpu_stat),
-            ("parse_memory_events", h.parse_memory_events),
-            ("parse_pids_events", h.parse_pids_events),
-            ("parse_cgroup_events", h.parse_cgroup_events),
+            ("parse_cpu_stat", parsers_api.parse_cpu_stat),
+            ("parse_memory_events", parsers_api.parse_memory_events),
+            ("parse_pids_events", parsers_api.parse_pids_events),
+            ("parse_cgroup_events", parsers_api.parse_cgroup_events),
         ]
         samples = [
             "",

@@ -26,8 +26,7 @@ unit=(systemd-run --user --wait --pipe --collect -p PrivateNetwork=yes -p Delega
       -p MemorySwapMax=0 --working-directory="$PWD")
 clean=(/usr/bin/env -i "PATH=$toolchain:$PATH" "HOME=$HOME" "LANG=C.UTF-8"
        "CARGO_NET_OFFLINE=true" "CARGO_HOME=$work/cargo" "CARGO_TARGET_DIR=$PWD/rust/target"
-       "PYO3_PYTHON=$py" "PYTHONDONTWRITEBYTECODE=1" "PIP_NO_INDEX=1"
-       "AIOS_PROJECT_ZIP_ALLOW_LANDLOCK_ENOSYS=${AIOS_PROJECT_ZIP_ALLOW_LANDLOCK_ENOSYS:-0}")
+       "PYO3_PYTHON=$py" "PYTHONDONTWRITEBYTECODE=1" "PIP_NO_INDEX=1")
 "${unit[@]}" -p CPUQuota=400% -p MemoryMax=6G "${clean[@]}" /bin/bash -euc '
   test "$(ls /sys/class/net)" = lo
   test -z "$(ls -A "$CARGO_HOME")"
@@ -41,8 +40,10 @@ clean=(/usr/bin/env -i "PATH=$toolchain:$PATH" "HOME=$HOME" "LANG=C.UTF-8"
 ' 2>&1 | tee "$work/records/rust.log"
 
 sha256sum "$bin"/{aiosd,aios-model-service,aios-worker,aios-worker-v3,aios-psi-preempt,examples/live_admission} > "$work/records/binaries.sha256"
-"${unit[@]}" -p CPUQuota=200% -p MemoryMax=3G "${clean[@]}" "$py" -B - "$work/records" "$bin" <<'PY'
-import os, subprocess, sys
+"${unit[@]}" -p CPUQuota=200% -p MemoryMax=3G "${clean[@]}" \
+  "AIOS_PROJECT_ZIP_ALLOW_LANDLOCK_ENOSYS=${AIOS_PROJECT_ZIP_ALLOW_LANDLOCK_ENOSYS:-0}" \
+  "$py" -B - "$work/records" "$bin" <<'PY'
+import os, shutil, site, subprocess, sys
 from pathlib import Path
 sys.path.insert(0, "benchmarks_v2")
 from isolation import prepare_delegation
@@ -53,10 +54,12 @@ workers.mkdir()
 # Install the freshly built ABI3 module privately so the shared-memory
 # regression and its child process use this exact native extension.
 sdk = records.parent / "sdk"
-sdk.mkdir()
-(sdk / "_aios_native.so").symlink_to(binaries / "lib_aios_native.so")
-os.environ["PYTHONPATH"] = str(sdk)
-subprocess.run([sys.executable, "-B", "-c",
+subprocess.run([sys.executable, "-m", "venv", "--without-pip", sdk], check=True)
+python = sdk / "bin/python"
+lib = Path(subprocess.check_output([python, "-c", "import sysconfig; print(sysconfig.get_path('platlib'))"], text=True).strip())
+(lib / "dependencies.pth").write_text("\n".join(site.getsitepackages()) + "\n")
+shutil.copyfile(binaries / "lib_aios_native.so", lib / "_aios_native.so")
+subprocess.run([python, "-I", "-B", "-c",
                 "import _aios_native as n; assert n.NATIVE_API_VERSION == 1"], check=True)
 os.environ["AIOS_TEST_CGROUP_ROOT"] = str(workers)
 os.environ["AIOS_WORKER_BIN"] = str(binaries / "aios-worker")
@@ -64,13 +67,12 @@ os.environ["AIOS_MODEL_SERVICE_BIN"] = str(binaries / "aios-model-service")
 def check(name, *args):
     print("Checking", name, flush=True)
     with (records / (name + ".log")).open("wb") as log:
-        result = subprocess.run([sys.executable, "-B", *args], stdout=log, stderr=subprocess.STDOUT)
+        result = subprocess.run([python, "-B", *args], stdout=log, stderr=subprocess.STDOUT)
     if result.returncode:
         raise SystemExit(f"{name} failed, see {records}/{name}.log")
     if any(p.is_dir() for p in workers.iterdir()):
         raise SystemExit(f"{name} left worker subgroups")
-check("python", "-m", "pytest", "-p", "no:cacheprovider", "tests", "tools/live", "tools/nn", "-q", "-rs", "--junitxml", records / "tests.xml")
-os.environ.pop("PYTHONPATH", None)
+check("python", "-m", "pytest", "-p", "no:cacheprovider", "tests", "tools/live", "tools/nn", "-q", "-ra", "--junitxml", records / "tests.xml")
 check("chat", "tools/validate_native_chat.py", binaries / "aiosd")
 check("engineering", "tools/validate_native_engineering.py", "--binary", binaries / "aiosd",
       "--save-zip", records / "order.zip",
