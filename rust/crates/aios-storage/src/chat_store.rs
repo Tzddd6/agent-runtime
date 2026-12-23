@@ -47,7 +47,7 @@ impl ChatStore {
                 if matches!(turn["status"].as_str(), Some("running" | "cancelling")) {
                     turn["status"] = json!("interrupted");
                     turn["answer"] =
-                        json!("服务曾中断，请在控制台核对原运行。此请求不会自动重试。");
+                        json!("服务曾中断，请查询原会话的执行记录。此请求不会自动重试。");
                     changed = true;
                 }
             }

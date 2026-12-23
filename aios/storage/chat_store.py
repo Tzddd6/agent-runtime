@@ -32,7 +32,7 @@ class ChatStore:
                     if turn["status"] == "running":
                         turn.update(
                             status="interrupted",
-                            answer="服务曾中断，请在控制台核对原运行。此请求不会自动重试。",
+                            answer="服务曾中断，请查询原会话的执行记录。此请求不会自动重试。",
                         )
                         changed = True
                 if changed:

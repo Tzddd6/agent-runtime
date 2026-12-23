@@ -1,4 +1,4 @@
-"""Native console scenarios with real subsystem operations."""
+"""Native API scenarios with real subsystem operations."""
 from cerebrum.memory.apis import MemoryQuery
 from cerebrum.storage.apis import StorageQuery
 

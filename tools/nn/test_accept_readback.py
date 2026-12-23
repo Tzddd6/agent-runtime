@@ -13,8 +13,6 @@ from tools.nn import accept_readback as readback
 
 COMMIT = "a" * 40
 LABEL = "tk-test"
-LOCAL_EVIDENCE = Path(__file__).resolve().parents[3] / "evidence"
-NN_EVIDENCE = Path("/var/tmp/nn-bcae/formal")
 
 
 def write_json(path: Path, value):
@@ -23,7 +21,7 @@ def write_json(path: Path, value):
 
 
 def make_evidence(root: Path) -> Path:
-    """Create the minimal rc3-shaped evidence tree, entirely synthetic."""
+    """Create a self-contained evidence tree for the readback contract."""
     evidence = root / "formal" / f"accept-{LABEL}.ABC123" / "evidence"
     original = root / "nn-copy" / "formal" / f"accept-{LABEL}.ABC123" / "evidence"
     ids = readback.EARLY_STEPS
@@ -322,61 +320,52 @@ class AcceptReadbackTests(unittest.TestCase):
         self.assertIn(0, report["failed_checks"])
 
 
-class RealEvidenceSelfTests(unittest.TestCase):
-    def check_real(self, name, expected, commit, label_override=None):
-        local = LOCAL_EVIDENCE / name
-        nn_name = name.removeprefix("plan-orders-accept-")
-        if local.is_dir():
-            evidence = local
-            label = name.removeprefix("plan-orders-accept-")
-        else:
-            matches = sorted(
-                path for path in NN_EVIDENCE.glob(f"accept-{nn_name}.*/evidence")
-                if path.is_dir()
-            )
-            if not matches:
-                self.skipTest(
-                    f"real {name} evidence absent; local={local}, "
-                    f"NN glob={NN_EVIDENCE / f'accept-{nn_name}.*/evidence'}"
-                )
-            if len(matches) != 1:
-                self.fail(f"NN evidence glob must match exactly one directory, got {matches}")
-            evidence = matches[0]
-            label = readback._accept_path_label(str(evidence.resolve()))
-            self.assertEqual(label, nn_name)
-        with tempfile.TemporaryDirectory() as temp:
-            out = Path(temp) / f"{name}-readback.json"
-            code, report = readback.readback(
-                evidence, out, label=label_override or label, commit=commit,
-            )
-            self.assertEqual(report["verdict"], expected, report["checks"])
-            self.assertEqual(code, 0 if expected == "n3_only" else 1)
-            self.assertTrue(report["read_only"]["unchanged"])
+class SubmissionEvidenceTests(unittest.TestCase):
+    """Exercise the supplied measurement files without private machine paths."""
 
-    def test_nn_glob_with_multiple_matches_fails_instead_of_skipping(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            local = root / "local"
-            formal = root / "formal"
-            local.mkdir()
-            for suffix in ("AAAAAA", "BBBBBB"):
-                (formal / f"accept-rc3.{suffix}" / "evidence").mkdir(parents=True)
-            with patch.object(sys.modules[__name__], "LOCAL_EVIDENCE", local), \
-                 patch.object(sys.modules[__name__], "NN_EVIDENCE", formal):
-                with self.assertRaisesRegex(AssertionError, "exactly one"):
-                    self.check_real("plan-orders-accept-rc3", "n3_only", "c" * 40)
+    def test_probe_compatibility_rejects_unrelated_change(self):
+        from experiments import verify
+        import shutil
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            name = "tools/live/runtime_probe.py"
+            (root / "tools/live").mkdir(parents=True)
+            shutil.copyfile(verify.ROOT / name, root / name)
+            plan = json.loads((verify.ROOT / verify.APPS / "preregistration_v3_7.json").read_bytes())
+            write_json(root / "plan.json", {"script_sha256": {name: plan["script_sha256"][name]}})
+            with patch.object(verify, "ROOT", root):
+                verify.check_sources(".", "plan.json", set())
+                with (root / name).open("ab") as stream:
+                    stream.write(b"# other edit")
+                with self.assertRaisesRegex(SystemExit, "Unexpected probe source change"):
+                    verify.check_sources(".", "plan.json", set())
 
-    def test_real_rc3_is_n3_only(self):
-        self.check_real("plan-orders-accept-rc3", "n3_only", "c983ae30a8be13687c625f232ddc31de5e98f15c")
+    def test_verify_published_suites(self):
+        from experiments import verify
+        verify.verify_current_system_suites()
 
-    def test_real_rc3_wrong_label_is_regression(self):
-        self.check_real(
-            "plan-orders-accept-rc3", "regression",
-            "c983ae30a8be13687c625f232ddc31de5e98f15c", label_override="not-rc3",
-        )
+    def test_modified_system_raw_input_is_rejected(self):
+        from experiments import verify
+        import shutil
+        with tempfile.TemporaryDirectory() as d, patch.object(verify, "ROOT", Path(d)):
+            src = Path(__file__).resolve().parents[2] / verify.SYSTEMS
+            copy = Path(d) / verify.SYSTEMS
+            shutil.copytree(src, copy)
+            with (copy / "repeat2/suite4/part_a.jsonl").open("ab") as stream:
+                stream.write(b"\n")
+            with self.assertRaisesRegex(SystemExit, "mismatch"):
+                verify.verify_current_system_suites()
 
-    def test_real_rc2_is_regression(self):
-        self.check_real("plan-orders-accept-rc2", "regression", "a9f6fe7041241c0a4eeafa59109a377478ada868")
+    def test_resealed_manifest_is_rejected(self):
+        from experiments import verify
+        import shutil
+        with tempfile.TemporaryDirectory() as d, patch.object(verify, "ROOT", Path(d)):
+            src = Path(__file__).resolve().parents[2] / verify.SYSTEMS
+            copy = Path(d) / verify.SYSTEMS
+            shutil.copytree(src, copy)
+            (copy / "repeat2/RAW_SHA256SUMS").write_text("")
+            with self.assertRaisesRegex(SystemExit, "Unexpected system raw manifest"):
+                verify.verify_current_system_suites()
 
 
 if __name__ == "__main__":

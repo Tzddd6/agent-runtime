@@ -255,7 +255,7 @@ def main():
         "status": "pass",
         "scope": "standalone aiosd with the offline Rust model service",
         "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
-        "checks": ["chat page", "multi-frame SSE", "completed request replay", "explicit cancel",
+        "checks": ["API-only routes", "multi-frame SSE", "completed request replay", "explicit cancel",
                    "SSE disconnect", "hard restart", "interrupted replay", "timeout", "recovery"],
     }))
 

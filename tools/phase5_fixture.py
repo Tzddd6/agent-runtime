@@ -18,7 +18,7 @@ def console_request(base_url, path, value=None, csrf=None, timeout=10):
         or url.username or url.password or url.path not in ("", "/")
         or url.query or url.fragment or not path.startswith("/")
     ):
-        raise ValueError("expected an IPv4 loopback console URL")
+        raise ValueError("expected an IPv4 loopback API URL")
     connection = http.client.HTTPConnection(url.hostname, url.port, timeout=timeout)
     headers = {"Accept": "application/json"}
     if value is not None:

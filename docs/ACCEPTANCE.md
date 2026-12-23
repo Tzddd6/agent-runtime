@@ -33,7 +33,7 @@ python3 -m pip install --no-index --find-links=../wheels -r baselines/langgraph/
 python3 -m pip check
 ```
 
-请使用普通用户。确认 `systemctl --user` 可用，CPU、memory 和 pids 控制器可委派。PDF 用例需可用的 `pdftotext` 或 PyMuPDF。测试机需留出构建空间。默认工作目录为 `/var/tmp`，可用 `VIEG_TMPDIR` 选择仓库外的可写目录。
+请使用普通用户。确认 `systemctl --user` 可用，CPU、memory 和 pids 控制器可委派。PDF 用例需可用的 `pdftotext` 或 PyMuPDF。测试机需留出构建空间。完整回归从同一构建目录加载 ABI3 扩展，检查共享内存和 IPC。默认工作目录为 `/var/tmp`，可用 `VIEG_TMPDIR` 选择仓库外的可写目录。
 
 ```bash
 bash tools/check_submission.sh
@@ -47,7 +47,7 @@ bash tools/check_submission.sh
 
 - `manifest.json` 与 `binaries.sha256` 绑定输入文件及产物。记录 Git 提交或源码归档的 SHA-256。
 - `rust.log` 与 `python.log` 列出测试和跳过原因。Python 范围为 `tests`、`tools/live`、`tools/nn`，另有专项工具自测位于 `tools/tests`。缺少二进制导致的跳过不能记作通过。
-- `engineering.log` 记录受控工程修复、下载复测和并发提交。`hardening.json` 记录四项 cgroup 检查。60 轮为日常检查，历史长稳实验单列。
+- `chat.log` 检查流式传输、取消、断连和重启。`engineering.log` 记录受控工程修复、下载复测和并发提交，`order.zip` 是本次下载的产物。`hardening.json` 记录四项 cgroup 检查。60 轮为日常检查，历史长稳实验单列。
 - `wal.json` 记录六个受控断点。逐点核对发布次数、恢复前后的服务请求及下载 ZIP 复验结果。它和[架构对照中的 SIGKILL 实验](../experiments/comparison/#进程崩溃与恢复)是不同实验。
 
 需要重新测量实验数据时，按[实验索引](../experiments/README.md)选择对应负载和批次。在线模型、分臂费用和硬件条件不由这次离线回归替代。

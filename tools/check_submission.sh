@@ -50,6 +50,14 @@ records, binaries = map(Path, sys.argv[1:])
 workers = prepare_delegation() / "workers"
 workers.mkdir()
 (workers / "cgroup.subtree_control").write_text("+cpu +memory +pids")
+# Install the freshly built ABI3 module privately so the shared-memory
+# regression and its child process use this exact native extension.
+sdk = records.parent / "sdk"
+sdk.mkdir()
+(sdk / "_aios_native.so").symlink_to(binaries / "lib_aios_native.so")
+os.environ["PYTHONPATH"] = str(sdk)
+subprocess.run([sys.executable, "-B", "-c",
+                "import _aios_native as n; assert n.NATIVE_API_VERSION == 1"], check=True)
 os.environ["AIOS_TEST_CGROUP_ROOT"] = str(workers)
 os.environ["AIOS_WORKER_BIN"] = str(binaries / "aios-worker")
 os.environ["AIOS_MODEL_SERVICE_BIN"] = str(binaries / "aios-model-service")
@@ -61,8 +69,11 @@ def check(name, *args):
         raise SystemExit(f"{name} failed, see {records}/{name}.log")
     if any(p.is_dir() for p in workers.iterdir()):
         raise SystemExit(f"{name} left worker subgroups")
-check("python", "-m", "pytest", "-p", "no:cacheprovider", "tests", "tools/live", "tools/nn", "-q", "-rs")
+check("python", "-m", "pytest", "-p", "no:cacheprovider", "tests", "tools/live", "tools/nn", "-q", "-rs", "--junitxml", records / "tests.xml")
+os.environ.pop("PYTHONPATH", None)
+check("chat", "tools/validate_native_chat.py", binaries / "aiosd")
 check("engineering", "tools/validate_native_engineering.py", "--binary", binaries / "aiosd",
+      "--save-zip", records / "order.zip",
       "--cgroup-root", workers, "--concurrency-check")
 check("hardening", "tools/test_linux_hardening.py", "--cgroup-root", workers,
       "--out", records / "hardening.json", "--chaos-rounds", "60")

@@ -43,8 +43,8 @@ def check_sources(folder, plan, changed):
 
 def verify_current_system_suites():
     """Verify retained measurements against their original checksums and thresholds."""
-    sys.path.insert(0, str(ROOT / "tools"))
-    import verify_v2_evidence as audit
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from tools import verify_v2_evidence as audit
 
     base = ROOT / SYSTEMS
     plan = json.loads((base / "preregistration_v2.json").read_bytes())
