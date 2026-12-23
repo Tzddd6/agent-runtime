@@ -1,4 +1,6 @@
-# 工具入口
+# 构建、验收与诊断工具
+
+[文件清单](verify_tree.py) · [离线验收](check_submission.sh) · [工程复判](validate_native_engineering.py) · [断点恢复](verify_wal_crash_recovery.py)
 
 初次使用从[离线复验](../docs/ACCEPTANCE.md)开始。论文数据和各批次的脚本哈希由[实验索引](../experiments/README.md)管理。
 
