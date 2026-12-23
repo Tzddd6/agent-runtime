@@ -61,7 +61,6 @@ class NewBoundaries(unittest.TestCase):
         with patch.object(bench,'BENCH_PROJECTS',('order_service',)),patch.object(AIOSKernelRuntime,'execute_request',capture_execute),patch.object(bench,'_direct_llm_call',capture_direct):
             bench.run_one_arm_round('A',1,use_stub=True)
             bench.run_one_arm_round('B',1,use_stub=True)
-        Path('captured-benchmark-prompts.json').write_text(json.dumps({'runtime':runtime_messages,'direct':direct_messages},ensure_ascii=False,indent=2),encoding='utf-8')
         self.assertEqual(len(runtime_messages),1)
         self.assertEqual(runtime_messages,direct_messages,'Control arms receive different model input')
 

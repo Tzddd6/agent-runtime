@@ -6,11 +6,18 @@ set -euo pipefail
 # upgrade revA->revB & verify -> rollback revB->revA & verify.
 
 BUNDLE_DIR="${1:?Usage: verify_offline_release_lifecycle.sh <release_bundle_dir> [work_prefix] [python_bin]}"
-PREFIX="${2:-/tmp/aios_release_lifecycle_test}"
+PREFIX="${2:-}"
 PY_BIN="${3:-python3}"
 
 BUNDLE_DIR="$(cd "$BUNDLE_DIR" && pwd)"
-rm -rf "$PREFIX"
+# Work in a fresh directory. Never remove caller-owned data on a repeated run.
+if [[ -n "$PREFIX" ]]; then
+  mkdir -m 700 -- "$PREFIX" || { echo "Choose a new work directory" >&2; exit 2; }
+  PREFIX="$(cd "$PREFIX" && pwd -P)"
+else
+  PREFIX="$(mktemp -d "${TMPDIR:-/tmp}/vieg-lifecycle.XXXXXXXX")"
+fi
+printf 'Lifecycle evidence in %s\n' "$PREFIX"
 mkdir -p "$PREFIX/releases/revA" "$PREFIX/releases/revB" "$PREFIX/data" "$PREFIX/work"
 
 OUT_JSON="$PREFIX/r64_opt_p1_release_lifecycle.json"
@@ -20,6 +27,7 @@ OUT_JSON="$PREFIX/r64_opt_p1_release_lifecycle.json"
 SHA_COUNT="$(wc -l < "$BUNDLE_DIR/RELEASE.sha256")"
 
 # 2. Enforce air-gapped install env + probe external network block in unshare -Urn when supported
+unset PYTHONOPTIMIZE
 export PIP_NO_INDEX=1
 export PIP_DISABLE_PIP_VERSION_CHECK=1
 export http_proxy="http://127.0.0.1:1"
@@ -107,6 +115,7 @@ daemon_env = {
     "PATH": f"{bin_dir}:/usr/bin:/bin",
     "LANG": "C.UTF-8",
     "AIOS_BACKEND": "rust",
+    "AIOS_PROJECT_ZIP_ALLOW_LANDLOCK_ENOSYS": os.environ.get("AIOS_PROJECT_ZIP_ALLOW_LANDLOCK_ENOSYS", "0"),
     "AIOS_ENGINEERING_PYTHON": py_bin,
     "AIOS_ENGINEERING_ROOT": str(bundle / "source"),
     "AIOS_WORKER_BIN": str(bin_dir / "aios-worker"),

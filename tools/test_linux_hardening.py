@@ -2,7 +2,7 @@
 """Stage N2 hard-isolation acceptance suite for AIOS Phase 3 (`aios-cgroup` + `aios-worker`).
 
 Runs **only** on Linux inside a delegated cgroup v2 subtree, e.g. the OpenEuler/NUC
-Stage N2 unit described in `docs/AIOS-Rust重构与NUC测试执行计划书.md` §7:
+Stage N2 unit used by tools/FINAL_CHECK_RUST.sh:
 
     systemd-run --user --wait --pipe --collect -p Delegate=yes \
         -p CPUQuota=200% -p MemoryMax=2G -p MemorySwapMax=0 -p TasksMax=320 \

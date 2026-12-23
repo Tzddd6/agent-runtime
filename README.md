@@ -1,14 +1,24 @@
-<h1 align="center">VIEG Runtime</h1>
+<h1 align="center">VIEG Runtime · proj03-NN</h1>
 
 <p align="center"><strong>面向多智能体的增量执行与故障恢复运行时</strong></p>
 
 <p align="center">
-  <a href="https://github.com/Tzddd6/agent-runtime/releases/tag/v1.0">下载 v1.0</a> ·
+  <a href="docs/PROJECT.md">技术报告与赛题对照</a> ·
   <a href="#运行一次工程修复">快速开始</a> ·
   <a href="docs/ARCHITECTURE.md">架构</a> ·
-  <a href="experiments/README.md">实验报告</a> ·
+  <a href="experiments/README.md">七组实验</a> ·
+  <a href="docs/DEVELOPMENT.md">研发记录与 AI 工具说明</a> ·
   <a href="LICENSE">MIT 许可</a>
 </p>
+
+**2026 年全国大学生计算机系统能力大赛 · 操作系统设计赛 · 中西部与华南区域赛 · 功能挑战赛道**
+
+| 赛题 | 参赛信息 |
+| --- | --- |
+| proj03 · 面向多智能体的操作系统级执行时（Agent Runtime） | 哈尔滨工业大学（深圳） · 不想变成男娘队 · `T2026181239912994` |
+| 任务 | 在国产开源操作系统上统一管理智能体的执行、动态依赖、资源、上下文与通信，隔离单体故障，并以复杂应用验证效果。 |
+| 目标平台 | openEuler 24.03 LTS · Linux x86-64 · cgroup v2 |
+| 演示视频（百度网盘） | 录制中，分享链接尚未发布。[文字演示与复判步骤](docs/native-engineering-demo.md) |
 
 **需求改了一处，哪些智能体需要重跑？** VIEG 把每个智能体的工作拆成可独立验证的任务。输入和依赖仍然有效时，运行时复用已验证的结果。发生变化的任务及其下游节点按依赖顺序重新执行。
 
@@ -35,9 +45,13 @@ VIEG 是可验证增量执行图（Verifiable Incremental Execution Graph）的�
 
 **1. 获取源码并构建**
 
+如果已从比赛 GitLab 下载或克隆，请直接进入包含 `FILES.sha256` 的仓库根目录，从第一条 Python 命令开始。先验清单再构建。下载源码后，演示的构建和执行无需访问网络。
+
 ```bash
-git clone --depth 1 https://github.com/Tzddd6/agent-runtime.git
-cd agent-runtime
+git clone --depth 1 https://github.com/Tzddd6/agent-runtime.git proj03-NN
+cd proj03-NN
+python3 -B tools/verify_tree.py --root .
+python3 -B experiments/verify.py
 export CARGO_TARGET_DIR="$PWD/rust/target"
 (cd rust && cargo build --release --offline --locked \
   -p aios-web --bin aiosd -p aios-worker --bin aios-worker --bin aios-worker-v3 \
@@ -99,14 +113,25 @@ python3 -B experiments/verify.py
 
 系统测量的两轮完整审计另加 `--include-systems`。第二轮重校验记录覆盖 1,172/2,351，原始审计未通过。
 
-运行 Rust 工作区测试和 Python 测试（需安装 pytest）。
+完整回归需使用 Linux 和独立的 Python 环境。先安装 [LangGraph 对照与 pytest 锁定依赖](baselines/langgraph/requirements.lock)，再按上文构建发布版。断网验收前可在相同架构与 Python 版本的联网机器准备 wheel，详见[复验手册](docs/ACCEPTANCE.md)。
 
 ```bash
+(cd rust && cargo build --release --offline --locked -p aios-web --example live_admission)
 (cd rust && cargo test --workspace --offline --locked)
-python3 -m pytest tests tools/live tools/nn -q
+python3 -B -m pytest -p no:cacheprovider tests tools/live tools/nn -q -rs
 ```
 
 </details>
+
+## 代码与复验导航
+
+| 入口 | 内容 |
+| --- | --- |
+| [rust/crates](rust/crates/) | 12 个 Rust 模块。服务入口、调度、工作流、存储、进程及 IPC |
+| [aios/apps](aios/apps/) · [runtime](runtime/) · [cerebrum](cerebrum/) | 工程应用、网页与协议、Python 兼容接口 |
+| [tests](tests/) · [tools](tools/README.md) | 回归测试、复核工具、实机验收和专项诊断 |
+| [experiments](experiments/) · [benchmarks_v2](benchmarks_v2/) · [baselines](baselines/langgraph/) | 七组实验、离线工作负载、两种 LangGraph 对照 |
+| [复验手册](docs/ACCEPTANCE.md) | 安装依赖、检查源码、委派回归、断点恢复与结果核对 |
 
 ## 开发指南
 
