@@ -2,18 +2,18 @@
 
 以下命令保留原采集主机的目录约定。复核正式结果请从[仓库根目录](../../experiments/README.md)运行离线审计，不需要配置采集主机。
 
-[报告](../../docs/IMPACT.md)中的调度、B4 和读者数对照分开计量。以下只在核验过的 NN 上以 `aiosqa` 运行，使用离线依赖、Python 3.12、用户级 systemd 和 cgroup v2 委派。真实模型实验另见[独立说明](../live/README.md)。
+[报告](../../docs/IMPACT.md)中的调度、B4 和读者数对照分开计量。以下命令适用于已准备好实验环境的委派账号，使用离线依赖、Python 3.12、用户级 systemd 和 cgroup v2 委派。真实模型实验另见[独立说明](../live/README.md)。
 
 ## 在干净检出上复跑
 
-从已提交且清单完整的仓库根目录执行整个 Bash 块。[candidate](reproduce.sh) 自行取得并释放 `diagnostic/probe.lock`。后续命令重新取同一把锁，竞争时退出 75。单独运行 [context_gain.sh](context_gain.sh) 时让它自行加锁，移除 `NN_CONTEXT_LOCKED=1`。
+先将 `VIEG_DATA_DIR` 设为实验工作目录的绝对路径，其中须有原实验环境配置 `env`、基准解释器和 `diagnostic/`。从已提交且清单完整的仓库根目录执行整个 Bash 块。[candidate](reproduce.sh) 自行取得并释放 `diagnostic/probe.lock`。后续命令重新取同一把锁，竞争时退出 75。单独运行 [context_gain.sh](context_gain.sh) 时让它自行加锁，移除 `NN_CONTEXT_LOCKED=1`。
 
 ```bash
 (
 set -e
-source /var/tmp/nn-bcae/env
+source "${VIEG_DATA_DIR:?请先指定实验工作目录}/env"
 set -uo pipefail
-export D=/var/tmp/nn-bcae CARGO_NET_OFFLINE=true PYTHONDONTWRITEBYTECODE=1
+export D="$VIEG_DATA_DIR" CARGO_NET_OFFLINE=true PYTHONDONTWRITEBYTECODE=1
 label="impact-$(date -u +%Y%m%dT%H%M%S)-$$"
 F="$D/frozen/$label"
 export CARGO_TARGET_DIR="$D/build/$label"

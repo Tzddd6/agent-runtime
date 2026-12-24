@@ -1,8 +1,8 @@
+// Dependencies include rusqlite, serde. See THIRD_PARTY_NOTICES.md.
 //! Harmony Harness: Multi-Objective Self-Evolution of Agent Harnesses
 //! with Fail-Closed Endure Safety Gate, Monotonic State Transitions,
 //! 7-Field Canonical Effective Policy Verification, and Server-Attested
 //! Canary Promotion (`canary_runs`).
-
 #![deny(unsafe_code)]
 
 mod canary;

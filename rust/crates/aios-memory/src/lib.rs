@@ -1,5 +1,5 @@
+// Dependencies include dashmap, parking_lot. See THIRD_PARTY_NOTICES.md.
 //! Agent memory and context injection.
-
 #![deny(unsafe_code)]
 
 mod barrier;

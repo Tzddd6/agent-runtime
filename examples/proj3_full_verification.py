@@ -1,6 +1,6 @@
 """
-End-to-End Verification Script for 2026 National OS Competition Proj3 (Requirements 4.1 - 4.7).
-Runs a complete Multi-Agent Software Engineering & Fault-Isolated Verification Scenario on AIOS Kernel.
+Proj3 Python SDK compatibility scenario using AIOSKernelRuntime with FIFO scheduling.
+For native aiosd order and ZIP verification, see tools/validate_native_engineering.py.
 """
 import json
 import os

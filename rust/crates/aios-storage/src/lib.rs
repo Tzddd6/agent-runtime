@@ -1,5 +1,5 @@
+// Dependencies include rusqlite, quick-xml, zip. See THIRD_PARTY_NOTICES.md.
 //! Persistent context, database, and file storage.
-
 #![deny(unsafe_code)]
 
 #[cfg(target_os = "linux")]

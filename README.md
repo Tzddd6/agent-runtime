@@ -128,7 +128,15 @@ AIOS_ENGINEERING_PYTHON="$(command -v python3)" AIOS_ENGINEERING_ROOT="$PWD" \
 
 ## 实验复核
 
-分步重算架构对照、补充表及运行 Rust 离线测试见下，回归环境要求见 [`experiments/README.md`](experiments/README.md)：
+| 核对内容 | 入口 |
+|---|---|
+| 文件与实验数据 | 先运行 `python3 -B tools/verify_tree.py --root .`，再运行 `python3 -B experiments/verify.py`。无需模型密钥。 |
+| 原生工程修复 | [aiosd 订单及 ZIP 复验](docs/native-engineering-demo.md)使用 `tools/validate_native_engineering.py`。`examples/` 演示 Python SDK 接口。 |
+| 报告代码 9-2 第 4、5 步 | 先读[回归环境](experiments/README.md#回归环境)，准备 Python 依赖、原生扩展、调度样例及 cgroup 委派。 |
+
+**工具链差异**　NUC 回归使用 Rust 1.100.1。该版本对 `fetch_update` 发出弃用告警，报告的 `-D warnings` 严格模式会停止编译。下方为默认告警级别的测试，不能据此认定严格模式通过。
+
+分项复核与 Rust 测试命令如下。
 
 ```bash
 d=docs/data/v4_2_arch_comparison
@@ -155,6 +163,7 @@ agent-runtime/
 ├── FILES.sha256 · README.md · REPORT.md  # 哈希清单、项目首页与实验图表索引
 ├── rust/crates/ · rust/vendor/           # 12 个 Rust 核心模块与离线依赖
 ├── aios/ · runtime/ · cerebrum/          # 修复应用、本地控制台与 Python SDK
+├── examples/                             # Python SDK 兼容示例，非 aiosd 验收入口
 ├── baselines/langgraph/ · benchmarks_v2/ # LangGraph 1.3.3 基线与离线基准
 └── experiments/ · tests/ · tools/ · docs/ # 离线复核、回归测试、审计脚本与论文数据
 ```
@@ -163,9 +172,9 @@ agent-runtime/
 
 ## 代码托管与开发记录
 
-赛事 GitLab 平台关闭公开注册后，部分队员无法使用个人账号参与仓库协作。团队主要在 GitHub 上协作开发和管理版本，再由队伍账号将阶段性成果同步至赛事指定的 GitLab 仓库。
+赛事 GitLab 平台关闭公开注册后，部分队员无法使用个人账号参与仓库协作。团队主要在 GitHub 上协作开发和管理版本，再由队伍账号将阶段性成果同步至赛事指定的 GitLab 仓库。报告图 4-1 统计 GitHub 开发仓库主线的提交记录，赛事 GitLab 保存交付版本。
 
-[GitHub 开发仓库](https://github.com/Tzddd6/agent-runtime) · [完整提交记录](https://github.com/Tzddd6/agent-runtime/commits/main/) · [正式参赛 GitLab 仓库](https://gitlab.eduxiji.net/T2026181239912994/project3328599-424673)
+[GitHub 开发仓库](https://github.com/Tzddd6/agent-runtime) · [正式参赛 GitLab 仓库](https://gitlab.eduxiji.net/T2026181239912994/project3328599-424673)
 
 ## 项目信息
 

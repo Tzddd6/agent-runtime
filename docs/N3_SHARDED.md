@@ -1,10 +1,10 @@
 # 早期分片压测记录
 
-本页保留当时的构建与验收条件。报告第 6 章结果请查阅[正式实验索引](../REPORT.md)。
+本页保留早期八进程压测客户端的构建条件和测试结果。原始附件按发布标识 `nn-n3-v2-20261214-833a45c` 存放在开发仓库。报告第 6 章的正式实验及复核入口见[实验索引](../REPORT.md)。
 
-NN 上的 [833a45c](https://github.com/Tzddd6/agent-runtime/commit/833a45ca2a232dcc317062601e59bfc5bdc59954) 采用 N3 v2 八进程客户端（`sharded-epoll-v2`），**N0–N7 通过**。160 路 GET 全部成功，P95 为 **3.115 ms**。默认客户端使用单事件循环。两种协议分别计分，跨客户端差值不代表服务端提速。
+NN 上的 `833a45c` 采用 N3 v2 八进程客户端（`sharded-epoll-v2`），**N0–N7 通过**。160 路 GET 全部成功，P95 为 **3.115 ms**。默认客户端使用单事件循环。两种协议分别计分，跨客户端差值不代表服务端提速。
 
-[N7 判定记录](https://github.com/Tzddd6/agent-runtime/releases/download/nn-n3-v2-20261214-833a45c/N7-833a45c.json) · [N3 逐请求数据](https://github.com/Tzddd6/agent-runtime/releases/download/nn-n3-v2-20261214-833a45c/N3-reads-833a45c.csv) · [N3 判定记录](https://github.com/Tzddd6/agent-runtime/releases/download/nn-n3-v2-20261214-833a45c/N3-833a45c.json) · [文件校验值](https://github.com/Tzddd6/agent-runtime/releases/download/nn-n3-v2-20261214-833a45c/SHA256SUMS)
+开发仓库的该次发布附有 N3 逐请求记录、N3 与 N7 判定记录及 `SHA256SUMS`。后文命令针对历史提交，当前交付版离线复核不依赖上述附件。
 
 ## N3 读延迟
 

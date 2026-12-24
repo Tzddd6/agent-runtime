@@ -1,5 +1,5 @@
 #![deny(unsafe_code)]
-
+// Dependencies include pyo3, flume, tokio. See THIRD_PARTY_NOTICES.md.
 mod cgroup;
 mod context_store;
 mod convert;

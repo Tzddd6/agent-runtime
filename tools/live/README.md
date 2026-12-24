@@ -24,7 +24,7 @@
 
 ## 复现
 
-在 NN 上使用 `aiosqa` 的 systemd 用户级委派。将同版 `aiosd`、`aios-model-service`、`aios-worker` 放在同一目录并核对哈希。准入实验另需 `live_admission`。
+在 Linux 实验机上使用已获 systemd 用户级委派的测试账号。将同版 `aiosd`、`aios-model-service`、`aios-worker` 放在同一目录并核对哈希。准入实验另需 `live_admission`。
 
 ```bash
 (cd rust && cargo build --release --locked --offline -p aios-web --example live_admission)

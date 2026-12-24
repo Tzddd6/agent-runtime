@@ -22,6 +22,19 @@ python3 -B experiments/verify.py
 
 [论文与图表索引](../REPORT.md) · [完整测试和构建](../README.md#复核与测试)
 
+## 分项重算的范围
+
+推荐先运行 `python3 -B experiments/verify.py`。它先比对预注册脚本摘要，只放行已知差异（系统测量 1 项、应用批量 3 项），再调用分项工具。以下单跑命令仅核对归档数据，不核对未随仓分发的实验机二进制，也不执行统一入口的脚本差异检查。
+
+~~~bash
+d=docs/data/v2_formal
+python3 -B tools/verify_v2_evidence.py --root "$d/host2_repro" --prereg "$d/preregistration_v2.json" --host2-only --skip-binary-files --skip-script-hash-check
+d=docs/data/v3_formal
+python3 -B tools/verify_v3_evidence.py --root "$d" --prereg "$d/preregistration_v3_7.json" --skip-binary-files --skip-script-hash-check
+~~~
+
+第一条仅覆盖第二主机。查看全量历史门槛用 `python3 -B experiments/verify.py --include-systems`，预期会报告上述重校验覆盖不足。
+
 ## 分步复核与测试
 
 报告代码 9-2 在 Rust 测试时将告警作为错误。严格复现使用 `(cd rust && RUSTFLAGS="-D warnings" cargo test --workspace --frozen)`。下方默认回归与严格复现分开记录。
@@ -33,18 +46,30 @@ python3 -B tools/verify_v4_2_arch.py --run-dir docs/data/v4_2_arch_comparison/nn
 python3 -B tools/check_results.py
 ~~~
 
-准备好 [Python 依赖](../baselines/langgraph/requirements.lock)后，在独立构建副本中执行。先阅读下方的原生扩展与 cgroup 要求。
+## 回归环境
+
+以下对应代码 9-2 第 4、5 步。先核验清单，再在 Linux x86-64 的独立构建副本根目录操作。推荐 openEuler 24.03 LTS，准备 C 编译器、Rust、Python 3.11 以上及对应开发头文件。下列命令使用 Bash 和独立虚拟环境。安装 Python 依赖需要软件源；离线机器须预先准备匹配平台和解释器的 wheel 目录，并将 pip 参数换为 `--no-index --find-links "$WHEEL_DIR" -r baselines/langgraph/requirements.lock`。只复算归档数据可跳过本节。
 
 ~~~bash
+VIEG_VENV="$(mktemp -d)/venv"
+python3 -m venv "$VIEG_VENV"
+source "$VIEG_VENV/bin/activate"
+python3 -m pip install -r baselines/langgraph/requirements.lock
 export CARGO_TARGET_DIR="$PWD/rust/target"
+export PYO3_PYTHON="$(command -v python3)"
 (cd rust && cargo test --workspace --offline --locked)
 (cd rust && cargo build --release --workspace --offline --locked)
 (cd rust && cargo build --release --offline --locked -p aios-web --example live_admission)
-# 在当前虚拟环境中安装下述原生扩展后再运行 Python 回归
-python3 -B -m pytest tests tools/live tools/nn -p no:cacheprovider -q -rs
+site_dir="$(python3 -c 'import sysconfig; print(sysconfig.get_path("platlib"))')"
+install -m 755 "$CARGO_TARGET_DIR/release/lib_aios_native.so" "$site_dir/_aios_native.so"
+python3 -B -c 'import _aios_native, langgraph, openai, pytest'
 ~~~
 
-## 回归环境
+工作区构建包含 `aios-py`。确认上面的导入成功，并将 `AIOS_TEST_CGROUP_ROOT` 设为测试账号可用的专用委派子树，再在同一个终端运行：
+
+~~~bash
+: "${AIOS_TEST_CGROUP_ROOT:?请先设置 cgroup v2 委派子树}" && python3 -B -m pytest tests tools/live tools/nn -p no:cacheprovider -q -rs
+~~~
 
 - Rust 1.100.1 会对调度器中的 `fetch_update` 给出弃用告警。报告代码 9-2 将所有告警视为错误，在该工具链上会停止编译。首页列出的是默认告警级别的回归命令，两种结果应分开记录。
 - Python 测试前把同一构建生成的 `rust/target/release/lib_aios_native.so` 以 `_aios_native.so` 为名放入专用虚拟环境的 site-packages。Linux 资源限制测试需要通过 `AIOS_TEST_CGROUP_ROOT` 指定已委派的 cgroup v2 子树。仅在确认内核不支持 Landlock 时，按[执行边界](../docs/NN_ARCHITECTURE.md#执行边界)配置兼容路径。

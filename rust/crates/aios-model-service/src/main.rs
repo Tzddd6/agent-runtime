@@ -1,5 +1,5 @@
+// Crate dependencies include reqwest, tokio, zeroize. See THIRD_PARTY_NOTICES.md.
 //! Standalone RAM-only key-holding model service binary.
-
 #![deny(unsafe_code)]
 
 fn main() {

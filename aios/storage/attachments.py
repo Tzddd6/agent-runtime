@@ -11,7 +11,7 @@ import tempfile
 import time
 from typing import Any, Dict, List, Tuple
 import uuid
-
+# Optional image processing: Pillow. See THIRD_PARTY_NOTICES.md.
 from aios.backend import native_extension
 
 from aios.storage.chat_store import identity

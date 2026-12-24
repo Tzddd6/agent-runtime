@@ -1,5 +1,5 @@
+// Dependencies include rustls, tokio, tracing. See THIRD_PARTY_NOTICES.md.
 //! Isolated tool execution, resident worker supervision and process service.
-//!
 //! Module map (one owner per module during Phase 3):
 //!
 //! * [`tools`] — native tool implementations (`math.calculate`, `text.stats`,

@@ -1,5 +1,5 @@
+// Dependencies include serde, sha2, tokio. See THIRD_PARTY_NOTICES.md.
 //! Workflow scheduling, DAG orchestration, WAL checkpoint recovery, and agent tool loop planning.
-
 #![deny(unsafe_code)]
 
 pub mod aeo;

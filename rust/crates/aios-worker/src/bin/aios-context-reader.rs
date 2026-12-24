@@ -2,7 +2,7 @@
 //! Both transports use exactly the normal worker's credential, digest,
 //! sealing, receipt and release protocol. The default worker is unchanged.
 #![deny(unsafe_code)]
-
+// Crate dependencies include rustls, tokio, tracing. See THIRD_PARTY_NOTICES.md.
 use std::io;
 
 #[cfg(target_os = "linux")]

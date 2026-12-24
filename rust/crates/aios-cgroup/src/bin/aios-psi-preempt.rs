@@ -1,5 +1,5 @@
 #![deny(unsafe_code)]
-
+// Crate dependencies include arc-swap, serde, sha2. See THIRD_PARTY_NOTICES.md.
 #[cfg(target_os = "linux")]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use aios_cgroup::{CgroupQosPair, PsiTriggerWatcher};

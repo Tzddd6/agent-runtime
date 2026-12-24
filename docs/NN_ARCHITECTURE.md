@@ -13,16 +13,16 @@
 
 ## 租户与预算
 
-[主导资源公平调度器（DRF）](../rust/crates/aios-scheduler/src/drf.rs)按 `agent_name` 建立进程内智能体控制块（ACB），记录并发、CPU、内存、进程数和模型预算。工程 DAG 和 [SDK 模型调用](../rust/crates/aios-web/src/bin/aiosd/sdk.rs)各用一个控制器。
+[DRF 调度器](../rust/crates/aios-scheduler/src/drf.rs)在进程内维护智能体控制块（ACB）。[SDK 的 `/query`](../rust/crates/aios-web/src/bin/aiosd/sdk.rs) 也调用 `scoped_agent_key`：非默认租户使用 `tenant_id::agent_name`，默认租户保留原名。租户标签标识资源归属，本身不提供身份认证。
 
-[cgroup v2](../rust/crates/aios-cgroup/src/linux/cgroup_v2.rs) 按传入名称的哈希建组，每次执行另建子组。工程判题名称含槽号，实际路径未写回 ACB 的 `cgroup_slices`。租户标签不提供身份认证。ACB 和 cgroup 的键均缺少租户 ID，跨租户同名智能体可能共用账本或资源组。
+[Linux 资源组](../rust/crates/aios-cgroup/src/linux/cgroup_v2.rs)按调用路径建组。传入租户时，执行实例位于 `tenant_<hash>/agent_<hash>/<attempt>`；未传租户的兼容路径直接在委派根下建智能体组。不能从智能体名称推断实际资源组，核查时以执行回执中的 `cgroup_path` 为准。
 
-SDK 在调用前预扣次数和 token，收到有效用量后只校正 token。账本随进程重建。分别统计队满返回的 429 和受理后因预算不足而失败的订单。
+[`/api/v2/tenants/budget`](../rust/crates/aios-web/src/bin/aiosd/vieg_api.rs) 将调用、Token 和资源上限写入 `tenant_budgets.sqlite3`，服务重启时从同一数据目录加载配置。SDK 在调用前预扣次数和 Token，收到有效用量后校正 Token。恢复配额配置不代表恢复全部在途状态和累计用量。队满返回的 429 与受理后的预算不足应分别统计。
 
 - **默认配置**　每智能体 100 次、200,000 token。订单基准固定用 `order_service_patcher_agent`，准备单用 1 次，按每单调用 1 次计算，最多再处理 99 单。
 - **[单租户容量实验](../rust/crates/aios-web/src/bin/aiosd/order_budget.rs)**　`AIOS_NN_ORDER_MAX_CALLS=121` 将该身份的调用上限改为 121 次，仅限 `default` 租户。准备后剩 120 次，token 上限不变。
 
-[工作包准入和实验性订单排序](JOINT.md)默认关闭。包级预约与 SDK 的实际调用授权分别记账。
+[工作流批量准入](JOINT.md)默认选择 `joint2`。工程订单队列需单独设置 `AIOS_NN_DISPATCH=joint2` 才启用对应排序。包级预约与 SDK 的实际调用授权分别记账。
 
 ## 执行边界
 
@@ -36,12 +36,15 @@ SDK 在调用前预扣次数和 token，收到有效用量后只校正 token。�
 ## 重启与恢复
 
 - **工程服务**　启动时先检查委派根，发现未知组就停止清理。对识别出的遗留组执行 `cgroup.kill`，等组空后删除。队列从持久化记录重建。显式恢复按工程阶段对账，已发起但结果未知的在线补丁调用禁止自动重放。
-- **工作流与孤儿进程自治接管**　引擎将租约（含 `worker_pid`、`cgroup_path` 与 `lease_result_path`）写入 WAL。`subprocess` 节点默认在退出前原子写入 `<checkpoint_dir>/lease_results/<lease_id>.result.json`（`pdeathsig=false`），重连期间 `reconcile_live`（`resume=true` 时默认开启）通过 `pidfd_open`（含 cgroup v2 与可验证 cmdline 标记的 `process_group://` 模式）`AttachRunning` 等待存活孤儿进程正常退出后，直接校验并接纳结果产物且原子提交受管 `SideEffectLedger` 到 `Succeeded`，无需重放或人工干预。`RequireManual` 严格保留给未写出有效回执的不确定崩溃场景。
+- **工作流接管**　[恢复器](../rust/crates/aios-workflow/src/reconciler.rs)依据租约检查进程。委派模式核对 `cgroup.events`、`cgroup.procs` 与进程存活状态，再通过 pidfd 等待并核验结果。`process_group://` 兼容模式检查 PID、命令行和租约标记，未比对启动时间，不能提供同等的身份保证。归属不明时转人工确认。
+- **缓存统计**　[执行缓存](../rust/crates/aios-storage/src/vec_store.rs)先更新进程内计数，再写 SQLite。写入或提交失败时，内存统计可能暂时偏高。重启后从 `vec_meta` 加载已提交的计数。
 - **受管副作用边界（Managed At-Most-Once）**　[side_effect_ledger.rs](../rust/crates/aios-storage/src/side_effect_ledger.rs) 仅对已登记 `side_effect_key` 的受管外部动作（如 ZIP 交付物发布）通过 `Prepare → Committed / Uncertain` 保证至多一次，未登记的第三方网络/状态调用超出账本覆盖范围，遇到不确定状态 fail-closed 进入 `RequireManual`。
 
 [F5](../benchmarks_v2/fault_matrix.py) 在首个节点追加文件并提交结果后终止 Python 工作流协调进程，核对 8 个可重放摘要分支和文件写入次数。[守护进程探针](../benchmarks_v2/verify_daemon_recovery.py)在第二次回环调用期间终止 `aiosd`，记录重启后的恢复响应。两项测试均未验证跨重启预算或任意外部操作去重。
 
 ## 资源压力与共享上下文
+
+**存储域与复用范围**　[显式上下文写入](../rust/crates/aios-web/src/bin/aiosd/vieg_api.rs)传递租户和代次。工作流内部的 `ViegContextHook::put` 则使用默认存储域（`default`、代次 0），并传入授权读者列表。对自动写入的产物不能假定有相同的租户隔离。执行缓存另行检查租户、最低有效代次、契约和输出摘要等条件。
 
 **压力反馈**　获得委派后，服务尝试监听 Linux 资源压力（PSI）事件。`AIOS_PSI_TRIGGER=0` 可禁用监听。冻结控制器只短时冻结后台权重组，等待内核确认，超时撤销。触发、确认和恢复分别计数。B2 使用独立进程池与控制器。两核在 200 ms 内最多提供 400 CPU·ms，同批 16 件平均每件 25 CPU·ms。
 

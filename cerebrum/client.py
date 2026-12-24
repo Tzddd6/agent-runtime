@@ -1,7 +1,7 @@
 import json
 import urllib.request
 from typing import Any, Callable, Dict, Optional, Union
-
+# SDK design reference: Cerebrum. See THIRD_PARTY_NOTICES.md.
 from cerebrum.utils.communication import Query
 from cerebrum.llm.apis import LLMQuery, LLMResponse
 from cerebrum.memory.apis import MemoryQuery, MemoryResponse

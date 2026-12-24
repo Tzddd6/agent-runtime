@@ -1,5 +1,5 @@
+// Dependencies include reqwest, tokio, zeroize. See THIRD_PARTY_NOTICES.md.
 //! Model service process and client.
-
 #![deny(unsafe_code)]
 
 #[cfg(feature = "client")]

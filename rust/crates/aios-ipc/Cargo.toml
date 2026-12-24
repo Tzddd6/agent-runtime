@@ -1,4 +1,5 @@
 [package]
+description = "Inter-agent messaging and mailbox management"
 name = "aios-ipc"
 version.workspace = true
 edition.workspace = true

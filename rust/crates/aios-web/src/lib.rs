@@ -1,5 +1,5 @@
+// Dependencies include axum, tokio, tower. See THIRD_PARTY_NOTICES.md.
 //! Loopback HTTP transport shared by the Python Facade and the standalone daemon.
-
 #![deny(unsafe_code)]
 
 mod assets;

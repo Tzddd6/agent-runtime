@@ -1,5 +1,5 @@
+// Dependencies include serde, sha2. See THIRD_PARTY_NOTICES.md.
 //! Shared content addressing and JSON wire representation for context payloads.
-
 #![deny(unsafe_code)]
 
 pub mod contracts;

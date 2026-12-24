@@ -1,4 +1,5 @@
 [package]
+description = "Local HTTP service and engineering workflow API"
 name = "aios-web"
 version.workspace = true
 edition.workspace = true

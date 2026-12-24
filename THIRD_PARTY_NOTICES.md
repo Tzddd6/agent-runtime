@@ -1,110 +1,37 @@
 # 开源与第三方来源说明
 
-2026-11-24，项目负责人在本会话明确选择MIT。根LICENSE适用于团队有权许可的自研代码和新增修改，不替换第三方许可、不对未知来源重新授权。历史冻结ZIP保持原样；此声明不声称历史每个归档文件已经完成来源核对。
+《VIEG Runtime 设计开发报告》表 8-2 列出了自研、对照与参考范围。仓库根目录的 [MIT 许可证](LICENSE) 适用于团队有权许可的代码。第三方软件保留各自的版权、许可及附加条款。
 
-| 来源 | 使用性质/范围 | 许可与处理 |
+## 随仓库提供的第三方文件
+
+| 内容 | 在项目中的用途 | 版本、来源及许可 |
 |---|---|---|
-| agiresearch/AIOS，参考快照292d98f78c835499df18cdb6de6325bba1895862 | 分层内核、四类请求、SDK与管理器的架构参考；模块名相似不能直接证明代码来源 | 本地快照LICENSE仅2字节，无法从该文件确认明确许可；不把“公开GitHub仓库”当成任意复制授权。若实际借用具体源码，需队伍逐文件核对授权和归属 |
-| Cerebrum、LSFS、A-Mem、LiteCUA论文 | 思路参考与本项目受限实现 | 论文引用不是对源码的许可；不宣称完整复现或官方兼容 |
-| KaTeX 0.19.1 | runtime/static/vendor/katex下JS/CSS/字体 | 保留目录内MIT LICENSE及原版权说明；根MIT不覆盖其归属 |
-| Python、PyMuPDF、Pillow、Poppler/pdftotext | 运行环境或可选文档解析依赖，未把其包文件纳入自研源码 | 各自适用原许可证；部署/再分发前核对所用版本许可，不能由根MIT概括 |
-| dsh-guizang-design | 界面风格参考 | 参考入口https://github.com/op7418/dsh-guizang-design；若实际复制素材/代码，需记录具体文件和许可 |
-| BFCL、HumanEval、MBPP、AgentBench、tau2-bench | 任务/评测参考，当前代码含适配与实验 | 基准源码/数据各有原许可；自写适配不等于官方结果，不重新许可上游数据 |
+| [Rust 依赖源码](rust/vendor/) | 供 12 个工作区模块离线构建、测试和运行基准 | [Cargo.lock](rust/Cargo.lock) 锁定 258 个第三方包。下表列出各版本、许可选择和[随附原文](rust/licenses/)。 |
+| [KaTeX 0.19.1](runtime/static/vendor/katex/) | 本地控制台的公式渲染脚本、样式及配套字体 | [发行包清单](runtime/static/vendor/katex/manifest.json) · [上游 MIT 声明](runtime/static/vendor/katex/LICENSE)，Khan Academy and other contributors。 |
 
-来源审核责任：团队应逐模块确认设计参考、局部借用或第三方直接分发，补齐实际作者和文件映射。本文件不虚构授权审查完成记录。核心模块头保留原docstring，并链接到本说明；vendor不做批量重写。
+KaTeX 发行清单记录上游字节摘要。仓库内 `LICENSE` 和 `katex.min.css` 使用 CRLF，转换为 LF 后与上游摘要相同。核对仓库原始字节请使用 [FILES.sha256](FILES.sha256)。
 
-## Rust 原生扩展的依赖
+## 对照框架和外部工具
 
-`rust/Cargo.lock` 记录以下 crate 的确切版本及源码包校验和。工作区的 MIT 许可仅适用于项目自研代码。
-
-| Crate | 用途 | 上游许可（SPDX） |
+| 项目 | 调用位置与用途 | 许可边界 |
 |---|---|---|
-| pyo3、pyo3-ffi、pyo3-build-config、pyo3-macros、pyo3-macros-backend | CPython 稳定 ABI 绑定、平台配置与扩展模块宏 | MIT OR Apache-2.0 |
-| libc、once_cell、heck、proc-macro2、quote、syn | 系统类型、一次性初始化与编译期宏展开 | MIT OR Apache-2.0 |
-| portable-atomic | 目标平台的原子操作支持 | Apache-2.0 OR MIT |
-| target-lexicon | 构建时识别目标平台 | Apache-2.0 WITH LLVM-exception |
-| unicode-ident | 宏解析使用的 Unicode 标识符属性表 | (MIT OR Apache-2.0) AND Unicode-3.0 |
+| [LangGraph](https://github.com/langchain-ai/langgraph) | [对照程序](baselines/langgraph/) 调用 StateGraph 和 SQLite 检查点接口，分别测试基础方案与加固方案 | `langgraph==1.3.3`，框架采用 [MIT](https://github.com/langchain-ai/langgraph/blob/main/LICENSE)。仓库提供对照实现与[环境锁文件](baselines/langgraph/requirements.lock)，其余安装包各自适用上游许可。 |
+| Python、Pillow、PyMuPDF、Poppler | [图像处理](aios/storage/attachments.py) 使用 Pillow；[文档解析](aios/storage/document_parser.py) 可调用 pdftotext 或 PyMuPDF，Rust 解析器通过外部进程调用 pdftotext | 由运行环境提供。部署及再分发须按实际安装版本核对许可，尤其是 [PyMuPDF](https://pymupdf.readthedocs.io/en/latest/about.html#license) 与 [Poppler](https://poppler.freedesktop.org/)。 |
+| PyO3、maturin | [Python 扩展](rust/crates/aios-py/) 使用 PyO3；Python 构建工具 maturin 的版本约束见 [pyproject.toml](rust/pyproject.toml) | [maturin](https://github.com/PyO3/maturin) 采用 MIT OR Apache-2.0，PyO3 见下表。 |
+
+## 设计与评测参考
+
+- [agiresearch/AIOS 固定快照](https://github.com/agiresearch/AIOS/tree/292d98f78c835499df18cdb6de6325bba1895862) 用于参考分层架构、请求分类、SDK 与管理器的职责划分，相关入口为 [aios](aios/) 和 [cerebrum](cerebrum/)。该快照的 [LICENSE](https://github.com/agiresearch/AIOS/blob/292d98f78c835499df18cdb6de6325bba1895862/LICENSE) 无有效授权文本，本项目不据此主张上游源码的复制或再许可权。
+- Cerebrum、LSFS、A-Mem 和 LiteCUA 为接口、存储、记忆及交互设计参考。[dsh-guizang-design](https://github.com/op7418/dsh-guizang-design) 为控制台视觉风格参考。
+- BFCL、HumanEval、MBPP、AgentBench、tau2-bench 为任务设计与评测参考。仓库中的适配程序与项目实测结果不代表这些基准的官方成绩；外部题目、数据和评测程序保留各自的许可。
+
+## Rust 许可明细
+
+各模块的直接依赖见 `rust/crates/<模块>/Cargo.toml`。下表以 [机器可读清单](rust/license_inventory.json) 的第三方条目为准，包含传递依赖和平台相关依赖。表中“本项目选择”记录可选许可分支；需要同时遵守的条款及例外按各包原文执行。
 
 `unicode-ident 1.0.27` 采用 MIT 分支，Unicode 标识符属性表同时适用 Unicode-3.0。两份上游版权及许可声明均随仓库提供。[MIT 许可原文](rust/licenses/unicode-ident-1.0.27/LICENSE-MIT) · [Unicode 许可原文](rust/licenses/unicode-ident-1.0.27/LICENSE-UNICODE)
 
 `target-lexicon 0.13.6` 的上游 Apache 许可附有 LLVM 例外。[target-lexicon 许可原文](https://docs.rs/crate/target-lexicon/0.13.6/source/LICENSE)
-
-Python 构建工具 maturin 按 MIT OR Apache-2.0 授权。其版本约束见 `rust/pyproject.toml`。[maturin 上游](https://github.com/PyO3/maturin)
-
-## Phase 1 锁定的 Rust 依赖
-
-下表来自 Cargo.lock 与 cargo metadata，含各平台及属性测试依赖。对于含多个可选许可的 crate，采用 MIT 或 Apache-2.0 分支。两个纯 Zlib 依赖按上游条款分发。
-
-| 上游许可表达式 | 锁定的 crate |
-|---|---|
-| `(MIT OR Apache-2.0) AND Unicode-3.0` | `unicode-ident 1.0.27` |
-| `0BSD OR MIT OR Apache-2.0` | `adler2 2.0.1` |
-| `Apache-2.0 OR MIT` | `autocfg 1.5.1`, `equivalent 1.0.3`, `fastrand 2.5.0`, `indexmap 2.14.2`, `pin-project-lite 0.2.18`, `portable-atomic 1.15.0`, `uuid 1.29.3` |
-| `Apache-2.0 WITH LLVM-exception` | `target-lexicon 0.13.6` |
-| `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | `linux-raw-sys 0.12.1`, `rustix 1.1.6` |
-| `BSD-3-Clause OR Apache-2.0` | `moxcms 0.8.1`, `pxfm 0.1.30` |
-| `MIT` | `bytes 1.12.2`, `dashmap 6.2.1`, `generic-array 0.14.7`, `libsqlite3-sys 0.35.0`, `quick-xml 0.38.4`, `redox_syscall 0.5.18`, `rusqlite 0.37.0`, `simd-adler32 0.3.10` |
-| `MIT` | `slab 0.4.12`, `zip 4.6.1`, `zmij 1.0.23` |
-| `MIT OR Apache-2.0` | `arbitrary 1.5.0`, `bitflags 2.13.2`, `block-buffer 0.10.4`, `bumpalo 3.20.4`, `cc 1.12.0`, `cfg-if 1.0.5`, `chacha20 0.10.2`, `cpufeatures 0.2.17` |
-| `MIT OR Apache-2.0` | `cpufeatures 0.3.1`, `crc32fast 1.5.6`, `crossbeam-utils 0.8.23`, `crypto-common 0.1.7`, `derive_arbitrary 1.5.0`, `digest 0.10.7`, `errno 0.3.15`, `fdeflate 0.3.7` |
-| `MIT OR Apache-2.0` | `find-msvc-tools 0.1.16`, `flate2 1.1.11`, `futures-core 0.3.34`, `futures-task 0.3.34`, `futures-util 0.3.34`, `getrandom 0.4.3`, `hashbrown 0.14.5`, `hashbrown 0.15.5` |
-| `MIT OR Apache-2.0` | `hashbrown 0.17.2`, `hashlink 0.10.0`, `heck 0.5.0`, `image 0.25.10`, `image-webp 0.2.5`, `itoa 1.0.19`, `js-sys 0.3.107`, `libc 0.2.191` |
-| `MIT OR Apache-2.0` | `lock_api 0.4.14`, `num-traits 0.2.19`, `once_cell 1.21.4`, `parking_lot_core 0.9.12`, `pkg-config 0.3.34`, `png 0.18.1`, `proc-macro2 1.0.107`, `proptest 1.12.0` |
-| `MIT OR Apache-2.0` | `pyo3 0.29.3`, `pyo3-build-config 0.29.3`, `pyo3-ffi 0.29.3`, `pyo3-macros 0.29.3`, `pyo3-macros-backend 0.29.3`, `quote 1.0.47`, `rand 0.10.4`, `rand_core 0.10.1` |
-| `MIT OR Apache-2.0` | `rand_xorshift 0.5.0`, `regex 1.13.2`, `regex-automata 0.4.19`, `regex-syntax 0.8.12`, `rustversion 1.0.23`, `scopeguard 1.2.0`, `serde 1.0.229`, `serde_core 1.0.229` |
-| `MIT OR Apache-2.0` | `serde_derive 1.0.229`, `serde_json 1.0.154`, `sha2 0.10.9`, `shlex 2.0.1`, `smallvec 1.16.6`, `syn 2.0.119`, `syn 3.0.10`, `tempfile 3.27.0` |
-| `MIT OR Apache-2.0` | `typenum 1.20.1`, `unarray 0.1.4`, `wasm-bindgen 0.2.130`, `wasm-bindgen-macro 0.2.130`, `wasm-bindgen-macro-support 0.2.130`, `wasm-bindgen-shared 0.2.130`, `windows-link 0.2.1`, `windows-sys 0.61.2` |
-| `MIT OR Apache-2.0 OR LGPL-2.1-or-later` | `r-efi 6.0.0` |
-| `MIT OR Apache-2.0 OR Zlib` | `zune-core 0.5.4`, `zune-jpeg 0.5.15` |
-| `MIT OR Zlib OR Apache-2.0` | `miniz_oxide 0.8.9`, `miniz_oxide 0.9.1` |
-| `MIT/Apache-2.0` | `core_detect 1.0.0`, `fallible-iterator 0.3.0`, `fallible-streaming-iterator 0.1.9`, `quick-error 2.0.1`, `vcpkg 0.2.15`, `version_check 0.9.5` |
-| `Unlicense OR MIT` | `aho-corasick 1.1.5`, `byteorder-lite 0.1.0`, `memchr 2.8.3` |
-| `Zlib` | `foldhash 0.1.5`, `zlib-rs 0.6.9` |
-| `Zlib OR Apache-2.0 OR MIT` | `bytemuck 1.25.2` |
-
-Zlib 许可原文见 [foldhash 0.1.5](rust/licenses/foldhash-0.1.5/LICENSE) 和 [zlib-rs 0.6.9](rust/licenses/zlib-rs-0.6.9/LICENSE)。`libsqlite3-sys` 承载的 SQLite 数据库引擎源码由上游贡献给公有领域。[SQLite 上游版权声明](https://www.sqlite.org/copyright.html)
-
-## Phase 2 调度器、工作流与 Criterion 的新增依赖
-
-合并锁文件含 149 个 crates.io 软件包。相较 Phase 1 的 114 个包，新增下表的 35 个版本，原有版本及校验和均一致。表中的路径相对于对应版本的 crate 根目录。“常规或构建”包含目标平台可选的依赖关系，“开发或基准”表示仅通过工作区测试或微基准到达。许可表达式照录上游 Cargo 清单，发布时采用“选用许可”列所列分支。各包所选分支的版权声明及许可原文可离线查阅。[Phase 2 第三方许可原文](rust/licenses/phase2-dependencies.txt)
-
-| 软件包与版本 | 依赖类别 | 上游许可表达式 | 选用许可 | 上游文件 |
-|---|---|---|---|---|
-| `anes 0.1.6` | 开发或基准 | `MIT OR Apache-2.0` | MIT | [上游 LICENSE-MIT](https://raw.githubusercontent.com/zrzka/anes-rs/378ac7461ecac29fde9e10df7b08359d1315a9ad/LICENSE-MIT)、`README.md` |
-| `anstyle 1.0.14` | 开发或基准 | `MIT OR Apache-2.0` | MIT | `LICENSE-MIT` |
-| `cast 0.3.0` | 开发或基准 | `MIT OR Apache-2.0` | MIT | `LICENSE-MIT` |
-| `ciborium 0.2.2` | 开发或基准 | `Apache-2.0` | Apache-2.0 | `LICENSE` |
-| `ciborium-io 0.2.2` | 开发或基准 | `Apache-2.0` | Apache-2.0 | `LICENSE` |
-| `ciborium-ll 0.2.2` | 开发或基准 | `Apache-2.0` | Apache-2.0 | `LICENSE` |
-| `clap 4.6.10` | 开发或基准 | `MIT OR Apache-2.0` | MIT | `LICENSE-MIT` |
-| `clap_builder 4.6.10` | 开发或基准 | `MIT OR Apache-2.0` | MIT | `LICENSE-MIT` |
-| `clap_lex 1.1.2` | 开发或基准 | `MIT OR Apache-2.0` | MIT | `LICENSE-MIT` |
-| `criterion 0.5.1` | 开发或基准 | `Apache-2.0 OR MIT` | MIT | `LICENSE-MIT` |
-| `criterion-plot 0.5.0` | 开发或基准 | `MIT/Apache-2.0` | MIT | `LICENSE-MIT` |
-| `crunchy 0.2.4` | 开发或基准 | `MIT` | MIT | `LICENSE` |
-| `either 1.19.0` | 开发或基准 | `MIT OR Apache-2.0` | MIT | `LICENSE-MIT` |
-| `flume 0.11.1` | 常规或构建 | `Apache-2.0/MIT` | MIT | `LICENSE-MIT` |
-| `futures-sink 0.3.34` | 常规或构建 | `MIT OR Apache-2.0` | MIT | `LICENSE-MIT` |
-| `getrandom 0.2.17` | 常规或构建 | `MIT OR Apache-2.0` | MIT | `LICENSE-MIT` |
-| `half 2.7.1` | 开发或基准 | `MIT OR Apache-2.0` | MIT | `LICENSE-MIT` |
-| `hermit-abi 0.5.3` | 开发或基准 | `MIT OR Apache-2.0` | MIT | `LICENSE-MIT` |
-| `is-terminal 0.4.17` | 开发或基准 | `MIT` | MIT | `LICENSE-MIT`, `LICENSE-MIT-atty` |
-| `itertools 0.10.5` | 开发或基准 | `MIT/Apache-2.0` | MIT | `LICENSE-MIT` |
-| `nanorand 0.7.0` | 常规或构建 | `Zlib` | Zlib | `LICENSE.md` |
-| `oorandom 11.1.5` | 开发或基准 | `MIT` | MIT | `LICENSE-MIT` |
-| `parking_lot 0.12.5` | 常规或构建 | `MIT OR Apache-2.0` | MIT | `LICENSE-MIT` |
-| `same-file 1.0.6` | 开发或基准 | `Unlicense/MIT` | MIT | `LICENSE-MIT`, `COPYING` |
-| `spin 0.9.9` | 常规或构建 | `MIT` | MIT | `LICENSE` |
-| `thiserror 2.0.21` | 常规或构建 | `MIT OR Apache-2.0` | MIT | `LICENSE-MIT` |
-| `thiserror-impl 2.0.21` | 常规或构建 | `MIT OR Apache-2.0` | MIT | `LICENSE-MIT` |
-| `tinytemplate 1.2.1` | 开发或基准 | `Apache-2.0 OR MIT` | MIT | `LICENSE-MIT` |
-| `tokio 1.54.1` | 常规或构建 | `MIT` | MIT | `LICENSE` |
-| `tokio-macros 2.7.2` | 常规或构建 | `MIT` | MIT | `LICENSE` |
-| `walkdir 2.5.1` | 开发或基准 | `Unlicense/MIT` | MIT | `LICENSE-MIT`, `COPYING` |
-| `wasi 0.11.1+wasi-snapshot-preview1` | 常规或构建 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | MIT | `LICENSE-MIT` |
-| `winapi-util 0.1.11` | 开发或基准 | `Unlicense OR MIT` | MIT | `LICENSE-MIT`, `COPYING` |
-| `zerocopy 0.8.66` | 开发或基准 | `BSD-2-Clause OR Apache-2.0 OR MIT` | MIT | `LICENSE-MIT` |
-| `zerocopy-derive 0.8.66` | 开发或基准 | `BSD-2-Clause OR Apache-2.0 OR MIT` | MIT | `LICENSE-MIT` |
 
 `anes 0.1.6` 的发布包通过 README 指向许可文件。归档中的 MIT 原文来自该包记录的上游提交 `378ac7461ecac29fde9e10df7b08359d1315a9ad`，并附有 README 的贡献者版权说明。`is-terminal 0.4.17` 同时保留 atty 的 MIT 声明。
 

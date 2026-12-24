@@ -1,5 +1,5 @@
+// Dependencies include arc-swap, serde, sha2. See THIRD_PARTY_NOTICES.md.
 //! Operating system resource isolation and telemetry for AIOS.
-//!
 //! One unified two-level hierarchy is owned by this crate:
 //!
 //! * level 1 - `agent_<sha256(agent)[:24]>` (one per agent),

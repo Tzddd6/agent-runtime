@@ -1,3 +1,4 @@
+// Crate dependencies include rustls, tokio, tracing. See THIRD_PARTY_NOTICES.md.
 //! `aios-worker` command line entry point. OWNER: worker-tools
 //!
 //! Modes:
@@ -11,7 +12,6 @@
 //! The parser is hand written on purpose: the binary must stay tiny and the
 //! one-shot path must not pull in a CLI framework. In `--stdio` mode nothing
 //! except protocol frames may ever reach stdout; all diagnostics go to stderr.
-
 use std::path::PathBuf;
 use std::process::ExitCode;
 

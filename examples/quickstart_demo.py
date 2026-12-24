@@ -1,4 +1,4 @@
-import json
+import json  # Python SDK example. For aiosd verification see tools/validate_native_engineering.py.
 import os
 import sys
 import tempfile

@@ -1,5 +1,5 @@
+// Dependencies include bytes, dashmap, tokio. See THIRD_PARTY_NOTICES.md.
 //! Inter-agent messages and mailbox management.
-
 #![deny(unsafe_code)]
 
 #[cfg(target_os = "linux")]

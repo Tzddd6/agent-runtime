@@ -8,7 +8,7 @@ import sys
 from typing import Any, Dict, Tuple
 import xml.etree.ElementTree as ET
 import zipfile
-
+# External PDF tools: Poppler (pdftotext) or PyMuPDF. See THIRD_PARTY_NOTICES.md.
 if __name__ != "__main__":
     from aios.backend import native_extension
 

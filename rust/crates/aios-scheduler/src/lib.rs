@@ -1,5 +1,5 @@
+// Dependencies include flume, parking_lot, tokio. See THIRD_PARTY_NOTICES.md.
 //! Syscall scheduling and resource admission.
-
 #![deny(unsafe_code)]
 
 pub mod adaptive;

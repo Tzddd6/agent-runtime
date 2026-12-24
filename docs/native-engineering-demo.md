@@ -9,7 +9,7 @@
 1. 在[控制台](http://127.0.0.1:18892/console/)提交 `order_service`。查看原工程的失败断言，以及诊断和测试文件摘要核查两个分支。
 2. 补丁修改价格、退款和运费三个源码文件。评审节点核对公开和保留测试结果、测试文件摘要及源码树摘要。
 3. 查看两个执行者的 PID 和回收状态。配置 `--cgroup-root` 后，核对实际 `cgroup_path` 和 `enforcement=cgroup_v2`，确认限额生效。
-4. 下载 ZIP，解包到新目录，运行 `python3 -B -m unittest discover -s tests -v`。包内有 3 个公开用例，保留用例仅在判题环境执行。
+4. 下载 ZIP，解包到新目录，进入包含 `src/` 和 `tests/` 的目录，运行 `PYTHONPATH="$PWD/src" python3 -B -m unittest discover -s tests -v`。包内有 3 个公开用例，保留用例仅在判题环境执行。
 
 ## 验证发布中断后的恢复
 
