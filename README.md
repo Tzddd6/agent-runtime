@@ -1,77 +1,157 @@
-# VIEG Runtime
+<h1 align="center">VIEG Runtime</h1>
 
-**面向多智能体的操作系统级执行时** · openEuler 24.03 LTS · Rust · v1.0
+<p align="center"><strong>面向多智能体的操作系统级执行时</strong></p>
 
-哈尔滨工业大学（深圳） · 不想变成男娘队 · proj03 · T2026181239912994
+<p align="center">
+  <a href="REPORT.md"><img src="https://img.shields.io/badge/Version-v1.0-1d4ed8?style=flat-square&labelColor=24292f" alt="v1.0"></a>
+  <a href="docs/TECHNICAL_REPORT.md"><img src="https://img.shields.io/badge/Platform-openEuler_24.03_LTS-0369a1?style=flat-square&labelColor=24292f" alt="openEuler"></a>
+  <a href="rust/crates/"><img src="https://img.shields.io/badge/Rust-12_Crates_%7C_75.6K_LOC-1e40af?style=flat-square&labelColor=24292f" alt="Rust"></a>
+  <a href="#项目信息"><img src="https://img.shields.io/badge/OS_Comp-proj03-334155?style=flat-square&labelColor=24292f" alt="proj03"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0284c7?style=flat-square&labelColor=24292f" alt="MIT"></a>
+</p>
 
-[**设计开发报告（PDF）**](docs/VIEG-Runtime-设计开发报告.pdf) · [工程演示](#运行一次工程修复) · [设计与实现](docs/TECHNICAL_REPORT.md) · [实验结果](REPORT.md) · [源码导读](docs/README.md) · [离线复核](experiments/README.md)
+<p align="center">
+  <a href="docs/VIEG-Runtime-设计开发报告.pdf"><strong>设计开发报告 PDF</strong></a> ·
+  <a href="#系统架构">系统架构</a> ·
+  <a href="#性能评测">性能评测</a> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#实验复核">实验复核</a>
+</p>
+
+VIEG Runtime 是运行在 openEuler 用户态的多智能体执行时。Rust 主控进程 [aiosd](rust/crates/aios-web/src/bin/aiosd.rs) 统一管理任务依赖、资源预算和故障恢复。
 
 订单服务把免基础运费的门槛从 50 元调到 75 元。定价和退款规则没有变化，还要让三个智能体各修一遍吗？
 
 VIEG Runtime 用**可验证增量执行图**（Verifiable Incremental Execution Graph）记录任务依赖、输入和验证结果。运行时核对缓存代次和依赖摘要，复用定价与退款的补丁，只重修运费。三份结果合并后，交付包仍须独立解包复测。在[双仓库实验的订单服务阶段](docs/data/v4_2_arch_comparison/nn_v4_4_arch/exp2_e2e_order_service/exp2_stages.jsonl)，这次修改连同复测用时 **5.010 秒**。
 
+| 独立实验 | 实测结果 |
+| --- | --- |
+| 调度 | **按时交付量提升 20.88%**。576 个合成工作包中，Joint 按时完成 220 个，FIFO 为 182 个。 |
+| 共享 | **PSS 降低 87.71%**。32 个进程读取同一份 8 MiB 数据，合计从 428.44 降至 52.64 MiB。 |
+| 修复 | **耗时缩短 52.3%**。双仓库修改与撤销重验合计从 LangGraph 原生组的 69.354 秒降至 33.112 秒。 |
+| 恢复 | **0 次重复发布**。写出文件后中断，三轮均恢复运行，其中两轮通过 ZIP 复验。 |
+
+[查看实验条件与原始证据](REPORT.md)
+
 ## 系统架构
 
-![图 3-1　单个工作流直接进入 VIEG，批量请求先经 Joint 准入，主控进程按依赖派发或复用结果](docs/fig-3-1.png)
+<p align="center">
+  <img src="docs/fig-3-1.png" alt="图 3-1 VIEG Runtime 总体架构" width="680"><br>
+  <sub>图 3-1　VIEG Runtime 总体架构（设计开发报告第 3.2 节）</sub>
+</p>
 
-*图 3-1　VIEG Runtime 总体架构，取自《VIEG Runtime 设计开发报告》第 3.2 节。*
-
-沿图中的三条路径看一次执行：
+沿图中的三条路径看一次执行。
 
 - **蓝色实线 · 执行。** 单个工作流由 `run` 提交。批量请求走 `admit-batch`，由 [Joint](docs/JOINT.md) 综合 CPU、内存、模型调用预算和截止时间选择首批任务。Linux 调度线程并落实进程限额。
 - **蓝色虚线 · 复用。** 就绪节点先核对执行键和验证记录。输入、依赖及授权仍然有效时，运行时直接提交已验证结果。
 - **橙色虚线 · 恢复。** 主控进程重启后读取预写日志和副作用账本。已确认的交付不再写入，缺少可靠回执的操作暂停并转人工核实。
 
-## 实测结果
+### 谁来决定哪些任务先启动？
 
-| 问题 | 实验条件 | 结果 |
-|---|---|---|
-| 哪些工作包能按时完成？ | 同信息合成负载，八种策略各 576 包 | Joint 220 包，FIFO 182 包，增加 20.88% |
-| 多个进程如何共享上下文？ | openEuler 第二轮，32 个读者共享 8 MiB | 进程树合计 PSS 从 428.44 降至 52.64 MiB |
-| 修改需求后能节省多少时间？ | 双仓库，与 LangGraph 原生组对照，只计增量修改与撤销重验 | 69.354 秒降至 33.112 秒，缩短 52.3% |
-| 发布中断后会重复交付吗？ | C2 场景，外部写入后、工作流提交前中断 | VIEG 三轮均恢复，重复发布 0 次，ZIP 复验通过 2 轮 |
+CPU 和内存会在任务结束后释放，已经消耗的模型调用额度无法返还。[Joint](rust/crates/aios-scheduler/src/joint2.rs) 根据在途任务的预计释放时刻推演多种顺序，只派发当前批次。进程启动后，Linux 负责调度线程，cgroup v2 限制各执行组的资源用量。
 
-各行对应独立实验。[查看论文图 6-1 至 6-12 的样本、条件和原始记录](REPORT.md)。
+<p align="center">
+  <img src="docs/fig-6-8.png" alt="图 6-8 并发准入执行时序" width="680"><br>
+  <sub>图 6-8　五个作业同时到达。两组各拒绝同一项超预算请求。Joint 延后重任务，使四项预算内任务全部按期完成（4/4 vs FIFO 2/4）。</sub>
+</p>
 
-## 快速复核
+### 旧补丁还能用吗？
 
-解压或克隆后，在仓库根目录用 Python 3.11 或更新版本执行。请在构建前核对清单，全程无需网络或模型密钥。
+[执行对象 AEO](rust/crates/aios-workflow/src/aeo.rs) 记录任务状态和资源授权。[执行缓存 VEC](rust/crates/aios-storage/src/vec_store.rs) 核对输入、依赖摘要和授权代次。即使输入完全相同，撤销旧代次后也不能继续复用旧补丁。
 
-~~~bash
-python3 -B tools/verify_tree.py --root . && python3 -B experiments/verify.py
-~~~
+### 多个智能体如何共享上下文？
 
-默认复核范围与早期系统第二轮的计数缺口见[复验说明](experiments/README.md)。
+本机进程通过 [Unix socket](rust/crates/aios-ipc/src/unix_fd.rs) 传递文件描述符，只读映射同一份密封的 memfd 快照。模型输入则由 BudgetView 按预算保留关键字段、摘要和原文引用。[查看共享与隔离机制](docs/TECHNICAL_REPORT.md)
 
-## 运行一次工程修复
+### 中断后会再发一份吗？
 
-在 Linux x86-64 上准备 Rust 稳定版、Cargo、C/C++ 编译工具链和 Python 3.11+。下载并解压源码，在仓库根目录执行以下命令。仓库随附 Rust 依赖，演示使用固定补丁，无需模型密钥。
+如果 ZIP 已写出，主控进程却在提交状态前退出，[恢复协调器](rust/crates/aios-workflow/src/reconciler.rs) 会核对[发布账本](rust/crates/aios-storage/src/side_effect_ledger.rs)。已确认的交付不再写入，外部状态不明时转人工核实。1,087 个故障事件中，27 个操作进入人工确认。
+
+## 性能评测
+
+三组均在 openEuler 24.03 LTS 上运行，限用 2 vCPU、1 GiB 内存，共用 DeepSeek Flash 和同一套判题规则。订单与库存两个工程各跑一轮，先完成首次修复（S1），再**分别从 S1 的结果出发**执行增量修改（S2）和撤销重验（S3），不额外预热。
+
+<p align="center">
+  <img src="docs/fig-6-1.png" alt="图 6-1 双仓库端到端开销" width="680"><br>
+  <sub>图 6-1　双仓库六阶段端到端开销对比（以 LangGraph 原生组为 100%，耗时项仅统计 S2 增量修改与 S3 撤销重验阶段）。</sub>
+</p>
+
+| 两仓库合计 | 原生组 | 加固组 | VIEG |
+| --- | ---: | ---: | ---: |
+| ZIP 复验 | 6/6 | 6/6 | 6/6 |
+| 模型调用 | 29 | 26 | 22 |
+| 其中重试 | 5 | 4 | 0 |
+| 总 Token | 44,119 | 36,353 | 32,657 |
+| 费用（元） | 0.12 | 0.10 | 0.08 |
+| S2 + S3（秒） | 69.354 | 43.634 | 33.112 |
+
+[LangGraph 加固组](baselines/langgraph/README.md)在原生组基础上加入隔离和发布去重。订单服务首次修复用时为 VIEG 15.632 秒、原生组 12.001 秒。上表耗时只计后两个阶段，费用和调用按全部六个阶段统计。
+
+[逐阶段数据与故障样本](docs/CLASSIC_ARCH_COMPARISON.md) · [缓存消融与安全探针](REPORT.md) · [运行时架构](docs/TECHNICAL_REPORT.md)
+
+<a id="运行一次工程修复"></a>
+
+## 快速开始
+
+仓库 `rust/vendor/` 已随附全部 Rust 依赖，控制台演示使用固定补丁，无需联网或模型密钥。需 Linux x86-64（推荐 openEuler 24.03 LTS）、Rust 稳定版、C/C++ 工具链与 Python 3.11+。
 
 ```bash
+# 1. 离线核对清单并复算实验数据（在生成 rust/target 前执行）
+sha256sum -c --quiet FILES.sha256 && python3 -B tools/verify_tree.py --root .
+python3 -B experiments/verify.py
+
+# 2. 离线构建核心程序并启动 aiosd
 export CARGO_TARGET_DIR="$PWD/rust/target"
 (cd rust && cargo build --release --offline --locked \
   -p aios-web --bin aiosd -p aios-worker --bin aios-worker --bin aios-worker-v3 \
   -p aios-model-service --bin aios-model-service -p aios-cgroup --bin aios-psi-preempt)
+
 AIOS_ENGINEERING_PYTHON="$(command -v python3)" AIOS_ENGINEERING_ROOT="$PWD" \
   AIOS_ENGINEERING_ONLINE=0 AIOS_OFFLINE_CHAT=1 \
   ./rust/target/release/aiosd --port 18892 --data-dir "$(mktemp -d)"
 ```
 
-打开[本地控制台](http://127.0.0.1:18892/console/)，提交 `order_service`。在任务页查看失败断言、修改的三个源文件和测试结果，然后下载 ZIP。在新目录解压交付包，执行 `PYTHONPATH="$PWD/src" python3 -B -m unittest discover -s tests -v`，应通过 3 个公开用例。
+打开 [`http://127.0.0.1:18892/console/`](http://127.0.0.1:18892/console/) 提交 `order_service`，查看失败断言与三模块补丁后下载 `<job_id>_delivery.zip`。解压至新目录运行 `PYTHONPATH="$PWD/src" python3 -B -m unittest discover -s tests -v`，应通过 3 个公开用例。中断恢复演示见 [`docs/native-engineering-demo.md`](docs/native-engineering-demo.md)。
 
-## 代码导航
+<a id="复核与测试"></a>
 
-| 目录 | 用途 |
-|---|---|
-| [rust/crates](rust/crates/) · [rust/vendor](rust/vendor/) | 12 个 Rust 模块和离线构建依赖 |
-| [aios/apps](aios/apps/) · [examples](examples/) | 工程样例、修复任务与应用入口 |
-| [runtime](runtime/) · [cerebrum](cerebrum/) | 本机控制台与 Python 客户端 |
-| [baselines](baselines/langgraph/) · [benchmarks_v2](benchmarks_v2/) | 跨框架基线和离线负载 |
-| [tests](tests/) · [tools](tools/) | 回归测试、验收入口与[历史脚本分类](experiments/README.md#工具分类) |
-| [docs](docs/README.md) · [experiments](experiments/README.md) | 架构、实验数据、复核命令和环境要求 |
+## 实验复核
 
-## 复核与测试
+分步重算架构对照、补充表及运行 Rust 离线测试见下，回归环境要求见 [`experiments/README.md`](experiments/README.md)：
 
-[第 9 章分步命令与回归环境](experiments/README.md) · [工程中断恢复](docs/native-engineering-demo.md) · [聊天与流式响应](docs/native-chat.md)
+```bash
+d=docs/data/v4_2_arch_comparison
+python3 -B tools/verify_v4_2_arch.py --run-dir "$d"/nn_v4_4_arch \
+  --prereg "$d"/preregistration_v4_4_arch.json --skip-binary-files
+python3 -B tools/check_results.py
+(cd rust && cargo test --workspace --offline --locked)
+```
 
-[AI 工具使用说明](docs/AI_USAGE.md) · [MIT 许可](LICENSE) · [第三方依赖与许可](THIRD_PARTY_NOTICES.md)
+<details>
+<summary>查看实机测试通过状态与历史审计说明</summary>
+
+- **测试状态**：仓库含 Rust 测试 440 项、Python 测试 298 项。最近一次实机验收为 Rust 440 项通过，Python 295 项通过、3 项因外部 RC2/RC3 历史目录未随仓分发按规则跳过（`tools/nn/test_accept_readback.py`）。运行 Python 回归需先安装同次构建的 `_aios_native.so` 并配置委派 `AIOS_TEST_CGROUP_ROOT`。
+- **历史审计**：早期系统测量第二轮（`v2_formal/repeat2`）因重启后内存计数未落盘，仅记录 `1,172 / 2,351` 次重校验，[`audit_report_v2.json`](docs/data/v2_formal/audit_report_v2.json) 如实保留未通过状态；修复持久化后的独立应用批次 [`audit_report_v3.json`](docs/data/v3_formal/audit_report_v3.json) 中 `2,351 / 2,351` 次重校验全部通过。
+
+</details>
+
+## 源码与文档导航
+
+受控清单共 13,427 个文件，`rust/crates/` 下 12 个自研 Rust 模块共 75,556 行代码（不含第三方依赖）。
+
+```text
+agent-runtime/
+├── FILES.sha256 · README.md · REPORT.md  # 哈希清单、项目首页与实验图表索引
+├── rust/crates/ · rust/vendor/           # 12 个 Rust 核心模块与离线依赖
+├── aios/ · runtime/ · cerebrum/          # 修复应用、本地控制台与 Python SDK
+├── baselines/langgraph/ · benchmarks_v2/ # LangGraph 1.3.3 基线与离线基准
+└── experiments/ · tests/ · tools/ · docs/ # 离线复核、回归测试、审计脚本与论文数据
+```
+
+扩展阅读：[按章节追踪源码](docs/README.md) · [聊天与流式响应](docs/native-chat.md) · [早期专项基准](docs/IMPACT.md)
+
+## 项目信息
+
+全国大学生计算机系统能力大赛操作系统设计赛（功能挑战赛道 A 级赛题） · 赛题 `proj03`：面向多智能体的操作系统级执行时 · 哈尔滨工业大学（深圳） · 不想变成男娘队（`T2026181239912994`） · 队员：戴子涵、陈鹏、卢宇翔 · 指导教师：夏文。
+
+自研代码采用 [MIT License](LICENSE)，第三方依赖与对比基线许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，AI 工具使用说明见 [docs/AI_USAGE.md](docs/AI_USAGE.md)。
