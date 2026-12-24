@@ -1,20 +1,20 @@
 <h1 align="center">VIEG Runtime</h1>
 
-<p align="center"><strong>面向多智能体的操作系统级执行时</strong></p>
+<h3 align="center">面向多智能体的操作系统级执行时</h3>
 
 <p align="center">
-  <a href="REPORT.md"><img src="https://img.shields.io/badge/Version-v1.0-1d4ed8?style=flat-square&labelColor=24292f" alt="v1.0"></a>
-  <a href="docs/TECHNICAL_REPORT.md"><img src="https://img.shields.io/badge/Platform-openEuler_24.03_LTS-0369a1?style=flat-square&labelColor=24292f" alt="openEuler"></a>
-  <a href="rust/crates/"><img src="https://img.shields.io/badge/Rust-12_Crates_%7C_75.6K_LOC-1e40af?style=flat-square&labelColor=24292f" alt="Rust"></a>
-  <a href="#项目信息"><img src="https://img.shields.io/badge/OS_Comp-proj3-334155?style=flat-square&labelColor=24292f" alt="官方赛题 proj3"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0284c7?style=flat-square&labelColor=24292f" alt="MIT"></a>
+  <a href="REPORT.md"><img src="https://img.shields.io/badge/Version-v1.0-315D93?style=flat-square&labelColor=374151" alt="v1.0"></a>
+  <a href="docs/TECHNICAL_REPORT.md"><img src="https://img.shields.io/badge/Platform-openEuler_24.03_LTS-356B9E?style=flat-square&labelColor=374151" alt="openEuler"></a>
+  <a href="rust/crates/"><img src="https://img.shields.io/badge/Rust-12_Crates_%7C_75.6K_LOC-46688A?style=flat-square&labelColor=374151" alt="Rust"></a>
+  <a href="#项目信息"><img src="https://img.shields.io/badge/OS_Comp-proj3-385777?style=flat-square&labelColor=374151" alt="官方赛题 proj3"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-526D82?style=flat-square&labelColor=374151" alt="MIT"></a>
 </p>
 
 <p align="center">
-  <a href="docs/VIEG-Runtime-设计开发报告.pdf">设计开发报告 PDF</a> ·
-  <a href="#系统架构">系统架构</a> ·
-  <a href="#性能评测">性能评测</a> ·
-  <a href="#快速开始">快速开始</a> ·
+  <a href="docs/VIEG-Runtime-设计开发报告.pdf"><strong>设计开发报告 PDF</strong></a> &nbsp;|&nbsp;
+  <a href="#系统架构">系统架构</a> &nbsp;|&nbsp;
+  <a href="#性能评测">性能评测</a> &nbsp;|&nbsp;
+  <a href="#快速开始">快速开始</a> &nbsp;|&nbsp;
   <a href="#实验复核">实验复核</a>
 </p>
 
@@ -25,7 +25,7 @@ VIEG Runtime 是运行在 openEuler 用户态的多智能体执行时。Rust 主
 VIEG Runtime 用**可验证增量执行图**（Verifiable Incremental Execution Graph）记录任务依赖、输入和验证结果。运行时核对缓存代次和依赖摘要，复用定价与退款的补丁，只重修运费。三份结果合并后，交付包仍须独立解包复测。在[双仓库实验的订单服务阶段](docs/data/v4_2_arch_comparison/nn_v4_4_arch/exp2_e2e_order_service/exp2_stages.jsonl)，这次修改连同复测用时 **5.010 秒**。
 
 | 独立实验 | 实测结果 |
-| --- | --- |
+| :--- | :--- |
 | 调度 | 按时交付量提升 **20.88%**。576 个合成工作包中，Joint 按时完成 220 个，FIFO 为 182 个。 |
 | 共享 | PSS 降低 **87.71%**。32 个进程读取同一份 8 MiB 数据，合计从 428.44 降至 52.64 MiB。 |
 | 修复 | 耗时缩短 **52.3%**。双仓库修改与撤销重验合计从 LangGraph 原生组的 69.354 秒降至 33.112 秒。 |
@@ -36,7 +36,10 @@ VIEG Runtime 用**可验证增量执行图**（Verifiable Incremental Execution 
 ## 系统架构
 
 <p align="center">
-  <img src="docs/fig-3-1.png" alt="图 3-1 VIEG Runtime 总体架构" width="680"><br>
+  <img src="docs/fig-3-1.png" alt="图 3-1 VIEG Runtime 总体架构" width="780">
+</p>
+
+<p align="center">
   <strong>图 3-1</strong>　VIEG Runtime 总体架构（设计开发报告第 3.2 节）
 </p>
 
@@ -51,7 +54,10 @@ VIEG Runtime 用**可验证增量执行图**（Verifiable Incremental Execution 
 CPU 和内存会在任务结束后释放，已经消耗的模型调用额度无法返还。[Joint](rust/crates/aios-scheduler/src/joint2.rs) 根据在途任务的预计释放时刻推演多种顺序，只派发当前批次。进程启动后，Linux 负责调度线程，cgroup v2 限制各执行组的资源用量。
 
 <p align="center">
-  <img src="docs/fig-6-8.png" alt="图 6-8 并发准入执行时序" width="680"><br>
+  <img src="docs/fig-6-8.png" alt="图 6-8 并发准入执行时序" width="740">
+</p>
+
+<p align="center">
   <strong>图 6-8</strong>　五个作业同时到达。两组各拒绝同一项超预算请求。Joint 延后重任务，使四项预算内任务全部按期完成（4/4 vs FIFO 2/4）。
 </p>
 
@@ -72,12 +78,15 @@ CPU 和内存会在任务结束后释放，已经消耗的模型调用额度无�
 三组均在 openEuler 24.03 LTS 上运行，限用 2 vCPU、1 GiB 内存，共用 DeepSeek Flash 和同一套判题规则。订单与库存两个工程各跑一轮，先完成首次修复（S1），再**分别从 S1 的结果出发**执行增量修改（S2）和撤销重验（S3），不额外预热。
 
 <p align="center">
-  <img src="docs/fig-6-1.png" alt="图 6-1 双仓库端到端开销" width="680"><br>
+  <img src="docs/fig-6-1.png" alt="图 6-1 双仓库端到端开销" width="720">
+</p>
+
+<p align="center">
   <strong>图 6-1</strong>　双仓库六阶段端到端开销对比（以 LangGraph 原生组为 100%，耗时项仅统计 S2 增量修改与 S3 撤销重验阶段）。
 </p>
 
 | 两仓库合计 | 原生组 | 加固组 | VIEG |
-| --- | ---: | ---: | ---: |
+| :--- | ---: | ---: | ---: |
 | ZIP 复验 | 6/6 | 6/6 | 6/6 |
 | 模型调用 | 29 | 26 | **22** |
 | 其中重试 | 5 | 4 | **0** |
@@ -96,7 +105,7 @@ CPU 和内存会在任务结束后释放，已经消耗的模型调用额度无�
 ### 复现环境
 
 | 检查项目 | 所需环境 |
-| --- | --- |
+| :--- | :--- |
 | 清单与数据复核 | Python 3.11+，只需标准库。请在构建前执行。 |
 | 构建与控制台 | Linux x86-64，实测 openEuler 24.03 LTS SP4。准备稳定版 Rust、Cargo、C/C++ 工具链和 Python 开发包。Rust 依赖随仓库提供。 |
 | 隔离与资源回收 | 使用非特权账户、用户级 systemd 和已委派的 cgroup v2 子树。核对回执中的 `enforcement=cgroup_v2`。 |
@@ -131,7 +140,7 @@ AIOS_ENGINEERING_PYTHON="$(command -v python3)" AIOS_ENGINEERING_ROOT="$PWD" \
 ## 实验复核
 
 | 核对内容 | 入口 |
-|---|---|
+| :--- | :--- |
 | 文件与实验数据 | 先运行 `python3 -B tools/verify_tree.py --root .`，再运行 `python3 -B experiments/verify.py`。无需模型密钥。 |
 | 原生工程修复 | [aiosd 订单及 ZIP 复验](docs/native-engineering-demo.md)使用 `tools/validate_native_engineering.py`。`examples/` 演示 Python SDK 接口。 |
 | 报告代码 9-2 第 4、5 步 | 先读[回归环境](experiments/README.md#回归环境)，准备 Python 依赖、原生扩展、调度样例及 cgroup 委派。 |
@@ -149,7 +158,7 @@ python3 -B tools/check_results.py
 ```
 
 <details>
-<summary>查看实机测试通过状态与历史审计说明</summary>
+<summary><strong>查看实机测试通过状态与历史审计说明</strong></summary>
 
 - **交付环境复测**：openEuler 24.03 LTS SP4 上共 735 项通过（Rust 440 项、Python 295 项）。另有 3 项因缺少仓库外的 RC2、RC3 历史验收目录而跳过（`tools/nn/test_accept_readback.py`）。运行 Python 回归需先安装同次构建的 `_aios_native.so` 并配置委派 `AIOS_TEST_CGROUP_ROOT`。
 - **历史审计**：早期系统测量第二轮（`v2_formal/repeat2`）因重启后内存计数未落盘，仅记录 `1,172 / 2,351` 次重校验，[`audit_report_v2.json`](docs/data/v2_formal/audit_report_v2.json) 如实保留未通过状态；修复持久化后的独立应用批次 [`audit_report_v3.json`](docs/data/v3_formal/audit_report_v3.json) 中 `2,351 / 2,351` 次重校验全部通过。
@@ -182,8 +191,9 @@ agent-runtime/
 
 全国大学生计算机系统能力大赛操作系统设计赛（功能挑战赛道 A 级赛题） · 官方赛题编号 `proj3` · 参赛项目 `proj3-VIEG` · 面向多智能体的操作系统级执行时
 
-哈尔滨工业大学（深圳） · 不想变成男娘队（`T2026181239912994`）
+**哈尔滨工业大学（深圳）** · 不想变成男娘队（`T2026181239912994`）
 
-**队员**：戴子涵、陈鹏、卢宇翔　**指导教师**：夏文。
+**队员**：戴子涵、陈鹏、卢宇翔<br>
+**指导教师**：夏文。
 
 自研代码采用 [MIT License](LICENSE)，第三方依赖与对比基线许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，AI 工具使用说明见 [docs/AI_USAGE.md](docs/AI_USAGE.md)。
