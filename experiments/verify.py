@@ -7,9 +7,9 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-SYSTEMS = "experiments/data/systems"
-APPS = "experiments/data/applications"
-COMPARISON = "experiments/comparison/data"
+SYSTEMS = "docs/data/v2_formal"
+APPS = "docs/data/v3_formal"
+COMPARISON = "docs/data/v4_2_arch_comparison"
 
 
 def run(label, tool, *args):

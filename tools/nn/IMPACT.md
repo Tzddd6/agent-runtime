@@ -1,6 +1,8 @@
-# 测试主机专项实验复核
+# 测试机专项基准
 
-[报告](../../experiments/README.md)中的调度、B4 和读者数对照分开计量。以下只在核验过的测试主机上以 `aiosqa` 运行，使用离线依赖、Python 3.12、用户级 systemd 和 cgroup v2 委派。真实模型实验另见[独立说明](../live/README.md)。
+以下命令保留原采集主机的目录约定。复核正式结果请从[仓库根目录](../../experiments/README.md)运行离线审计，不需要配置采集主机。
+
+[报告](../../docs/IMPACT.md)中的调度、B4 和读者数对照分开计量。以下只在核验过的 NN 上以 `aiosqa` 运行，使用离线依赖、Python 3.12、用户级 systemd 和 cgroup v2 委派。真实模型实验另见[独立说明](../live/README.md)。
 
 ## 在干净检出上复跑
 

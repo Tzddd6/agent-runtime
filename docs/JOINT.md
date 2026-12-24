@@ -1,4 +1,10 @@
-# Joint 工作包调度
+# 联合调度与批量准入
+
+对应设计开发报告第 3.5 节及第 6.4 节。
+
+![图 6-8　先到先服务与联合调度的准入时序](fig-6-8.png)
+
+*图 6-8　虚线为等待，竖线为截止时刻。重任务在 FIFO 下先占用资源，Joint 让三个急件先执行。*
 
 Joint 在 CPU、内存和模型调用额度约束下，优先选择预计按时交付包数最多的方案。每包只计一次。调度器只考虑已到达的包，启动后不抢占。每次到达或回收时重新计算，只提交当前能启动的一批。工作流批量准入接口默认使用 Joint。配置参数和实验记录中，`joint2` 对应 Joint，`joint` 对应静态联合调度。
 
@@ -33,10 +39,10 @@ Joint 在 CPU、内存和模型调用额度约束下，优先选择预计按时�
 
 ## 执行入口和开关
 
-- **测试主机工作包**　[实验驱动](../tools/nn/deadline_experiment.py)串行执行包内 1–3 笔订单。各单 ZIP 均下载并通过独立复判、私有上下文校验一致、客户端在截止前回收，整包才计按时。单包 cgroup 限制客户端、私有上下文和外部判题，服务端开销计入父组。三个客户分组共用一个模型身份。
+- **NN 工作包**　[实验驱动](../tools/nn/deadline_experiment.py)串行执行包内 1–3 笔订单。各单 ZIP 均下载并通过独立复判、私有上下文校验一致、客户端在截止前回收，整包才计按时。单包 cgroup 限制客户端、私有上下文和外部判题，服务端开销计入父组。三个客户分组共用一个模型身份。
 - **单订单队列**　`AIOS_NN_DISPATCH=joint2` 也会改变[工程订单排序](../rust/crates/aios-web/src/bin/aiosd/native_engineering/dispatch.rs)。此处用预计调用量近似服务量，每次只提交一单，无匹配候选时沿用原队列选择。模型授权和执行限制仍由原路径检查。
 - **真实模型**　[独立准入进程](../rust/crates/aios-web/examples/live_admission.rs)复用 Rust 账本，仅处理驱动提交的合成工单。驱动通过 `aiosd /query` 执行，按申报量预约 CPU 和内存，父 cgroup 限制整批资源。驱动退出时结束独立进程。
 
-测试主机驱动用 `AIOS_NN_BUNDLE_SOCKET` 和 `AIOS_NN_BUNDLE_LIMITS` 指定连接与包级上限，同时设置 `AIOS_NN_DISPATCH`、`AIOS_NN_ORDER_MAX_CALLS=121`、`AIOS_NN_ONESHOT=both`、`AIOS_NN_STATUS_SUMMARY=1` 和 `AIOS_NN_TEMPLATE_COW=both`。撤掉这七项并重启实验实例即可恢复默认配置。
+NN 驱动用 `AIOS_NN_BUNDLE_SOCKET` 和 `AIOS_NN_BUNDLE_LIMITS` 指定连接与包级上限，同时设置 `AIOS_NN_DISPATCH`、`AIOS_NN_ORDER_MAX_CALLS=121`、`AIOS_NN_ONESHOT=both`、`AIOS_NN_STATUS_SUMMARY=1` 和 `AIOS_NN_TEMPLATE_COW=both`。撤掉这七项并重启实验实例即可恢复默认配置。
 
-[调度实验](../experiments/scheduling/)记录了同刻到达和多策略负载下的调度表现。
+[专项结果](IMPACT.md)列出各策略的交付和消耗。按 [NN 复核说明](../tools/nn/IMPACT.md)使用 `joint2_audit.py` 核对回执、`joint2_mechanism.py` 回放决策。八策略矩阵均加 `--all-policies`。[真实模型回执](../tools/live/README.md)单独复核。

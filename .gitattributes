@@ -1,1 +1,9 @@
 * -text
+
+rust/vendor/** linguist-vendored
+rust/licenses/** linguist-vendored
+runtime/static/vendor/** linguist-vendored
+docs/data/** linguist-generated
+docs/IMPACT_MEASUREMENTS.csv linguist-generated
+rust/license_inventory.json linguist-generated
+FILES.sha256 linguist-generated

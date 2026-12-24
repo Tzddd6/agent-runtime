@@ -10,4 +10,13 @@ rust/crates/*/target/
 *.pyo
 captured-benchmark-prompts.json
 .pytest_cache/
-tests/.pytest_cache/
+
+# Local runs and recordings
+*.log
+/.venv/
+/.env
+/.env.local
+/target/
+/data-dir/
+/*.zip
+/*.mp4

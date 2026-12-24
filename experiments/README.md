@@ -1,43 +1,89 @@
-# VIEG Runtime v1.0 实验索引
+# 实验复核与工具目录
 
-从要验证的机制进入专题。每个专题给出实验条件、观测结果和原始记录。共享同一批输入的实验共用数据目录。
+[图 6-1 至 6-12](../REPORT.md) · [第 3 章系统设计](../docs/TECHNICAL_REPORT.md) · [第 8.4 节 AI 使用说明](../docs/AI_USAGE.md)
 
-| 专题 | 验证问题 | 样本 |
-| --- | --- | --- |
-| [联合调度](scheduling/) | 不同资源瓶颈下，Joint 让多少任务按时完成？ | 同刻到达的 5 个作业、8 种策略各 576 个工作包 |
-| [增量执行](incremental/) | 哪些结果可以复用，何时必须重算？ | 四仓库修复、32 组多模块修复、128 项规则任务 |
-| [共享内存](memory/) | 多个进程读取同一上下文需要多少物理内存？ | 32 个读者共享 8 MiB 数据 |
-| [进程通信](communication/) | 断连后消息能否送达？ | 1,537 条消息 |
-| [崩溃恢复](recovery/) | 进程退出后能否接管任务并避免重复发布？ | 故障注入和 1,087 个系统恢复事件 |
-| [安全隔离](isolation/) | 工作区、网络和共享上下文的权限是否生效？ | 应用探针、租约撤销和 300 项系统探针 |
-| [架构对照](comparison/) | 相同任务下，三组系统各消耗多少调用和 Token？ | 两个仓库，各三个阶段 |
+在仓库根目录执行，先核对源码清单，再构建。演示页面位于 [本机控制台](http://127.0.0.1:18892/console/)，[启动命令](../README.md#运行一次工程修复)。
 
-## 数据来源
-
-产品名称与发布版本见[项目首页](../README.md)。以下各批实验使用各自冻结的构建。原始文件中的编号标识实验协议，测量值归属对应批次。
-
-| 批次 | 运行条件 | 复核材料 |
-| --- | --- | --- |
-| 架构对照 | openEuler，2 vCPU、1 GiB，DeepSeek Flash，LangGraph 原生与加固两组基线 | [方案](comparison/data/preregistration_v4_4_arch.json) · [审计](comparison/data/audit_report_v4_4.json) |
-| 应用批量 | openEuler，2 vCPU、1 GiB，DeepSeek Flash | [方案](data/applications/preregistration_v3_7.json) · [构建](data/applications/v3-final-build/SHA256SUMS) · [审计](data/applications/audit_report_v3.json) |
-| 系统测量 | 测试主机运行 openEuler， 两轮，按实验分别采用 Step 在线调用、系统实测、合成负载或轨迹回放 | [方案](data/systems/preregistration_v2.json) · [构建](data/systems/final-build/SHA256SUMS) · [审计](data/systems/audit_report_v2.json) |
-| 跨主机复验 | 第二台测试主机运行 Ubuntu，复测共享内存、故障处理、调度与隔离 | [构建](data/systems/host2_repro/build/SHA256SUMS) · [审计](data/systems/audit_report_host2.json) |
-
-## 离线复核
-
-从仓库根目录运行。需要 Python 3.11+，无需模型密钥。
-
-```bash
-python3 -B tools/verify_tree.py --root .
+~~~bash
+sha256sum -c --quiet FILES.sha256
 python3 -B experiments/verify.py
-```
+~~~
 
-第一条命令核对干净源码目录。第二条命令复算架构对照、应用批量、跨主机数据和七份补充表。离线复核跳过测试主机的二进制本体。架构对照执行冻结脚本哈希校验。系统和应用批次分别有 1 个和 3 个源文件与冻结记录不同，复核程序列出差异并核对其余脚本。
+[复核入口](verify.py)按第 9 章保留的路径查找材料。实验主机二进制不随源码分发。脚本会报告采集后已知的源码差异，不改变原始门槛。
 
-### 系统测量完整审计
+| 测量 | 原始材料 | 审计程序 |
+|---|---|---|
+| 系统测量与跨机验证 | [v2_formal](../docs/data/v2_formal/) | [系统审计](../tools/verify_v2_evidence.py) |
+| 应用批量 | [v3_formal](../docs/data/v3_formal/) | [应用审计](../tools/verify_v3_evidence.py) |
+| 架构对照 | [nn_v4_4_arch](../docs/data/v4_2_arch_comparison/nn_v4_4_arch/) | [架构审计](../tools/verify_v4_2_arch.py) |
+| 七张补充表 | [原始表](../docs/data/) | [表格复算](../tools/check_results.py) |
 
-```bash
-python3 -B experiments/verify.py --include-systems
-```
+默认检查系统测量中的第二主机复现。加上 --include-systems 会检查早期两轮完整系统数据，预期非零退出。第二轮 suite1a 仅记录 1,172 / 2,351 次重校验，[历史审计未通过](../docs/data/v2_formal/audit_report_v2.json)。应用批量中的 2,351 次重校验属于另一批实验。
 
-**第二轮的缓存重校验覆盖检查未通过。** [第二轮记录](data/systems/repeat2/suite1a/summary.json)共有 2,351 次命中，记录了 1,172 次重校验，已记录的失败数为 0。完整审计会返回非零退出码。应用批量的[独立记录](data/applications/nn_v3/suite1a/summary.json)中 2,351 次重校验全部通过。
+[论文与图表索引](../REPORT.md) · [完整测试和构建](../README.md#复核与测试)
+
+## 分步复核与测试
+
+报告代码 9-2 在 Rust 测试时将告警作为错误。严格复现使用 `(cd rust && RUSTFLAGS="-D warnings" cargo test --workspace --frozen)`。下方默认回归与严格复现分开记录。
+
+报告代码 9-2 的架构对照命令和补充表核对如下。架构对照应返回 `"passed": true`。
+
+~~~bash
+python3 -B tools/verify_v4_2_arch.py --run-dir docs/data/v4_2_arch_comparison/nn_v4_4_arch --prereg docs/data/v4_2_arch_comparison/preregistration_v4_4_arch.json --skip-binary-files
+python3 -B tools/check_results.py
+~~~
+
+准备好 [Python 依赖](../baselines/langgraph/requirements.lock)后，在独立构建副本中执行。先阅读下方的原生扩展与 cgroup 要求。
+
+~~~bash
+export CARGO_TARGET_DIR="$PWD/rust/target"
+(cd rust && cargo test --workspace --offline --locked)
+(cd rust && cargo build --release --workspace --offline --locked)
+(cd rust && cargo build --release --offline --locked -p aios-web --example live_admission)
+# 在当前虚拟环境中安装下述原生扩展后再运行 Python 回归
+python3 -B -m pytest tests tools/live tools/nn -p no:cacheprovider -q -rs
+~~~
+
+## 回归环境
+
+- Rust 1.100.1 会对调度器中的 `fetch_update` 给出弃用告警。报告代码 9-2 将所有告警视为错误，在该工具链上会停止编译。首页列出的是默认告警级别的回归命令，两种结果应分开记录。
+- Python 测试前把同一构建生成的 `rust/target/release/lib_aios_native.so` 以 `_aios_native.so` 为名放入专用虚拟环境的 site-packages。Linux 资源限制测试需要通过 `AIOS_TEST_CGROUP_ROOT` 指定已委派的 cgroup v2 子树。仅在确认内核不支持 Landlock 时，按[执行边界](../docs/NN_ARCHITECTURE.md#执行边界)配置兼容路径。
+- `tools/nn/test_accept_readback.py` 的三项历史回读测试使用仓库外的 RC2、RC3 验收目录。缺少原始材料时按测试自身规则跳过，跳过项不计为通过。
+
+## 工具分类
+
+日常复核只需本页顶部的两条命令。下表中的历史脚本按原实验用途归档，部分需要外部题集、模型服务或指定主机环境，默认核查不会启动它们。
+
+| 入口 | 用途 |
+|---|---|
+| [tools](../tools/) | 交付清单、分项审计、订单复测、发布恢复和原有脚本依赖的入口 |
+| [live](../tools/live/) · [nn](../tools/nn/) | 正式实验驱动及探针。保留预注册时的文件名与层级 |
+| [benchmarks_v2](../benchmarks_v2/) | 独立离线基准和判题 |
+| [tests](../tests/) · [工具自测](../tools/tests/) | 工程回归和验收程序自身的测试 |
+| [benchmarks](../tools/benchmarks/) | 本机性能与策略对照 |
+| [workloads](../tools/workloads/) | 历史外部题集与跨框架对照 |
+| [model_runs](../tools/model_runs/) | 历史模型服务、修复与策略实验 |
+| [browser](../tools/browser/) | 浏览器交互与下载复测 |
+| [legacy](../tools/legacy/) | 早期阶段验证与 NUC 回归 |
+
+### 历史脚本索引
+
+**本机性能与策略对照**
+
+[bench_deadline_matrix.py](../tools/benchmarks/bench_deadline_matrix.py) · [benchmark_concurrency_segments.py](../tools/benchmarks/benchmark_concurrency_segments.py) · [benchmark_native_dag.py](../tools/benchmarks/benchmark_native_dag.py) · [benchmark_native_sdk_abba.py](../tools/benchmarks/benchmark_native_sdk_abba.py) · [benchmark_queue_and_baseline.py](../tools/benchmarks/benchmark_queue_and_baseline.py) · [benchmark_ablation_vs_app_framework.py](../tools/benchmarks/benchmark_ablation_vs_app_framework.py)
+
+**历史外部题集与跨框架对照**
+
+[benchmark_agentbench_os.py](../tools/workloads/benchmark_agentbench_os.py) · [benchmark_bare_vs_runtime_attribution.py](../tools/workloads/benchmark_bare_vs_runtime_attribution.py) · [benchmark_expanded_github_suite.py](../tools/workloads/benchmark_expanded_github_suite.py) · [benchmark_tau2_airline.py](../tools/workloads/benchmark_tau2_airline.py) · [benchmark_tau_native.py](../tools/workloads/benchmark_tau_native.py)
+
+**历史模型服务、修复与策略实验**
+
+[benchmark_engineering_deepseek.py](../tools/model_runs/benchmark_engineering_deepseek.py) · [benchmark_real_model_service.py](../tools/model_runs/benchmark_real_model_service.py) · [benchmark_repair_and_harmony_live.py](../tools/model_runs/benchmark_repair_and_harmony_live.py)
+
+**浏览器交互与下载复测**
+
+[playwright_e2e_runner.js](../tools/browser/playwright_e2e_runner.js) · [run_playwright_e2e_acceptance.py](../tools/browser/run_playwright_e2e_acceptance.py) · [validate_native_chat_browser.js](../tools/browser/validate_native_chat_browser.js) · [validate_native_engineering_browser.js](../tools/browser/validate_native_engineering_browser.js)
+
+**早期阶段验证与 NUC 回归**
+
+[nuc_integrated_regression.sh](../tools/legacy/nuc_integrated_regression.sh) · [nuc_standalone_records.py](../tools/legacy/nuc_standalone_records.py) · [phase4_model_service_smoke.py](../tools/legacy/phase4_model_service_smoke.py) · [phase5_engineering_compat.py](../tools/legacy/phase5_engineering_compat.py) · [phase6_test_linux_hardening.py](../tools/legacy/phase6_test_linux_hardening.py)
