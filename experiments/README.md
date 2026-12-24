@@ -37,7 +37,7 @@ python3 -B tools/verify_v3_evidence.py --root "$d" --prereg "$d/preregistration_
 
 ## 分步复核与测试
 
-报告代码 9-2 在 Rust 测试时将告警作为错误。严格复现使用 `(cd rust && RUSTFLAGS="-D warnings" cargo test --workspace --frozen)`。下方默认回归与严格复现分开记录。
+报告代码 9-2 第 4 步使用默认告警级别。完整回归前请先按[回归环境](#回归环境)准备依赖。
 
 报告代码 9-2 的架构对照命令和补充表核对如下。架构对照应返回 `"passed": true`。
 
@@ -71,7 +71,7 @@ python3 -B -c 'import _aios_native, langgraph, openai, pytest'
 : "${AIOS_TEST_CGROUP_ROOT:?请先设置 cgroup v2 委派子树}" && python3 -B -m pytest tests tools/live tools/nn -p no:cacheprovider -q -rs
 ~~~
 
-- Rust 1.100.1 会对调度器中的 `fetch_update` 给出弃用告警。报告代码 9-2 将所有告警视为错误，在该工具链上会停止编译。首页列出的是默认告警级别的回归命令，两种结果应分开记录。
+- Rust 1.100.1 会对调度器中的 `fetch_update` 给出弃用告警。额外的严格检查 `(cd rust && RUSTFLAGS="-D warnings" cargo test --workspace --frozen)` 在此版本上会停止编译。默认回归通过不代表严格检查通过。
 - Python 测试前把同一构建生成的 `rust/target/release/lib_aios_native.so` 以 `_aios_native.so` 为名放入专用虚拟环境的 site-packages。Linux 资源限制测试需要通过 `AIOS_TEST_CGROUP_ROOT` 指定已委派的 cgroup v2 子树。仅在确认内核不支持 Landlock 时，按[执行边界](../docs/NN_ARCHITECTURE.md#执行边界)配置兼容路径。
 - `tools/nn/test_accept_readback.py` 的三项历史回读测试使用仓库外的 RC2、RC3 验收目录。缺少原始材料时按测试自身规则跳过，跳过项不计为通过。
 

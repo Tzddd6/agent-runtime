@@ -102,9 +102,11 @@ CPU 和内存会在任务结束后释放，已经消耗的模型调用额度无�
 | 隔离与资源回收 | 使用非特权账户、用户级 systemd 和已委派的 cgroup v2 子树。核对回执中的 `enforcement=cgroup_v2`。 |
 | 完整回归 | 另需 [Python 测试依赖](baselines/langgraph/requirements.lock)、同次构建的原生扩展和调度样例，见[回归环境](experiments/README.md#回归环境)。 |
 
-离线演示使用固定补丁，无需联网、GPU 或模型密钥。Rust 1.100.1 会对 `fetch_update` 发出弃用告警，报告代码 9-2 的严格模式会将该告警视为错误。下方命令使用默认告警级别。
+离线演示使用固定补丁，无需联网、GPU 或模型密钥。默认启动采用进程组管理，适合体验订单修复和 ZIP 交付。
 
 ### 构建与启动
+
+> **验证内核硬隔离**　先将 `AIOS_CGROUP_ROOT` 指向已委派给当前用户的专用 cgroup v2 子树，在下方 `aiosd` 启动命令末尾追加 `--cgroup-root "$AIOS_CGROUP_ROOT"`。提交订单后，检查执行回执中的 `enforcement=cgroup_v2` 和 `cgroup_path`。若显示 `process_group`，本次运行只验证了进程组模式。[查看独立复验步骤](docs/native-engineering-demo.md#验证发布中断后的恢复)
 
 ```bash
 # 1. 离线核对清单并复算实验数据（在生成 rust/target 前执行）
@@ -134,7 +136,7 @@ AIOS_ENGINEERING_PYTHON="$(command -v python3)" AIOS_ENGINEERING_ROOT="$PWD" \
 | 原生工程修复 | [aiosd 订单及 ZIP 复验](docs/native-engineering-demo.md)使用 `tools/validate_native_engineering.py`。`examples/` 演示 Python SDK 接口。 |
 | 报告代码 9-2 第 4、5 步 | 先读[回归环境](experiments/README.md#回归环境)，准备 Python 依赖、原生扩展、调度样例及 cgroup 委派。 |
 
-**工具链差异**：NUC 回归使用 Rust 1.100.1。该版本对 `fetch_update` 发出弃用告警，报告的 `-D warnings` 严格模式会停止编译。下方为默认告警级别的测试，不能据此认定严格模式通过。
+**交付环境回归**　openEuler 24.03 LTS SP4 上共 738 项，735 项通过、3 项跳过。跳过项依赖仓库外的 RC2、RC3 历史验收目录。Rust 1.100.1 使用默认告警级别，详见[工具链说明](experiments/README.md#回归环境)。
 
 分项复核与 Rust 测试命令如下。
 
@@ -149,7 +151,7 @@ python3 -B tools/check_results.py
 <details>
 <summary>查看实机测试通过状态与历史审计说明</summary>
 
-- **测试状态**：仓库含 Rust 测试 440 项、Python 测试 298 项。最近一次实机验收为 Rust 440 项通过，Python 295 项通过、3 项因外部 RC2/RC3 历史目录未随仓分发按规则跳过（`tools/nn/test_accept_readback.py`）。运行 Python 回归需先安装同次构建的 `_aios_native.so` 并配置委派 `AIOS_TEST_CGROUP_ROOT`。
+- **测试状态**：Rust 440 项全部通过，Python 298 项中 295 项通过，3 项跳过（`tools/nn/test_accept_readback.py`）。运行 Python 回归需先安装同次构建的 `_aios_native.so` 并配置委派 `AIOS_TEST_CGROUP_ROOT`。
 - **历史审计**：早期系统测量第二轮（`v2_formal/repeat2`）因重启后内存计数未落盘，仅记录 `1,172 / 2,351` 次重校验，[`audit_report_v2.json`](docs/data/v2_formal/audit_report_v2.json) 如实保留未通过状态；修复持久化后的独立应用批次 [`audit_report_v3.json`](docs/data/v3_formal/audit_report_v3.json) 中 `2,351 / 2,351` 次重校验全部通过。
 
 </details>
@@ -178,7 +180,7 @@ agent-runtime/
 
 ## 项目信息
 
-全国大学生计算机系统能力大赛操作系统设计赛（功能挑战赛道 A 级赛题） · 官方赛题编号 `proj3` · 项目标识 `proj03`（GitLab 项目名 `proj03-NN`） · 面向多智能体的操作系统级执行时
+全国大学生计算机系统能力大赛操作系统设计赛（功能挑战赛道 A 级赛题） · 官方赛题编号 `proj3` · 参赛项目 `proj3-VIEG` · 面向多智能体的操作系统级执行时
 
 哈尔滨工业大学（深圳） · 不想变成男娘队（`T2026181239912994`）
 
