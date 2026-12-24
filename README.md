@@ -6,7 +6,7 @@
   <a href="REPORT.md"><img src="https://img.shields.io/badge/Version-v1.0-1d4ed8?style=flat-square&labelColor=24292f" alt="v1.0"></a>
   <a href="docs/TECHNICAL_REPORT.md"><img src="https://img.shields.io/badge/Platform-openEuler_24.03_LTS-0369a1?style=flat-square&labelColor=24292f" alt="openEuler"></a>
   <a href="rust/crates/"><img src="https://img.shields.io/badge/Rust-12_Crates_%7C_75.6K_LOC-1e40af?style=flat-square&labelColor=24292f" alt="Rust"></a>
-  <a href="#项目信息"><img src="https://img.shields.io/badge/OS_Comp-proj03-334155?style=flat-square&labelColor=24292f" alt="proj03"></a>
+  <a href="#项目信息"><img src="https://img.shields.io/badge/OS_Comp-proj3-334155?style=flat-square&labelColor=24292f" alt="官方赛题 proj3"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0284c7?style=flat-square&labelColor=24292f" alt="MIT"></a>
 </p>
 
@@ -93,7 +93,18 @@ CPU 和内存会在任务结束后释放，已经消耗的模型调用额度无�
 
 ## 快速开始
 
-仓库 `rust/vendor/` 已随附全部 Rust 依赖，控制台演示使用固定补丁，无需联网或模型密钥。需 Linux x86-64（推荐 openEuler 24.03 LTS）、Rust 稳定版、C/C++ 工具链与 Python 3.11+。
+### 复现环境
+
+| 检查项目 | 所需环境 |
+| --- | --- |
+| 清单与数据复核 | Python 3.11+，只需标准库。请在构建前执行。 |
+| 构建与控制台 | Linux x86-64，实测 openEuler 24.03 LTS SP4。准备稳定版 Rust、Cargo、C/C++ 工具链和 Python 开发包。Rust 依赖随仓库提供。 |
+| 隔离与资源回收 | 使用非特权账户、用户级 systemd 和已委派的 cgroup v2 子树。核对回执中的 `enforcement=cgroup_v2`。 |
+| 完整回归 | 另需 [Python 测试依赖](baselines/langgraph/requirements.lock)、同次构建的原生扩展和调度样例，见[回归环境](experiments/README.md#回归环境)。 |
+
+离线演示使用固定补丁，无需联网、GPU 或模型密钥。Rust 1.100.1 会对 `fetch_update` 发出弃用告警，报告代码 9-2 的严格模式会将该告警视为错误。下方命令使用默认告警级别。
+
+### 构建与启动
 
 ```bash
 # 1. 离线核对清单并复算实验数据（在生成 rust/target 前执行）
@@ -150,8 +161,18 @@ agent-runtime/
 
 扩展阅读：[按章节追踪源码](docs/README.md) · [聊天与流式响应](docs/native-chat.md) · [早期专项基准](docs/IMPACT.md)
 
+## 研发历史
+
+[GitHub 开发记录](https://github.com/Tzddd6/agent-runtime/commits/main/)记录实现与迭代过程。下表对应设计开发报告第 6 章的三轮正式测试，分别列出采集时的版本和随仓保存的方案。
+
+| 实验阶段 | GitHub 冻结提交 | 仓内依据 |
+| --- | --- | --- |
+| 系统测量与跨机复现 | [da5fe238](https://github.com/Tzddd6/agent-runtime/commit/da5fe238afe0f38731339833d4f209c249e5d008) | [系统测量方案](docs/data/v2_formal/preregistration_v2.json) |
+| 真实模型应用验证 | [198ae0ef](https://github.com/Tzddd6/agent-runtime/commit/198ae0ef89941795fe159229a90e4aff011d07d5) | [应用批量方案](docs/data/v3_formal/preregistration_v3_7.json) |
+| 跨框架架构对照 | [c01efd50](https://github.com/Tzddd6/agent-runtime/commit/c01efd507ffbddea2adb69ecd96da30694ab3321) | [架构对照方案](docs/data/v4_2_arch_comparison/preregistration_v4_4_arch.json) |
+
 ## 项目信息
 
-全国大学生计算机系统能力大赛操作系统设计赛（功能挑战赛道 A 级赛题） · 赛题 `proj03`：面向多智能体的操作系统级执行时 · 哈尔滨工业大学（深圳） · 不想变成男娘队（`T2026181239912994`） · 队员：戴子涵、陈鹏、卢宇翔 · 指导教师：夏文。
+全国大学生计算机系统能力大赛操作系统设计赛（功能挑战赛道 A 级赛题） · 官方赛题编号 `proj3` · 项目标识 `proj03`（GitLab 项目名 `proj03-NN`） · 面向多智能体的操作系统级执行时 · 哈尔滨工业大学（深圳） · 不想变成男娘队（`T2026181239912994`） · 队员：戴子涵、陈鹏、卢宇翔 · 指导教师：夏文。
 
 自研代码采用 [MIT License](LICENSE)，第三方依赖与对比基线许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，AI 工具使用说明见 [docs/AI_USAGE.md](docs/AI_USAGE.md)。
