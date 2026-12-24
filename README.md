@@ -4,7 +4,7 @@
 
 哈尔滨工业大学（深圳） · 不想变成男娘队 · proj03 · T2026181239912994
 
-[工程演示](#运行一次工程修复) · [设计与实现](docs/TECHNICAL_REPORT.md) · [实验结果](REPORT.md) · [源码导读](docs/README.md) · [离线复核](experiments/README.md)
+[**设计开发报告（PDF）**](docs/VIEG-Runtime-设计开发报告.pdf) · [工程演示](#运行一次工程修复) · [设计与实现](docs/TECHNICAL_REPORT.md) · [实验结果](REPORT.md) · [源码导读](docs/README.md) · [离线复核](experiments/README.md)
 
 订单服务把免基础运费的门槛从 50 元调到 75 元。定价和退款规则没有变化，还要让三个智能体各修一遍吗？
 

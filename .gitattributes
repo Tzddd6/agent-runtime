@@ -7,3 +7,4 @@ docs/data/** linguist-generated
 docs/IMPACT_MEASUREMENTS.csv linguist-generated
 rust/license_inventory.json linguist-generated
 FILES.sha256 linguist-generated
+docs/*.pdf binary
