@@ -48,6 +48,8 @@ python3 -B tools/check_results.py
 
 ## 回归环境
 
+**交付版复测记录**　论文原验收记录为 738 项全部通过。提交版在 openEuler 24.03 LTS SP4 上复测时，Rust 440 项、Python 295 项通过，合计 735 项通过、0 项失败。另有 3 项因缺少仓库外的 RC2、RC3 历史验收目录而跳过，未计入通过数。
+
 以下对应代码 9-2 第 4、5 步。先核验清单，再在 Linux x86-64 的独立构建副本根目录操作。推荐 openEuler 24.03 LTS，准备 C 编译器、Rust、Python 3.11 以上及对应开发头文件。下列命令使用 Bash 和独立虚拟环境。安装 Python 依赖需要软件源；离线机器须预先准备匹配平台和解释器的 wheel 目录，并将 pip 参数换为 `--no-index --find-links "$WHEEL_DIR" -r baselines/langgraph/requirements.lock`。只复算归档数据可跳过本节。
 
 ~~~bash
