@@ -161,15 +161,11 @@ agent-runtime/
 
 扩展阅读：[按章节追踪源码](docs/README.md) · [聊天与流式响应](docs/native-chat.md) · [早期专项基准](docs/IMPACT.md)
 
-## 研发历史
+## 代码托管与开发记录
 
-[GitHub 开发记录](https://github.com/Tzddd6/agent-runtime/commits/main/)记录实现与迭代过程。下表对应设计开发报告第 6 章的三轮正式测试，分别列出采集时的版本和随仓保存的方案。
+赛事 GitLab 平台关闭公开注册后，部分队员无法使用个人账号参与仓库协作。团队主要在 GitHub 上协作开发和管理版本，再由队伍账号将阶段性成果同步至赛事指定的 GitLab 仓库。
 
-| 实验阶段 | GitHub 冻结提交 | 仓内依据 |
-| --- | --- | --- |
-| 系统测量与跨机复现 | [da5fe238](https://github.com/Tzddd6/agent-runtime/commit/da5fe238afe0f38731339833d4f209c249e5d008) | [系统测量方案](docs/data/v2_formal/preregistration_v2.json) |
-| 真实模型应用验证 | [198ae0ef](https://github.com/Tzddd6/agent-runtime/commit/198ae0ef89941795fe159229a90e4aff011d07d5) | [应用批量方案](docs/data/v3_formal/preregistration_v3_7.json) |
-| 跨框架架构对照 | [c01efd50](https://github.com/Tzddd6/agent-runtime/commit/c01efd507ffbddea2adb69ecd96da30694ab3321) | [架构对照方案](docs/data/v4_2_arch_comparison/preregistration_v4_4_arch.json) |
+[GitHub 开发仓库](https://github.com/Tzddd6/agent-runtime) · [完整提交记录](https://github.com/Tzddd6/agent-runtime/commits/main/) · [正式参赛 GitLab 仓库](https://gitlab.eduxiji.net/T2026181239912994/project3328599-424673)
 
 ## 项目信息
 
