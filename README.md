@@ -136,7 +136,7 @@ AIOS_ENGINEERING_PYTHON="$(command -v python3)" AIOS_ENGINEERING_ROOT="$PWD" \
 | 原生工程修复 | [aiosd 订单及 ZIP 复验](docs/native-engineering-demo.md)使用 `tools/validate_native_engineering.py`。`examples/` 演示 Python SDK 接口。 |
 | 报告代码 9-2 第 4、5 步 | 先读[回归环境](experiments/README.md#回归环境)，准备 Python 依赖、原生扩展、调度样例及 cgroup 委派。 |
 
-**交付环境回归**　openEuler 24.03 LTS SP4 上共 738 项，735 项通过、3 项跳过。跳过项依赖仓库外的 RC2、RC3 历史验收目录。Rust 1.100.1 使用默认告警级别，详见[工具链说明](experiments/README.md#回归环境)。
+**报告验收结果**　论文记录的 738 项自动化测试全部通过，其中 Rust 440 项、Python 298 项。交付环境的复测结果见下方「查看实机测试通过状态与历史审计说明」。Rust 1.100.1 使用默认告警级别，详见[工具链说明](experiments/README.md#回归环境)。
 
 分项复核与 Rust 测试命令如下。
 
@@ -151,7 +151,7 @@ python3 -B tools/check_results.py
 <details>
 <summary>查看实机测试通过状态与历史审计说明</summary>
 
-- **测试状态**：Rust 440 项全部通过，Python 298 项中 295 项通过，3 项跳过（`tools/nn/test_accept_readback.py`）。运行 Python 回归需先安装同次构建的 `_aios_native.so` 并配置委派 `AIOS_TEST_CGROUP_ROOT`。
+- **交付环境复测**：openEuler 24.03 LTS SP4 上共 735 项通过（Rust 440 项、Python 295 项）。另有 3 项因缺少仓库外的 RC2、RC3 历史验收目录而跳过（`tools/nn/test_accept_readback.py`）。运行 Python 回归需先安装同次构建的 `_aios_native.so` 并配置委派 `AIOS_TEST_CGROUP_ROOT`。
 - **历史审计**：早期系统测量第二轮（`v2_formal/repeat2`）因重启后内存计数未落盘，仅记录 `1,172 / 2,351` 次重校验，[`audit_report_v2.json`](docs/data/v2_formal/audit_report_v2.json) 如实保留未通过状态；修复持久化后的独立应用批次 [`audit_report_v3.json`](docs/data/v3_formal/audit_report_v3.json) 中 `2,351 / 2,351` 次重校验全部通过。
 
 </details>
