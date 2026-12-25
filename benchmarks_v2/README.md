@@ -31,4 +31,6 @@ systemd-run --user --wait --pipe --collect -p Delegate=yes \
 "$BENCH_PYTHON" -B benchmarks_v2/plot_report.py "$OUT/$TAG"
 ```
 
-默认输出开发测量。正式配套结果需向 [run_all.py](run_all.py) 追加 `--tianhuoyun-evidence` 和同次验收目录。驱动核对 N0、N7、主机、内核、提交、源码清单和二进制。封存前核对 ABBA 块完整性、含失败的分母和隔离回执，再用 [seal_results.py](seal_results.py) 校验。
+[run_all.py](run_all.py) 默认生成开发基准结果。生成配套验收结果时，使用 `--tianhuoyun-evidence` 指定同次验收目录。驱动核对环境与最终判定记录（N0、N7）、主机、内核、提交、源码清单及二进制。
+
+封存前检查 ABBA 实验块是否完整、失败样本是否计入分母、隔离回执是否齐全，再运行 [seal_results.py](seal_results.py) 校验。

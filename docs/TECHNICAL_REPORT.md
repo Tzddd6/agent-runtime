@@ -34,7 +34,7 @@ CPU 和内存会随任务结束而释放，已消耗的模型调用额度不会�
 
 ## 3.6 资源隔离与沙箱
 
-[资源组](../rust/crates/aios-cgroup/src/linux/cgroup_v2.rs)约束 CPU、内存和进程数。[Worker](../rust/crates/aios-worker/src/executor.rs)在受限环境运行工具。测试机无法使用 Landlock 时，兼容路径使用命名空间、只读根目录和系统调用过滤。openEuler 第二轮和 Ubuntu 的中位开销分别为 0.24% 和 6.65%，二者应分平台报告。
+[资源组](../rust/crates/aios-cgroup/src/linux/cgroup_v2.rs)限制 CPU、内存和进程数。[Worker](../rust/crates/aios-worker/src/executor.rs) 在受限环境中运行工具。测试机不支持 Landlock 时，补丁判题与 ZIP 复验使用命名空间、只读根目录和系统调用过滤。相对关闭沙箱的同负载对照，启用沙箱后的中位耗时在 openEuler 第二轮增加 0.24%，在 Ubuntu 复测中增加 6.65%。
 
 ## 3.7 上下文共享与压缩
 

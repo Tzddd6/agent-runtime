@@ -1,8 +1,8 @@
 # 在线实验驱动与复核
 
-设计开发报告第 6 章的系统测量使用 Step，应用批量与架构对照使用 DeepSeek。以下保留早期发布工单的操作方法，正式实验数据见[论文图表索引](../../REPORT.md)。重跑在线实验可能产生费用。
+这里记录早期合成发布工单的运行方法。正式实验的系统测量使用 Step，应用批量与架构对照使用 DeepSeek，结果见[论文图表索引](../../REPORT.md)。在线重跑会产生模型调用费用。
 
-用合成发布工单比较全量读取和按引用读取的产物、模型用量与耗时，并核对工作包从准入到交付的资源结算。Step 真实模型实验只在 NN 上运行：实验驱动和 `aiosd` 在 NN 上执行，通过 API 请求 Step 服务端推理；离线 80ms 回环赛道不用于模型实验。预检、配对、续跑、复测、服务数对照和在线准入共六次运行。
+实验比较全量读取与按引用读取的产物、模型用量和耗时，记录工作包从准入到交付的资源消耗。实验驱动和 `aiosd` 在同一台测试机上运行，推理由 Step API 完成。80 ms 回环模型只用于离线测试。
 
 在仓库根目录运行 `python3 -B tools/check_results.py` 可复核[脱敏数据](../../docs/IMPACT.md#口径与复核)。下文的完整复算需原始回执。
 
@@ -50,15 +50,21 @@ systemd-run --user --pipe --wait --collect -p Delegate=yes -p CPUQuota=200% \
 
 ### 离线复核
 
-两批正常完成时传两个目录。本轮首批曾中断，按下方第二条命令传三个目录。
+两批连续完成时，分析程序读取两个结果目录。归档的 20 对样本中，首批在种子 8600 处中断，首批、续跑和复测结果分别保存在三个目录。
 
 ```bash
 # 正常两批
 python3 -B tools/live/analyze_live.py "$PAIRED" "$REPLICATION"
-# 本轮 20 对，依次传 paired-v1、paired-rest-v1 和 replication-v1
+# 归档批次按 paired-v1、paired-rest-v1、replication-v1 排列
 python3 -B tools/live/analyze_live.py "$INTERRUPTED" "$RESUMED" "$REPLICATION"
 python3 -B tools/live/context_scale.py "$SCALE"
 python3 -B tools/live/live_matrix.py "$ONLINE"
 ```
 
-种子 8600 的全量组已发两次请求，第二次上游返回 503。首臂缺追踪检查和最终汇总，38 条系统调用未对账。保留原目录，用 `--resume-first` 指向首臂 JSON，跳过该臂，续跑其余 19 臂，最多 38 次。合并复核应显示 `unchecked = [[8600, "full"]]` 和 `incomplete_sessions = ["paired-v1"]`。其他中断先对账，禁止盲目重发。停用独立入口即可结束实验，生产配置和模型选择保持原样。
+### 中断记录与续跑
+
+种子 8600 的全量组发出两次请求，第二次收到 HTTP 503。追踪检查和最终汇总未完成，38 条系统调用未对账。
+
+保留中断目录，用 `--resume-first` 指向该组 JSON，跳过已发起的组，继续其余 19 组，最多再调用 38 次。合并复核结果应包含 `unchecked = [[8600, "full"]]` 和 `incomplete_sessions = ["paired-v1"]`。
+
+其他中断需先对账再决定是否重发。实验结束时停用独立入口，保持生产配置和模型选择不变。

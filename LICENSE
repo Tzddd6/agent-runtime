@@ -23,10 +23,15 @@ SOFTWARE.
 ---
 Scope of the licenses
 
-The MIT License above applies to the team's original source code. The
-separate documentation license below covers the team's original README,
-technical documentation, VIEG Runtime design and development report (PDF),
-and original figures, including those in the report.
+The MIT text above applies to the original source code of VIEG Runtime.
+"AIOS Kernel Project Contributors" is the project's historical copyright
+notice. It is retained here to preserve attribution.
+
+For this release, the project's original documentation is licensed
+separately under CC BY-SA 4.0. This includes the README, the design and
+development report (PDF), other technical documentation and original
+figures. The MIT reference to associated documentation does not extend
+the source-code grant to these separately licensed works.
 
 Documentation: Copyright (c) 2026 VIEG Runtime project contributors
 (戴子涵、陈鹏、卢宇翔). Licensed under the Creative Commons
