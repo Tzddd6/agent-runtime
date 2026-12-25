@@ -5,7 +5,7 @@
 <p align="center">
   <a href="REPORT.md"><img src="https://img.shields.io/badge/Version-v1.0-315D93?style=flat-square&labelColor=374151" alt="v1.0"></a>
   <a href="docs/TECHNICAL_REPORT.md"><img src="https://img.shields.io/badge/Platform-openEuler_24.03_LTS-356B9E?style=flat-square&labelColor=374151" alt="openEuler"></a>
-  <a href="rust/crates/"><img src="https://img.shields.io/badge/Rust-12_Crates_%7C_75.6K_LOC-46688A?style=flat-square&labelColor=374151" alt="Rust"></a>
+  <a href="rust/crates/"><img src="https://img.shields.io/badge/Core-Rust-46688A?style=flat-square&labelColor=374151" alt="Core: Rust"></a>
   <a href="#项目信息"><img src="https://img.shields.io/badge/OS_Comp-proj3-385777?style=flat-square&labelColor=374151" alt="官方赛题 proj3"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/Code-MIT-526D82?style=flat-square&labelColor=374151" alt="Code: MIT"></a>
   <a href="#开源许可"><img src="https://img.shields.io/badge/Docs-CC_BY--SA_4.0-46688A?style=flat-square&amp;labelColor=374151" alt="Docs: CC BY-SA 4.0"></a>
@@ -165,7 +165,7 @@ LangGraph 1.3.3 提供工作流编排、检查点和节点缓存。AIOS 将智�
 跨框架对照选取官方 **LangGraph 1.3.3**（配合 `langgraph-checkpoint-sqlite 3.2.0` 同步检查点），同时设置两条基线以区分原生框架与补齐外围防护后的差距：
 
 - **LangGraph 原生组（Stock）**：使用 `StateGraph`、同步 SQLite 检查点与常规 Python 子进程执行测试，不含额外隔离与防重代码。
-- **LangGraph 加固组（Hardened）**：在原生组基础上增加 80 行应用层代码（66 行发布去重表 + 14 行复用同一 AIOS Worker 沙箱的包装），验证 VIEG 相对强基线的净收益。
+- **LangGraph 加固组（Hardened）**：在原生组基础上增加发布去重表，并复用与 VIEG 相同的 Worker 沙箱执行测试和 ZIP 复验。
 
 ### 核心指标
 
@@ -340,9 +340,7 @@ Rust 离线回归：
 
 ## 源码与文档导航
 
-受控清单 `FILES.sha256` 登记了 **13,427** 个文件。`rust/crates/` 下 12 个自研模块共 175 个 Rust 文件、**75,556** 行。其中 `src/` 为 63,468 行（含模块内测试），构建脚本 `build.rs` 为 40 行，独立测试、基准与示例合计 12,048 行。统计不含 `rust/vendor/`。
-
-`aios/`、`runtime/` 和 `cerebrum/` 共有 113 个 Python 文件、15,832 行。其他 Python 代码主要用于回归测试、基准驱动、框架对照和离线复算，分布在 `tests/`、`tools/`、`benchmarks_v2/` 和 `baselines/` 等目录。
+运行时核心位于 [rust/crates/](rust/crates/)。可从 [aiosd](rust/crates/aios-web/src/bin/aiosd.rs) 追踪请求如何进入调度器，再看 [aios-worker](rust/crates/aios-worker/src/bin/aios-worker.rs) 如何执行隔离任务。
 
 ```text
 agent-runtime/
@@ -374,13 +372,23 @@ agent-runtime/
 | 实验与复现 | [实验索引](REPORT.md) · [架构对照](docs/CLASSIC_ARCH_COMPARISON.md) · [专项基准](docs/IMPACT.md) · [订单复验](docs/native-engineering-demo.md) |
 | 开源与合规 | [AI 工具使用说明](docs/AI_USAGE.md) · [开源许可](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md) |
 
-## 研发过程与版本记录
+## 研发历程
 
-三批正式实验均在运行前登记方案。[报告第 7 章](docs/VIEG-Runtime-设计开发报告.pdf)记录了沙箱兼容、计数持久化和动态任务缓存键等问题的排查过程。
+按[报告第 4 章](docs/VIEG-Runtime-设计开发报告.pdf#page=26)划分，项目经历四个阶段。三轮正式实验均先登记方案，再归档结果。
 
-赛事 GitLab 平台关闭公开注册后，部分队员无法使用个人账号参与协作。团队主要在 GitHub 开发，由队伍账号向赛事 GitLab 同步交付版本。报告图 4-1 统计 GitHub 开发仓库主线的提交记录。
+<table>
+  <thead><tr><th width="145">2026 年</th><th width="110">阶段</th><th>主要工作与成果</th></tr></thead>
+  <tbody>
+    <tr><td>11.01–11.25</td><td>原型开发</td><td>用 Python 标准库实现任务编排、并发限制和超时终止。</td></tr>
+    <tr><td>12.03–12.15</td><td>核心重写</td><td>用 Rust 重写核心，在 openEuler 上实现沙箱、共享内存、联合调度和崩溃恢复，归档<a href="docs/data/v2_formal/">首轮系统测量</a>。</td></tr>
+    <tr><td>12.15–12.16</td><td>应用验证</td><td>接入 DeepSeek，运行 128 项批量任务。四个仓库的<a href="docs/data/v3_formal/nn_v3/repo_repair_app/summary.json">三阶段修复</a>共 12 个阶段，全部通过单元测试和 ZIP 复验。</td></tr>
+    <tr><td>12.16 至交稿</td><td>对照与交付</td><td>改进缓存键与上下文摘要，在相同资源预算下对比 LangGraph 原生组与加固组，完成<a href="docs/data/v4_2_arch_comparison/audit_report_v4_4.json">第三轮离线复核</a>。</td></tr>
+  </tbody>
+</table>
 
-[GitHub 开发仓库](https://github.com/Tzddd6/agent-runtime) · [正式参赛 GitLab 仓库](https://gitlab.eduxiji.net/T2026181239912994/project3328599-424673)
+因赛事平台关闭公开注册，团队在 [GitHub 开发仓库](https://github.com/Tzddd6/agent-runtime) 协作开发，由队伍账号同步至[赛事 GitLab](https://gitlab.eduxiji.net/T2026181239912994/project3328599-424673)。报告图 4-1 统计了 2026 年 11 月 1 日至 12 月 16 日 GitHub 主线的 151 次提交。
+
+[报告第 7 章](docs/VIEG-Runtime-设计开发报告.pdf#page=39)记录了沙箱兼容、计数持久化和动态任务缓存键等问题的排查过程。
 
 <a id="项目信息"></a>
 
@@ -410,5 +418,3 @@ agent-runtime/
 - **源代码**：团队自研源代码采用 [MIT 许可证](LICENSE)。
 - **文档**：团队原创的 README、设计开发报告、技术文档和原创图表采用 [知识共享署名—相同方式共享 4.0 国际许可协议（CC BY-SA 4.0）](https://creativecommons.org/licenses/by-sa/4.0/deed.zh-hans)。
 - **第三方材料**：依赖、引用图文、外部基准与数据保留各自的版权与许可，详见[第三方来源说明](THIRD_PARTY_NOTICES.md)。
-
-© 2026 VIEG Runtime 项目组（戴子涵、陈鹏、卢宇翔）
