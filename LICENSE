@@ -21,10 +21,31 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ---
+Scope of the licenses
+
+The MIT License above applies to the team's original source code. The
+separate documentation license below covers the team's original README,
+technical documentation, VIEG Runtime design and development report (PDF),
+and original figures, including those in the report.
+
+Documentation: Copyright (c) 2026 VIEG Runtime project contributors
+(戴子涵、陈鹏、卢宇翔). Licensed under the Creative Commons
+Attribution-ShareAlike 4.0 International License (CC BY-SA 4.0).
+https://creativecommons.org/licenses/by-sa/4.0/
+Legal code: https://creativecommons.org/licenses/by-sa/4.0/legalcode
+
+When sharing the documentation, credit the authors, link to the license,
+and indicate changes. Share adaptations under the same license or a
+compatible license as provided in the legal code. These terms do not
+revoke rights already granted for earlier releases.
+
+Third-party code, figures, quotations, datasets and benchmark material
+remain subject to their respective terms. See THIRD_PARTY_NOTICES.md.
+
 Third-Party Architectural References & Open Benchmark Acknowledgments:
 1. AIOS / Cerebrum Architecture Reference:
-   Inspired by the open-source research ecosystem `agiresearch/AIOS` (COLM 2025)
-   and `agiresearch/Cerebrum` (NAACL 2025), originally licensed under MIT / Apache-2.0.
+   Architecture inspired by `agiresearch/AIOS` (COLM 2025)
+   and `agiresearch/Cerebrum` (NAACL 2025). References do not grant a license to upstream code.
 2. Public Evaluation Benchmarks Referenced in `tools/`:
    - `THUDM/AgentBench` (OS Interaction dataset, Apache-2.0 License)
    - `sierra-research/tau2-bench` (Airline customer service benchmark, MIT License)

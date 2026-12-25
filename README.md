@@ -7,31 +7,47 @@
   <a href="docs/TECHNICAL_REPORT.md"><img src="https://img.shields.io/badge/Platform-openEuler_24.03_LTS-356B9E?style=flat-square&labelColor=374151" alt="openEuler"></a>
   <a href="rust/crates/"><img src="https://img.shields.io/badge/Rust-12_Crates_%7C_75.6K_LOC-46688A?style=flat-square&labelColor=374151" alt="Rust"></a>
   <a href="#项目信息"><img src="https://img.shields.io/badge/OS_Comp-proj3-385777?style=flat-square&labelColor=374151" alt="官方赛题 proj3"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-526D82?style=flat-square&labelColor=374151" alt="MIT"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/Code-MIT-526D82?style=flat-square&labelColor=374151" alt="Code: MIT"></a>
+  <a href="#开源许可"><img src="https://img.shields.io/badge/Docs-CC_BY--SA_4.0-46688A?style=flat-square&amp;labelColor=374151" alt="Docs: CC BY-SA 4.0"></a>
 </p>
 
 <p align="center">
-  <a href="docs/VIEG-Runtime-设计开发报告.pdf"><strong>设计开发报告 PDF</strong></a> &nbsp;|&nbsp;
-  <a href="#系统架构">系统架构</a> &nbsp;|&nbsp;
-  <a href="#性能评测">性能评测</a> &nbsp;|&nbsp;
-  <a href="#快速开始">快速开始</a> &nbsp;|&nbsp;
-  <a href="#实验复核">实验复核</a>
+  <a href="docs/VIEG-Runtime-设计开发报告.pdf"><strong>设计开发报告 PDF</strong></a> &nbsp;·&nbsp;
+  <a href="#问题与设计">问题与设计</a> &nbsp;·&nbsp;
+  <a href="#系统架构">系统架构</a> &nbsp;·&nbsp;
+  <a href="#性能评测">性能评测</a> &nbsp;·&nbsp;
+  <a href="#快速开始">快速开始</a> &nbsp;·&nbsp;
+  <a href="#实验复现">实验复现</a>
 </p>
 
-VIEG Runtime 是运行在 openEuler 用户态的多智能体执行时。Rust 主控进程 [aiosd](rust/crates/aios-web/src/bin/aiosd.rs) 统一管理任务依赖、资源预算和故障恢复。
+VIEG Runtime 在 openEuler 24.03 LTS 用户态运行。Rust 主控进程 `aiosd` 负责调度和记账，独立工作进程 `aios-worker` 执行受限任务，应用通过 HTTP 或 Python SDK 接入。
 
-订单服务把免基础运费的门槛从 50 元调到 75 元。定价和退款规则没有变化，还要让三个智能体各修一遍吗？
+订单服务 `order_service` 把包邮门槛从 50 元调到 75 元，只有运费规则发生变化。运行时核对定价、退款节点的依赖和授权代次，复用仍有效的补丁，只重算运费节点。合并后，独立判题器解包复测。该次[增量修复与复测](docs/data/v4_2_arch_comparison/nn_v4_4_arch/exp2_e2e_order_service/exp2_stages.jsonl)用时 **5.010 秒**。
 
-VIEG Runtime 用**可验证增量执行图**（Verifiable Incremental Execution Graph）记录任务依赖、输入和验证结果。运行时核对缓存代次和依赖摘要，复用定价与退款的补丁，只重修运费。三份结果合并后，交付包仍须独立解包复测。在[双仓库实验的订单服务阶段](docs/data/v4_2_arch_comparison/nn_v4_4_arch/exp2_e2e_order_service/exp2_stages.jsonl)，这次修改连同复测用时 **5.010 秒**。
+**可验证增量执行图**（Verifiable Incremental Execution Graph，VIEG）将任务依赖、执行键和验证结果关联起来。若进程在写出 ZIP 后、提交状态前中断，系统结合预写日志（WAL）、副作用账本和进程状态，判断应复用产物、接管任务，还是暂停并请求人工核实。
 
-| 独立实验 | 实测结果 |
-| :--- | :--- |
-| 调度 | 按时交付量提升 **20.88%**。576 个合成工作包中，Joint 按时完成 220 个，FIFO 为 182 个。 |
-| 共享 | PSS 降低 **87.71%**。32 个进程读取同一份 8 MiB 数据，合计从 428.44 降至 52.64 MiB。 |
-| 修复 | 耗时缩短 **52.3%**。双仓库修改与撤销重验合计从 LangGraph 原生组的 69.354 秒降至 33.112 秒。 |
-| 恢复 | **0 次**重复发布。写出文件后中断，三轮均恢复运行，其中两轮通过 ZIP 复验。 |
+## 问题与设计
 
-[查看实验条件与原始证据](REPORT.md)
+模型请求在等待外部响应时占用调用额度，本地编译和判题则消耗 CPU 与内存。计算资源可以归还，已消耗的调用额度无法退回。调度器需要同时考虑这两类约束和任务截止时间。
+
+<details>
+<summary><strong>现有工作与设计取舍</strong></summary>
+
+- **应用层编排**　LangGraph 1.3.3 提供图编排、检查点和节点缓存。本项目的原生对照组使用同步 SQLite 检查点，另设加固组处理测试隔离与外部发布去重。
+- **智能体系统**　AIOS 将智能体请求、上下文与模型调度组织为系统服务。VIEG 关注工程任务中的资源准入、结果复用和交付一致性。
+- **Linux 原语**　内核提供资源组、命名空间、文件描述符和系统调用过滤。任务依赖、租户授权代次与交付回执则由运行时管理。
+
+</details>
+
+[设计开发报告第 2.2 节](docs/VIEG-Runtime-设计开发报告.pdf)讨论相关工作。下表列出五个具体问题及其处理方式。
+
+| 实际问题 | 已有机制及局限 | VIEG 的处理方式 |
+| :--- | :--- | :--- |
+| 局部需求变化 | 工作流检查点与普通节点缓存难以在动态规划与静态重跑间准确匹配，且缺乏策略撤权联动 | 计算 8 字段 `ExecutionKey` 并结合 `NodeVerifier` 独立复验与 `epoch` 校验，仅重算受影响节点 |
+| 多任务资源竞争 | FIFO、EDF 等单一维度策略难以同时权衡可回收 CPU/内存、不可回收调用额度与截止时间 | `Joint`（`joint2`）滚动时域联合调度，按预计释放时刻模拟多组候选顺序并补偿长任务 |
+| 上下文冗余复制 | 跨进程按值拷贝或经 HTTP 传递大块上下文，导致物理内存与 IPC 传输量随读者数线性增长 | `memfd` 四重不可变密封，经 `AF_UNIX` + `SCM_RIGHTS` 传递只读描述符；模型输入经 `BudgetView` 裁剪 |
+| 中断后重复写入 | 工作流检查点落盘与外部文件写出存在时间差；仅凭 PID 检查无法排除内核 PID 复用 | 增量 WAL 配合 `SideEffectLedger` 两阶段记录，结合 `cgroup.procs` 与 `pidfd_open` 接管存活进程，不可判状态转人工 |
+| 智能体执行异常 | 应用层异常捕获无法限制子进程 CPU、内存或越权外联；本次 openEuler 测试环境未启用 Landlock | `clone3` 原子入 `cgroup v2` 委派子树，无 Landlock 时自动切换非特权命名空间、`pivot_root` 与 `seccomp-BPF` |
 
 ## 系统架构
 
@@ -40,160 +56,295 @@ VIEG Runtime 用**可验证增量执行图**（Verifiable Incremental Execution 
 </p>
 
 <p align="center">
-  <strong>图 3-1</strong>　VIEG Runtime 总体架构（设计开发报告第 3.2 节）
+  <strong>图 3-1</strong>　VIEG Runtime 总体架构（对应设计开发报告第 3.2 节）。蓝色实线表示工作流执行路径，蓝色虚线表示验证通过后的缓存复用路径，橙色虚线表示主控重启后的恢复路径。
 </p>
 
-沿图中的三条路径看一次执行。
+上层应用通过 Python SDK 或 HTTP 提交请求：单个工作流由 `run` 进入执行引擎，批量工作包经 `admit-batch` 由调度器准入。主控进程 [aiosd](rust/crates/aios-web/src/bin/aiosd.rs) 负责图编排、预算记账、缓存核验、权限撤销与 WAL 落盘；模型请求经 [aios-model-service](rust/crates/aios-model-service/src/server.rs) 统一路由、限流与计费；不可信补丁执行、单元测试和 ZIP 独立复验在受限子进程 [aios-worker](rust/crates/aios-worker/src/bin/aios-worker.rs) 中完成。
 
-- **蓝色实线 · 执行**　单个工作流由 `run` 提交。批量请求走 `admit-batch`，由 [Joint](docs/JOINT.md) 综合 CPU、内存、模型调用预算和截止时间选择首批任务。Linux 调度线程并落实进程限额。
-- **蓝色虚线 · 复用**　就绪节点先核对执行键和验证记录。输入、依赖及授权仍然有效时，运行时直接提交已验证结果。
-- **橙色虚线 · 恢复**　主控进程重启后读取预写日志和副作用账本。已确认的交付不再写入，缺少可靠回执的操作暂停并转人工核实。
+### 统一执行抽象与生命周期管理
 
-### 谁来决定哪些任务先启动？
+多智能体执行中，若任务状态仅保存在应用内存，节点取消或失败后很容易遗留后台子进程、共享内存映射或通信权限。VIEG 定义了**统一智能体执行对象**（Agent Execution Object, **AEO**），将任务状态机、资源配额、进程句柄与访问权限绑定在同一记录中。
 
-CPU 和内存会在任务结束后释放，已经消耗的模型调用额度无法返还。[Joint](rust/crates/aios-scheduler/src/joint2.rs) 根据在途任务的预计释放时刻推演多种顺序，只派发当前批次。进程启动后，Linux 负责调度线程，cgroup v2 限制各执行组的资源用量。
+- **八态生命周期与故障边界**：[dag.rs](rust/crates/aios-workflow/src/dag.rs) 定义了 `TaskState` 的 8 种状态：`Waiting`、`Running`、`Succeeded`、`Failed`、`IsolatedSkipped`、`Unschedulable`、`Interrupted`、`ManualReview`。当上游处于 `Failed`、`IsolatedSkipped`、`Unschedulable` 或 `ManualReview` 时，依赖它的节点进入 `IsolatedSkipped`，无关分支可继续执行。
+- **资源与权限统一绑定**：[aeo.rs](rust/crates/aios-workflow/src/aeo.rs) 中的 `CapabilityRegistry` 为每次执行登记 `CapabilityHandle`，关联租户 ID、策略代次 `epoch`、PID、`cgroup_path`、`memfd` 标识与 IPC 令牌。执行单条或租户级 `revoke` 时，先在互斥锁内标记撤销并克隆清理句柄，解锁后再回收通信权限、共享租约与受管进程，避免回调死锁。
+- **模型、工具与系统资源协同管理**：一次节点执行所需的模型调用配额、主机 CPU/内存限额和工具沙箱边界分别由 `aios-scheduler`、`aios-model-service`、`aios-cgroup` 与 `aios-worker` 协同落实，统一挂靠在当前任务的 AEO 标识之下。
+- **系统级可观测性与控制面**：[vieg_api.rs](rust/crates/aios-web/src/bin/aiosd/vieg_api.rs) 暴露了 `/api/v2/*` 控制与观测接口，支持查询工作流状态（`/api/v2/workflows/status`）、租户预算（`/api/v2/tenants/budget`）、授权台账（`/api/v2/capabilities`）、缓存统计与审计日志（`/api/v2/vec/stats`、`/api/v2/vec/audit-log`）以及副作用状态（`/api/v2/side-effects`）。在[控制台](http://127.0.0.1:18892/console/)查看执行与复测记录。周期采样可能漏掉极短进程的峰值。
+
+### 可验证增量执行
+
+直接按节点名称复用历史结果存在两类风险：运行期动态插入规划节点会改变拓扑边，导致后续静态重跑命中失败；若仅忽略拓扑边而不校验输入摘要与授权代次，又可能误用过期补丁。
+
+- **动态任务生成与拓扑校验**：[engine.rs](rust/crates/aios-workflow/src/engine.rs) 与 [dag.rs](rust/crates/aios-workflow/src/dag.rs) 支持规划节点在运行期返回 `spawn_tasks` 动态扩展工作流。运行时经 `WorkflowDag::spawn_batch` 校验节点格式、工具边界、单图 100 节点上限及无环性（`detect_cycle`）后合入执行图；主控重启后通过 `recover_spawn_tasks` 从检查点恢复已生成的子任务。
+- **双层核验缓存（VEC）**：[contracts.rs](rust/crates/aios-proto/src/contracts.rs) 定义 `ExecutionKey`（租户、策略代次 `epoch`、节点 ID、规范任务摘要、上下文根摘要、输入摘要及模型/工具/验证器版本），其中 `self_contained_key` 剥离临时规划依赖边，使动态生成节点与后续增量重跑可算出同一缓存键。[vec_store.rs](rust/crates/aios-storage/src/vec_store.rs) 将提交记录、统计计数与审计表持久化于 SQLite WAL；命中前必须同时满足未被撤销、`epoch` 不低于租户下界、输出 SHA-256 校验一致且通过 `NodeVerifier` 复验。策略升级后可按 `epoch` 批量阻断旧记录复用。
+
+### 多资源联合调度
+
+在主机 CPU、内存和外部模型调用额度同时受限时，FIFO 容易让大任务阻塞后续紧急任务，EDF 和最少调用优先（`fewest`）则容易在额度紧张时饿死需要多次模型调用的长任务。
+
+[joint2.rs](rust/crates/aios-scheduler/src/joint2.rs) 实现了滚动时域多资源联合调度器 **Joint**（实验配置与日志中标识为 `joint2`）。调度器在每次任务到达或释放资源时，结合 [balanced.rs](rust/crates/aios-scheduler/src/balanced.rs) 的指数平滑耗时校准，从候选窗口（最多 32 项）按七种规则排序，每序取前三个可启动项，去重后保留至多八个候选，分别推演单项置顶和两项组合，在本地副本上按事件顺序推演 CPU 和内存的释放时刻（不补回已消耗的调用额度），以预计按时完成包数为主目标、以客户公平与长任务补偿为次目标，仅派发当前批次。设计细节见 [docs/JOINT.md](docs/JOINT.md)。
 
 <p align="center">
   <img src="docs/fig-6-8.png" alt="图 6-8 并发准入执行时序" width="740">
 </p>
 
 <p align="center">
-  <strong>图 6-8</strong>　五个作业同时到达。两组各拒绝同一项超预算请求。Joint 延后重任务，使四项预算内任务全部按期完成（4/4 vs FIFO 2/4）。
+  <strong>图 6-8</strong>　5 个作业同刻到达时的并发准入时序（对应设计开发报告第 6.4.3 节）。两组策略均拒绝同一项超预算请求；FIFO 先执行重任务导致 U1、U2 错过截止时刻（按时完成 2/4），Joint 将重任务推迟至 4.444 s 启动，使 4 项预算内任务全部按期完成（4/4）。
 </p>
 
-### 旧补丁还能用吗？
+### 上下文管理与进程通信
 
-[执行对象 AEO](rust/crates/aios-workflow/src/aeo.rs) 记录任务状态和资源授权。[执行缓存 VEC](rust/crates/aios-storage/src/vec_store.rs) 核对输入、依赖摘要和授权代次。即使输入完全相同，撤销旧代次后也不能继续复用旧补丁。
+跨进程传递代码快照和日志涉及两类不同开销：进程间复制推高宿主机物理内存与 IPC 带宽，全量拼接历史日志推高模型提示词 Token 消耗。VIEG 将两者解耦处理：
 
-### 多个智能体如何共享上下文？
+- **密封共享内存与描述符传递**：[shared_arena.rs](rust/crates/aios-storage/src/shared_arena.rs) 使用 `memfd_create` 写入快照并施加 `F_ADD_SEALS` 四重不可变封印（禁止写入、截断、扩容及修改封印），经 [unix_fd.rs](rust/crates/aios-ipc/src/unix_fd.rs) 通过 `AF_UNIX` 套接字的 `SCM_RIGHTS` 传递只读文件描述符，并在收发前用 `SO_PEERCRED` 核验对端 PID、UID、GID。
+- **提示词预算裁剪（BudgetView）**：[aios-proto/src/lib.rs](rust/crates/aios-proto/src/lib.rs) 中的 `BudgetView` 在构造模型输入时按预算保留任务目标、约束、摘要、错误信息等核心字段及原文引用 `_context_ref`，裁剪冗余中间文本，与底层共享内存的物理页节省分开计量。
+- **持久化消息邮箱**：[aios-ipc/src/lib.rs](rust/crates/aios-ipc/src/lib.rs) 提供按租户隔离的持久化 `Mailboxes`，消息携带 `Envelope`、正文和 SHA-256 引用摘要，支持基于令牌的访问校验、确认应答（`/api/v2/ipc/ack`）及断连恢复投递。
 
-本机进程通过 [Unix socket](rust/crates/aios-ipc/src/unix_fd.rs) 传递文件描述符，只读映射同一份密封的 memfd 快照。模型输入则由 BudgetView 按预算保留关键字段、摘要和原文引用。[查看共享与隔离机制](docs/TECHNICAL_REPORT.md)
+[显式上下文接口](docs/NN_ARCHITECTURE.md#资源压力与共享上下文)传递租户与代次。工作流自动写入节点产物时，使用默认存储域和授权读者列表。增量缓存另行核验租户、代次及摘要。
 
-### 中断后会再发一份吗？
+### 资源隔离与故障恢复
 
-如果 ZIP 已写出，主控进程却在提交状态前退出，[恢复协调器](rust/crates/aios-workflow/src/reconciler.rs) 会核对[发布账本](rust/crates/aios-storage/src/side_effect_ledger.rs)。已确认的交付不再写入，外部状态不明时转人工核实。1,087 个故障事件中，27 个操作进入人工确认。
+- **内核隔离与资源控制**：[cgroup_v2.rs](rust/crates/aios-cgroup/src/linux/cgroup_v2.rs) 在委派给普通用户的 `cgroup v2` 子树下为智能体和执行实例建组，传入租户时再按租户分层，限制 `cpu.max`、`memory.max` 与 `pids.max`；预热模板执行器 [zygote.rs](rust/crates/aios-worker/src/zygote.rs) 通过 `clone3` 携带 `CLONE_INTO_CGROUP` 让子进程创建时即进入目标资源组，消除入组前逃逸窗口；[aios-psi-preempt](rust/crates/aios-cgroup/src/bin/aios-psi-preempt.rs) 监听 PSI 压力并在高负载时通过 `cgroup.freeze` 短暂冻结后台组。在本次 openEuler 6.6 测试环境下，[sandbox.rs](rust/crates/aios-cgroup/src/linux/sandbox.rs) 与 [zip_namespace.rs](rust/crates/aios-cgroup/src/linux/sandbox/zip_namespace.rs) 在检测到 `ENOSYS` 时自动切换至非特权 User/Mount/Net/PID/IPC 命名空间、`pivot_root` 只读根目录、清理继承文件描述符、清空 Capabilities 与 `seccomp-BPF` 过滤，遵循默认拒绝原则。
+- **增量 WAL 与确定性恢复**：[checkpoint.rs](rust/crates/aios-workflow/src/checkpoint.rs) 以追加写 JSONL 记录节点提交与图状态；[side_effect_ledger.rs](rust/crates/aios-storage/src/side_effect_ledger.rs) 用 SQLite 维护外部操作的 4 状态机（`Prepared`、`Committed`、`Aborted`、`Uncertain`）。主控进程重启后，[reconciler.rs](rust/crates/aios-workflow/src/reconciler.rs) 按以下规则处置，避免猜测式重放：
+
+| 重启后核验到的状态 | 运行时处置方式 |
+| :--- | :--- |
+| 节点结果已提交且缓存与代次仍有效 | 直接复用已提交产物，继续推进后续依赖 |
+| 工作进程仍在运行且 `cgroup.procs` 与租约匹配 | 使用 `pidfd_open` 等待原进程退出并核验回执，不重复派发 |
+| 副作用账本已登记为 `Committed` | 复用既有交付回执，物理发布次数保持为 1 |
+| 处于 `Prepared` 或 `Uncertain` 且缺少可信外部回执 | 暂停自动重试，状态置为 `ManualReview` 转交人工确认 |
 
 ## 性能评测
 
-三组均在 openEuler 24.03 LTS 上运行，限用 2 vCPU、1 GiB 内存，共用 DeepSeek Flash 和同一套判题规则。订单与库存两个工程各跑一轮，先完成首次修复（S1），再**分别从 S1 的结果出发**执行增量修改（S2）和撤销重验（S3），不额外预热。
+### 实验环境与对照方法
+
+三批正式实验均在测量前登记脚本摘要与验收阈值，原始记录和审计脚本随仓库交付。
+
+- **主机 A（主评测机）**：openEuler 24.03 LTS（Linux `6.6.0-28`，8 vCPU、7.5 GiB、Python 3.12.15），受测进程经 `systemd-run --user` 限用 **2 vCPU、1 GiB 内存**，运行全部三批正式测试。
+- **主机 B（跨平台复现机）**：Ubuntu（Linux `7.0.0-48`，20 vCPU、14.98 GiB、Python 3.14.7），独立复现无需外部云模型的机制测试（共享内存、故障注入、调度消融与沙箱开销）。
+- **负载**　合成工作包与轨迹回放用于比较调度策略，微基准测量共享内存与沙箱开销，真实云模型用于应用修复，故障注入用于检验接管与发布语义。不同批次的收益分别统计。
+
+跨框架对照选取官方 **LangGraph 1.3.3**（配合 `langgraph-checkpoint-sqlite 3.2.0` 同步检查点），同时设置两条基线以区分原生框架与补齐外围防护后的差距：
+
+- **LangGraph 原生组（Stock）**：使用 `StateGraph`、同步 SQLite 检查点与常规 Python 子进程执行测试，不含额外隔离与防重代码。
+- **LangGraph 加固组（Hardened）**：在原生组基础上增加 80 行应用层代码（66 行发布去重表 + 14 行复用同一 AIOS Worker 沙箱的包装），验证 VIEG 相对强基线的净收益。
+
+### 核心指标
+
+下表按独立实验批次列出各核心指标的对照基线、实测结果与变化（原始记录见 [REPORT.md](REPORT.md)）：
+
+| 实验指标与负载 | 对照对象 | 对照结果 | VIEG | 变化 |
+| :--- | :--- | ---: | ---: | ---: |
+| 576 合成工作包按时交付数（`v2_formal`） | FIFO | 182 | **220** | +20.88% |
+| 576 工作包轨迹回放按时交付数（`repeat1`） | 三项机制全部关闭 | 182 | **338** | +85.71% |
+| 32 进程读 8 MiB 上下文总 PSS（openEuler） | 逐进程复制 | 428.44 MiB | **52.64 MiB** | −87.71% |
+| 32 进程读 8 MiB 跨进程 IPC 传输量（openEuler） | 逐进程复制 | 268.44 MB | **8,992 B** | −99.997% |
+| 32 进程读 8 MiB 上下文校验耗时（openEuler） | 逐进程复制 | 424.03 ms | **310.85 ms** | −26.69% |
+| 默认沙箱中位耗时（openEuler 第 1/2 轮，ABBA） | 关闭沙箱同负载 | 56.065 / 55.898 ms | **55.907 / 56.034 ms** | −0.28% / +0.24% |
+| 默认沙箱中位耗时（Ubuntu 复现，ABBA） | 关闭沙箱同负载 | 55.264 ms | **58.938 ms** | +6.65% |
+| 双仓库增量修改与撤销重验总耗时（S2+S3） | LangGraph 原生 / 加固组 | 69.354 / 43.634 s | **33.112 s** | −52.26% / −24.11% |
+| 双仓库六阶段模型调用次数（含重试） | LangGraph 原生 / 加固组 | 29 / 26 | **22** | −24.14% / −15.38% |
+| C1 执行中途 `SIGKILL` 恢复耗时 P95（`order_service`） | LangGraph 原生 / 加固组 | 5.954 / 5.696 s | **1.132 s** | −80.99% / −80.13% |
+| 128 项六智能体规则任务实付费用（`deepseek-flash`） | 无缓存无裁剪全量执行 | 3.63 元 | **0.95 元** | −73.83% |
+| 32 项代码修复批模型调用 / 总 Token（`deepseek-flash`） | 无缓存无裁剪全量执行 | 288 次 / 235,007 | **208 次 / 69,627** | −27.78% / −70.37% |
+
+补充机制验收：
+
+- **安全隔离探针**：openEuler 两轮与 Ubuntu 复现均实现 **300/300** 拦截（跨租户 80、撤权/沙箱/账本 95、HTTP 控制面 25、随机模糊 100）；双仓库默认路径隔离探测中，LangGraph 原生组存在 3/3 越权，加固组与 VIEG 均为 0。
+- **综合故障注入**：openEuler 两轮与 Ubuntu 复现中每轮 **1,087** 次事件全部按预期处置（含 27 项无回执操作按设计转人工），480 个已提交节点全部复用，20 个存活进程由 `pidfd` 接管，重复副作用、陈旧命中与越权均为 0；openEuler 两轮崩后 CPU 时间分别降低 41.31% 与 39.05%。
+- **跨智能体 IPC**：128 项任务中 1,537 条持久化消息 **100%** 送达且断连可恢复，中位延迟 2.185 ms，P95 延迟 **3.056 ms**（单条重启后恢复投递的最大延迟为 113.063 ms）。
+
+### 真实多智能体工程修复
+
+在 openEuler 24.03 LTS（2 vCPU、1 GiB、`deepseek-flash`）上，三组系统分别对订单服务 `order_service` 和库存账本 `inventory_ledger` 执行首次修复（S1）、局部需求变更（S2）与撤销旧授权后重验（S3），三组均不执行缓存预热，且共用同一语法反馈重试逻辑与独立 ZIP 判题规则。
 
 <p align="center">
   <img src="docs/fig-6-1.png" alt="图 6-1 双仓库端到端开销" width="720">
 </p>
 
 <p align="center">
-  <strong>图 6-1</strong>　双仓库六阶段端到端开销对比（以 LangGraph 原生组为 100%，耗时项仅统计 S2 增量修改与 S3 撤销重验阶段）。
+  <strong>图 6-1</strong>　双仓库六阶段端到端开销对比（对应设计开发报告第 6.2.1 节）。各项以 LangGraph 原生组为 100%；前三项覆盖 S1–S3 全部六阶段，耗时项仅累计 S2 增量修改与 S3 撤销重验。
 </p>
 
-| 两仓库合计 | 原生组 | 加固组 | VIEG |
+| 双仓库六阶段指标 | LangGraph 原生组 | LangGraph 加固组 | VIEG |
 | :--- | ---: | ---: | ---: |
-| ZIP 复验 | 6/6 | 6/6 | 6/6 |
-| 模型调用 | 29 | 26 | **22** |
-| 其中重试 | 5 | 4 | **0** |
-| 总 Token | 44,119 | 36,353 | **32,657** |
-| 费用（元） | 0.12 | 0.10 | **0.08** |
-| S2 + S3（秒） | 69.354 | 43.634 | **33.112** |
+| 单元测试与 ZIP 独立复验 | 6/6 | 6/6 | 6/6 |
+| 模型调用总次数（其中重试） | 29（5） | 26（4） | **22（0）** |
+| 总 Token 消耗 | 44,119 | 36,353 | **32,657** |
+| 实付结算费用（元） | 0.12 | 0.10 | **0.08** |
+| 订单服务 S1 首次修复耗时（s） | **12.001** | 13.886 | 15.632 |
+| S2 增量修改 + S3 撤销重验合计耗时（s） | 69.354 | 43.634 | **33.112** |
+| 默认路径探针越权次数 | 3 | 0 | 0 |
 
-[LangGraph 加固组](baselines/langgraph/README.md)在原生组基础上加入隔离和发布去重。订单服务首次修复用时为 VIEG 15.632 秒、原生组 12.001 秒。上表耗时只计后两个阶段，费用和调用按全部六个阶段统计。
+在 `order_service` 首次修复中另设 3 处 `SIGKILL` 故障注入点（每组每点 3 轮），以及 C4 授权撤销检查：
 
-[逐阶段数据与故障样本](docs/CLASSIC_ARCH_COMPARISON.md) · [缓存消融与安全探针](REPORT.md) · [运行时架构](docs/TECHNICAL_REPORT.md)
+| 故障场景 | 指标 | LangGraph 原生组 | LangGraph 加固组 | VIEG |
+| :--- | :--- | ---: | ---: | ---: |
+| C1：节点运行中途终止 | 恢复耗时 P95（ms） | 5,954.27 | 5,696.28 | **1,131.79** |
+| C2：外部写入后、状态提交前终止 | 物理重复发布次数 | 3 | 0 | **0** |
+| C2：外部写入后、状态提交前终止 | 运行时恢复 | 3/3 | 3/3 | 3/3 |
+| C2：同一批次 | ZIP 独立复验 | 3/3 | 3/3 | 2/3 |
+| C2：外部写入后、状态提交前终止 | 恢复耗时 P95（ms） | 3,300.92 | 3,028.49 | **1,283.29** |
+| C3：上游审查已提交、发布前终止 | 恢复耗时 P95（ms） | 3,208.04 | 3,205.61 | **1,131.80** |
+| C4：撤销旧代次后同输入重跑 | 每轮拦截陈旧缓存数 | 本组未实现 | 本组未实现 | **5** |
+
+此外，在独立的多仓库应用批次（`v3_formal`，含 `order_service`、`inventory_ledger`、`rate_gateway`、`invoice_engine` 四个工程）中，12 个正式阶段全部通过单元测试与 ZIP 独立复验，S2 增量修改均复用 3 个未变更模块、耗时集中在 3.17–4.39 s，S3 共撤销 87 条授权并拦截 20 次陈旧请求。该批次在 S2 计时前包含独立缓存准备步骤，与上述双仓库零预热对照口径不同。详细逐阶段记录见 [docs/CLASSIC_ARCH_COMPARISON.md](docs/CLASSIC_ARCH_COMPARISON.md) 与 [REPORT.md](REPORT.md)。
+
+<details>
+<summary><strong>实验分析与适用范围</strong></summary>
+
+- **调度的代价**　在 576 个合成工作包中，Joint 相比 FIFO 多按时交付 38 个。在另一组轨迹回放消融中，保留缓存与裁剪、仅将 FIFO 换为 Joint，按时数从 318 增至 338，估算成本上升 6.83%。
+- **复用收益不外推至冷启动**：双仓库对照中，S2+S3 耗时下降 52.26% 来自未变节点缓存复用（命中 4 次）与撤权精准重算；在首次冷启动修复 `order_service` 时，VIEG 用时 15.632 s，高于原生组的 12.001 s。局部演化收益不能直接推算为首次执行加速比。
+- **两类上下文指标不可混用**：32 进程共享 8 MiB 上下文使 IPC 传输量从 268.44 MB 降至 8,992 B（−99.997%）、物理内存 PSS 降 87.71%，该机制优化的是本机跨进程传输与内存占用，不能换算为模型 Token 缩减；模型 Token 降幅来自 `BudgetView` 提示词裁剪与 VEC 复用（128 项任务 Token 降 85.29%，32 项代码修复批降 70.37%）。
+- **C1/C2/C3 恢复边界**：C1 的 1.132 s 来自持久化任务通过 `pidfd` 接管原进程，另测的 3 次非持久化不确定窗口（`C1_uncertain`）均以 4.89 ms P95 转入人工确认。C2 中 VIEG 3 轮运行时恢复与物理单写均为 3/3、重复发布为 0，但第 2 轮（`rep = 1`）因故障注入前上游模型生成的补丁未通过单测，最终 ZIP 独立复验为 **2/3**——恢复机制能保全已提交状态与防重语义，无法修正故障前已出错的补丁。
+- **已知局限与历史审计缺口**：系统当前面向单机部署，沙箱与宿主机共用内核；资源统计依赖周期轮询 `/proc`；双仓库跨框架对照每个仓库仅执行一轮且只覆盖单一模型。早期系统测量第二轮（`v2_formal/repeat2`）因重启前内存计数未落盘，仅留下 `1,172 / 2,351` 次重校验记录，[audit_report_v2.json](docs/data/v2_formal/audit_report_v2.json) 如实保留该未通过项；修复 SQLite 持久化后的独立应用批次 [audit_report_v3.json](docs/data/v3_formal/audit_report_v3.json) 中 `2,351 / 2,351` 次重校验全部通过。
+
+</details>
 
 <a id="运行一次工程修复"></a>
 
 ## 快速开始
 
-### 复现环境
+### 环境要求
 
-| 检查项目 | 所需环境 |
+| 使用场景 | 环境要求 |
 | :--- | :--- |
-| 清单与数据复核 | Python 3.11+，只需标准库。请在构建前执行。 |
-| 构建与控制台 | Linux x86-64，实测 openEuler 24.03 LTS SP4。准备稳定版 Rust、Cargo、C/C++ 工具链和 Python 开发包。Rust 依赖随仓库提供。 |
-| 隔离与资源回收 | 使用非特权账户、用户级 systemd 和已委派的 cgroup v2 子树。核对回执中的 `enforcement=cgroup_v2`。 |
-| 完整回归 | 另需 [Python 测试依赖](baselines/langgraph/requirements.lock)、同次构建的原生扩展和调度样例，见[回归环境](experiments/README.md#回归环境)。 |
+| 文件清单核对与实验数据复算 | Python 3.11+（仅需标准库），请在生成构建产物前执行 |
+| 离线编译与本地控制台演示 | Linux x86-64（正式测试于 openEuler 24.03 LTS `6.6.0-28`，构建与复测兼容 `24.03 LTS SP4`）、Rust/Cargo、C/C++ 工具链、Python 开发头文件；Rust 依赖全部随 `rust/vendor/` 提供 |
+| 内核硬隔离与资源组验证 | 非特权账户、用户级 systemd 及已委派的 `cgroup v2` 子树（核对执行回执中的 `enforcement=cgroup_v2`） |
+| 完整自动化回归 | 另需 [Python 测试依赖](baselines/langgraph/requirements.lock)、同次构建的 `_aios_native.so` 原生扩展及 `AIOS_TEST_CGROUP_ROOT`，见 [experiments/README.md](experiments/README.md#回归环境) |
 
-离线演示使用固定补丁，无需联网、GPU 或模型密钥。默认启动采用进程组管理，适合体验订单修复和 ZIP 交付。
+### 编译和运行
 
-### 构建与启动
-
-> **验证内核硬隔离**　先将 `AIOS_CGROUP_ROOT` 指向已委派给当前用户的专用 cgroup v2 子树，在下方 `aiosd` 启动命令末尾追加 `--cgroup-root "$AIOS_CGROUP_ROOT"`。提交订单后，检查执行回执中的 `enforcement=cgroup_v2` 和 `cgroup_path`。若显示 `process_group`，本次运行只验证了进程组模式。[查看独立复验步骤](docs/native-engineering-demo.md#验证发布中断后的恢复)
+请在**全新克隆的仓库根目录**先核对清单，再构建和测试。`verify_tree.py` 还会检查清单外文件，已有的 `rust/target/`、`__pycache__/` 或 `.pytest_cache/` 可能导致检查失败。离线演示使用固定补丁，无需网络、GPU 或云端模型密钥。
 
 ```bash
-# 1. 离线核对清单并复算实验数据（在生成 rust/target 前执行）
+# 1. 离线核对全部文件哈希并复算已归档实验数据（请在生成 rust/target 前执行）
 sha256sum -c --quiet FILES.sha256 && python3 -B tools/verify_tree.py --root .
 python3 -B experiments/verify.py
 
-# 2. 离线构建核心程序并启动 aiosd
+# 2. 离线编译主控进程与执行器等 5 个核心二进制
 export CARGO_TARGET_DIR="$PWD/rust/target"
 (cd rust && cargo build --release --offline --locked \
-  -p aios-web --bin aiosd -p aios-worker --bin aios-worker --bin aios-worker-v3 \
-  -p aios-model-service --bin aios-model-service -p aios-cgroup --bin aios-psi-preempt)
+  -p aios-web --bin aiosd \
+  -p aios-worker --bin aios-worker --bin aios-worker-v3 \
+  -p aios-model-service --bin aios-model-service \
+  -p aios-cgroup --bin aios-psi-preempt)
 
-AIOS_ENGINEERING_PYTHON="$(command -v python3)" AIOS_ENGINEERING_ROOT="$PWD" \
-  AIOS_ENGINEERING_ONLINE=0 AIOS_OFFLINE_CHAT=1 \
+# 3. 启动本地控制台（离线固定补丁模式）
+AIOS_ENGINEERING_PYTHON="$(command -v python3)" \
+AIOS_ENGINEERING_ROOT="$PWD" \
+AIOS_ENGINEERING_ONLINE=0 AIOS_OFFLINE_CHAT=1 \
   ./rust/target/release/aiosd --port 18892 --data-dir "$(mktemp -d)"
 ```
 
-打开 [`http://127.0.0.1:18892/console/`](http://127.0.0.1:18892/console/) 提交 `order_service`，查看失败断言与三模块补丁后下载 `<job_id>_delivery.zip`。解压至新目录运行 `PYTHONPATH="$PWD/src" python3 -B -m unittest discover -s tests -v`，应通过 3 个公开用例。中断恢复演示见 [`docs/native-engineering-demo.md`](docs/native-engineering-demo.md)。
+启动后在浏览器打开 `http://127.0.0.1:18892/console/` 提交 `order_service`，可查看初始失败断言、三模块补丁与复测过程，并下载 `<job_id>_delivery.zip`。解压后在包含 `src/` 与 `tests/` 的目录下运行 `PYTHONPATH="$PWD/src" python3 -B -m unittest discover -s tests -v`，应通过全部 3 个公开测试用例。
+
+> **验证内核硬隔离**　默认启动使用进程组。请先将 `AIOS_CGROUP_ROOT` 指向已委派的专用 cgroup v2 子树，再在上方启动命令末尾追加 `--cgroup-root "$AIOS_CGROUP_ROOT"`。确认回执包含 `enforcement=cgroup_v2` 和 `cgroup_path`。[发布恢复与并发复验](docs/native-engineering-demo.md#验证发布中断后的恢复)
 
 <a id="复核与测试"></a>
+<a id="实验复核"></a>
 
-## 实验复核
+## 实验复现
 
-| 核对内容 | 入口 |
-| :--- | :--- |
-| 文件与实验数据 | 先运行 `python3 -B tools/verify_tree.py --root .`，再运行 `python3 -B experiments/verify.py`。无需模型密钥。 |
-| 原生工程修复 | [aiosd 订单及 ZIP 复验](docs/native-engineering-demo.md)使用 `tools/validate_native_engineering.py`。`examples/` 演示 Python SDK 接口。 |
-| 报告代码 9-2 第 4、5 步 | 先读[回归环境](experiments/README.md#回归环境)，准备 Python 依赖、原生扩展、调度样例及 cgroup 委派。 |
+### 赛题要求与实验证据
 
-**论文验收结果**　738 项自动化测试全部通过，其中 Rust 440 项、Python 298 项。
+| 赛题与评测主题 | 对应实验与数据目录 | 审计与复算入口 | 说明与报告索引 |
+| :--- | :--- | :--- | :--- |
+| 4.1 国产 OS 适配与隔离 | [v2_formal/repeat1,2/suite4](docs/data/v2_formal/repeat2/suite4/part_d_overhead.json) · [host2_repro](docs/data/v2_formal/host2_repro/) | [verify_v2_evidence.py](tools/verify_v2_evidence.py) | 300 项安全探针 + openEuler/Ubuntu ABBA 沙箱开销（图 6-3） |
+| 4.2 动态任务与联合调度 | [part_a_same_info.json](docs/data/v2_formal/repeat2/suite4/part_a_same_info.json) · [fixed_batch.json](docs/data/v4_2_arch_comparison/nn_v4_4_arch/fixed_batch.json) | [verify_v2_evidence.py](tools/verify_v2_evidence.py) · [check_results.py](tools/check_results.py) | 576 工作包 8 策略矩阵、消融与 5 作业并发准入（图 6-6、6-7、6-8、6-12） |
+| 4.3 统一执行抽象与撤权 | [v3_formal/repo_repair_app](docs/data/v3_formal/nn_v3/repo_repair_app/summary.json) · [exp1_summary.json](docs/data/v4_2_arch_comparison/nn_v4_4_arch/exp1_crash_recovery/exp1_summary.json) | [verify_v3_evidence.py](tools/verify_v3_evidence.py) · [verify_v4_2_arch.py](tools/verify_v4_2_arch.py) | AEO 8 态绑定与 C4/S3 策略代次撤权拦截（图 3-2、6-2） |
+| 4.4 故障隔离与容错恢复 | [exp1_events.jsonl](docs/data/v4_2_arch_comparison/nn_v4_4_arch/exp1_crash_recovery/exp1_events.jsonl) · [v2_formal/suite3a](docs/data/v2_formal/repeat2/suite3a/summary.json) | [verify_v4_2_arch.py](tools/verify_v4_2_arch.py) · [verify_v2_evidence.py](tools/verify_v2_evidence.py) | 跨框架 C1–C3 崩溃恢复 + 1,087 次综合故障注入（图 6-4、6-5） |
+| 4.5 上下文共享与压缩 | [v2_formal/suite2](docs/data/v2_formal/repeat2/suite2/summary.json) · [v3_formal/suite1a,1b](docs/data/v3_formal/nn_v3/suite1a/summary.json) | [verify_v2_evidence.py](tools/verify_v2_evidence.py) · [verify_v3_evidence.py](tools/verify_v3_evidence.py) | 1–32 并发读 `memfd` 扩展性 + 128/32 批成本压缩（图 6-9、6-10） |
+| 4.6 复杂多智能体应用 | [exp2_stages.jsonl](docs/data/v4_2_arch_comparison/nn_v4_4_arch/exp2_e2e_order_service/exp2_stages.jsonl) · [repo_repair_app](docs/data/v3_formal/nn_v3/repo_repair_app/summary.json) | [verify_v4_2_arch.py](tools/verify_v4_2_arch.py) · [verify_v3_evidence.py](tools/verify_v3_evidence.py) | 双仓库跨框架 6 阶段对照 + 四仓库 12 阶段修复（图 6-1、6-2） |
+| 4.7 高效跨智能体通信 | [v3_formal/suite1a/ipc.jsonl](docs/data/v3_formal/nn_v3/suite1a/ipc.jsonl) · [v2_formal/suite2](docs/data/v2_formal/repeat2/suite2/summary.json) | [verify_v3_evidence.py](tools/verify_v3_evidence.py) · [check_results.py](tools/check_results.py) | 1,537 条持久化消息投递延迟 + `SCM_RIGHTS` 传输量（图 6-9、6-11） |
 
-分项复核与 Rust 测试命令如下。
+### 数据复算
+
+统一离线复核入口不依赖网络或外部模型密钥，可重算跨平台复现、应用批量、跨框架架构对照及七张补充基准表：
+
+```bash
+python3 -B experiments/verify.py
+```
+
+如需单独核对第三轮跨框架对照与早期专项七张补充表：
 
 ```bash
 d=docs/data/v4_2_arch_comparison
-python3 -B tools/verify_v4_2_arch.py --run-dir "$d"/nn_v4_4_arch \
-  --prereg "$d"/preregistration_v4_4_arch.json --skip-binary-files
+python3 -B tools/verify_v4_2_arch.py \
+  --run-dir "$d"/nn_v4_4_arch \
+  --prereg "$d"/preregistration_v4_4_arch.json \
+  --skip-binary-files
 python3 -B tools/check_results.py
-(cd rust && cargo test --workspace --offline --locked)
 ```
 
-<details>
-<summary><strong>查看论文验收结果与历史审计说明</strong></summary>
+加入 `--include-systems`（`python3 -B experiments/verify.py --include-systems`）可检查早期两轮完整系统数据；该命令预期因早期 `repeat2` `1,172/2,351` 历史重校验缺口返回非零退出码。
 
-- **论文验收**　Rust 440/440，Python 298/298，合计 **738/738**。交付版复测依赖外部历史材料，详见[复测记录与环境要求](experiments/README.md#回归环境)。
-- **历史审计**：早期系统测量第二轮（`v2_formal/repeat2`）因重启后内存计数未落盘，仅记录 `1,172 / 2,351` 次重校验，[`audit_report_v2.json`](docs/data/v2_formal/audit_report_v2.json) 如实保留未通过状态；修复持久化后的独立应用批次 [`audit_report_v3.json`](docs/data/v3_formal/audit_report_v3.json) 中 `2,351 / 2,351` 次重校验全部通过。
+### 自动化验收
+
+**论文验收结果**　738 项自动化测试全部通过，其中 Rust 440 项、Python 298 项。
+
+<details>
+<summary><strong>交付环境复测与跳过项</strong></summary>
+
+在 openEuler 24.03 LTS SP4 交付环境按 [回归环境](experiments/README.md#回归环境) 复测时，Rust 440 项、Python 295 项通过（合计 735 项通过、0 项失败），另有 `tools/nn/test_accept_readback.py` 中 3 项依赖仓库外历史 RC2/RC3 验收目录的用例按规则跳过，未计入通过数。
 
 </details>
 
+Rust 离线回归：
+
+```bash
+(cd rust && cargo test --workspace --offline --locked)
+```
+
+注：在 Rust 1.100.1 上编译器会对调度器中的 `fetch_update` 产生弃用告警，若额外开启 `RUSTFLAGS="-D warnings"` 会导致编译中止；默认离线回归不受影响，完整 Python 回归步骤见 [experiments/README.md](experiments/README.md#回归环境)。
+
 ## 源码与文档导航
 
-受控清单共 13,427 个文件，`rust/crates/` 下 12 个自研 Rust 模块共 75,556 行代码（不含第三方依赖）。
+受控清单 `FILES.sha256` 登记了 **13,427** 个文件。`rust/crates/` 下 12 个自研模块共 175 个 Rust 文件、**75,556** 行。其中 `src/` 为 63,468 行（含模块内测试），构建脚本 `build.rs` 为 40 行，独立测试、基准与示例合计 12,048 行。统计不含 `rust/vendor/`。`aios/`、`runtime/` 和 `cerebrum/` 共有 113 个 Python 文件、15,832 行。
 
 ```text
 agent-runtime/
-├── FILES.sha256 · README.md · REPORT.md  # 哈希清单、项目首页与实验图表索引
-├── rust/crates/ · rust/vendor/           # 12 个 Rust 核心模块与离线依赖
-├── aios/ · runtime/ · cerebrum/          # 修复应用、本地控制台与 Python SDK
-├── examples/                             # Python SDK 兼容示例，非 aiosd 验收入口
-├── baselines/langgraph/ · benchmarks_v2/ # LangGraph 1.3.3 基线与离线基准
-└── experiments/ · tests/ · tools/ · docs/ # 离线复核、回归测试、审计脚本与论文数据
+├── FILES.sha256 · README.md · REPORT.md  # 完整性校验清单、项目总览与实验图表索引
+├── LICENSE · THIRD_PARTY_NOTICES.md      # MIT 许可与第三方依赖/基线声明
+├── rust/
+│   ├── crates/                           # 12 个 Rust 核心模块（proto/cgroup/storage/memory/ipc/scheduler/worker/model-service/workflow/harmony/web/py）
+│   └── vendor/ · licenses/               # 离线构建第三方依赖快照与许可文本
+├── aios/ · runtime/ · cerebrum/          # 多仓库修复应用、本地控制台与 Python SDK 兼容层
+├── baselines/langgraph/ · benchmarks_v2/ # LangGraph 1.3.3 原生/加固对照基线与离线基准
+├── examples/                             # Python SDK 兼容示例（非 aiosd 验收入口）
+├── experiments/                          # 统一离线复核入口（verify.py）与工具分类说明
+├── tests/ · tools/                       # Python 回归测试、实验驱动、探针与审计脚本
+└── docs/                                 # 设计开发报告 PDF、架构与调度文档、AI 说明及三批原始实验数据（docs/data/）
 ```
 
-扩展阅读：[按章节追踪源码](docs/README.md) · [聊天与流式响应](docs/native-chat.md) · [早期专项基准](docs/IMPACT.md)
+文档索引：[设计开发报告 PDF](docs/VIEG-Runtime-设计开发报告.pdf) · [实验图表与证据索引](REPORT.md) · [按章节追踪源码](docs/README.md) · [系统设计与实现摘要](docs/TECHNICAL_REPORT.md) · [联合调度细则](docs/JOINT.md) · [双仓库与崩溃恢复明细](docs/CLASSIC_ARCH_COMPARISON.md) · [早期专项基准](docs/IMPACT.md) · [订单演示与中断复验](docs/native-engineering-demo.md) · [AI 工具使用说明](docs/AI_USAGE.md)
 
-## 代码托管与开发记录
+## 研发过程与版本记录
 
-赛事 GitLab 平台关闭公开注册后，部分队员无法使用个人账号参与仓库协作。团队主要在 GitHub 上协作开发和管理版本，再由队伍账号将阶段性成果同步至赛事指定的 GitLab 仓库。报告图 4-1 统计 GitHub 开发仓库主线的提交记录，赛事 GitLab 保存交付版本。
+三批正式实验在运行前登记方案，保留原始记录、已知缺口与复核条件。[报告第 7 章](docs/VIEG-Runtime-设计开发报告.pdf)记录了沙箱兼容、计数持久化和动态任务缓存键等问题的定位过程。
+
+赛事 GitLab 平台关闭公开注册后，部分队员无法使用个人账号参与协作。团队主要在 GitHub 开发，由队伍账号向赛事 GitLab 同步交付版本。报告图 4-1 统计 GitHub 开发仓库主线的提交记录。
 
 [GitHub 开发仓库](https://github.com/Tzddd6/agent-runtime) · [正式参赛 GitLab 仓库](https://gitlab.eduxiji.net/T2026181239912994/project3328599-424673)
 
-## 项目信息
+<a id="项目信息"></a>
 
-全国大学生计算机系统能力大赛操作系统设计赛（功能挑战赛道 A 级赛题） · 官方赛题编号 `proj3` · 参赛项目 `proj3-VIEG` · 面向多智能体的操作系统级执行时
+## 参赛信息与开源许可
 
-**哈尔滨工业大学（深圳）** · 不想变成男娘队（`T2026181239912994`）
+| 项目 | 内容 |
+| :--- | :--- |
+| 赛事与赛道 | 2026 年全国大学生计算机系统能力大赛 · 操作系统设计赛（中西部与华南区域赛）· OS 功能挑战赛道（A 级） |
+| 官方赛题 | `proj3` — 面向多智能体的操作系统级执行时（Agent Runtime） |
+| 参赛项目 | `proj3-VIEG`（VIEG Runtime） |
+| 参赛高校与队伍 | 哈尔滨工业大学（深圳） · 不想变成男娘队（队伍编号：`T2026181239912994`） |
+| 参赛成员 | 戴子涵、陈鹏、卢宇翔 |
+| 指导教师 | 夏文 |
+| 技术报告 | [docs/VIEG-Runtime-设计开发报告.pdf](docs/VIEG-Runtime-设计开发报告.pdf) |
 
-**队员**：戴子涵、陈鹏、卢宇翔<br>
-**指导教师**：夏文。
+**AI 工具使用**　OpenAI Codex 与 Google Antigravity 用于代码检索、改动起草、故障分析和文档核对。研发工具版本、交互实例及人工复核方式见 [AI 工具使用说明](docs/AI_USAGE.md)。
 
-自研代码采用 [MIT License](LICENSE)，第三方依赖与对比基线许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，AI 工具使用说明见 [docs/AI_USAGE.md](docs/AI_USAGE.md)。
+### 开源许可
+
+- **源代码**　团队自研源代码采用 [MIT 许可证](LICENSE)。
+- **文档**　团队原创的 README、设计开发报告、技术文档和原创图表采用 [知识共享署名—相同方式共享 4.0 国际许可协议（CC BY-SA 4.0）](https://creativecommons.org/licenses/by-sa/4.0/deed.zh-hans)。建议署名为“VIEG Runtime 项目组（戴子涵、陈鹏、卢宇翔）”。
+- **第三方材料**　依赖、引用图文、外部基准与数据保留各自的版权与许可，详见[第三方来源说明](THIRD_PARTY_NOTICES.md)。
