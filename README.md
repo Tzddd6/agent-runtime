@@ -20,16 +20,36 @@
   <a href="#实验复现">实验复现</a>
 </p>
 
-VIEG Runtime 运行在 openEuler 24.03 LTS 用户态，位于应用编排与 Linux 内核之间。应用通过 HTTP 或 Python SDK 提交任务。Rust 主控进程 `aiosd` 调度和记账，`aios-worker` 在受限环境中执行工具。
+VIEG Runtime 是运行在 openEuler 24.03 LTS 用户态的多智能体执行时，位于应用编排框架与 Linux 内核之间。它以智能体为资源管理单元，统一管理任务依赖、资源配额、上下文共享与故障恢复。
 
-| 按时交付量 | 进程总 PSS | 增量修改与撤销重验耗时 | 重复发布 |
-| :---: | :---: | :---: | :---: |
-| [**+20.88%**](docs/data/v2_formal/repeat1/suite4/part_a_same_info.json) | [**−87.71%**](docs/data/v2_formal/repeat2/suite2/summary.json) | [**−52.3%**](docs/data/v4_2_arch_comparison/nn_v4_4_arch/exp2_e2e_order_service/exp2_stages.jsonl) | [**0 次**](docs/data/v4_2_arch_comparison/nn_v4_4_arch/exp1_crash_recovery/exp1_summary.json) |
-| Joint 对比 FIFO<br>576 个工作包 | 共享与复制<br>32 个读者，8&nbsp;MiB | 对比 LangGraph 原生组<br>双仓库 | 写出后中断<br>3 轮 |
+<div align="center">
+  <table>
+    <thead>
+      <tr>
+        <th align="center">按时交付量</th>
+        <th align="center">进程总 PSS</th>
+        <th align="center">增量与撤销重验耗时</th>
+        <th align="center">重复发布</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td align="center"><a href="docs/data/v2_formal/repeat1/suite4/part_a_same_info.json"><strong>+20.88%</strong></a></td>
+        <td align="center"><a href="docs/data/v2_formal/repeat2/suite2/summary.json"><strong>−87.71%</strong></a></td>
+        <td align="center"><a href="docs/data/v4_2_arch_comparison/nn_v4_4_arch/exp2_e2e_order_service/exp2_stages.jsonl"><strong>−52.3%</strong></a></td>
+        <td align="center"><a href="docs/data/v4_2_arch_comparison/nn_v4_4_arch/exp1_crash_recovery/exp1_summary.json"><strong>0&nbsp;次</strong></a></td>
+      </tr>
+      <tr>
+        <td align="center">Joint 对比 FIFO<br>576 个工作包</td>
+        <td align="center">共享与复制<br>32 个读者，8&nbsp;MiB</td>
+        <td align="center">对比 LangGraph 原生组<br>双仓库</td>
+        <td align="center">写出后中断<br>3 轮</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
 
-订单服务 `order_service` 把包邮门槛从 50 元调到 75 元，只有运费规则发生变化。运行时核对定价、退款节点的依赖和授权代次，复用仍有效的补丁，只重算运费节点。合并后，独立判题器解包复测。该次[增量修复与复测](docs/data/v4_2_arch_comparison/nn_v4_4_arch/exp2_e2e_order_service/exp2_stages.jsonl)用时 **5.010 秒**。
-
-**可验证增量执行图**（Verifiable Incremental Execution Graph，VIEG）记录每个节点的依赖、执行键和验证结果。若进程写出 ZIP 后尚未提交状态就中断，运行时会核对预写日志（WAL）、发布回执和进程归属，再决定复用产物、接管任务或转人工确认。
+**可验证增量执行图**（Verifiable Incremental Execution Graph，VIEG）记录每个任务节点的输入、依赖、授权代次和执行结果。运行时根据资源余量与截止时间决定哪些任务先执行，依赖发生变化时核验已有结果，只重算受影响的节点。中断恢复时，主控进程核对预写日志（WAL）、进程租约和发布回执，避免重复写入。
 
 ## 问题与设计
 
@@ -91,6 +111,8 @@ LangGraph 1.3.3 提供工作流编排、检查点和节点缓存。AIOS 将智�
 - **动态任务生成与拓扑校验**：[engine.rs](rust/crates/aios-workflow/src/engine.rs) 与 [dag.rs](rust/crates/aios-workflow/src/dag.rs) 支持规划节点在运行期返回 `spawn_tasks` 动态扩展工作流。运行时经 `WorkflowDag::spawn_batch` 校验节点格式、工具边界、单图 100 节点上限及无环性（`detect_cycle`）后合入执行图；主控重启后通过 `recover_spawn_tasks` 从检查点恢复已生成的子任务。
 - **复用条件**　[执行键](rust/crates/aios-proto/src/contracts.rs)包含租户、策略代次、节点 ID、任务契约、上下文与输入摘要，以及模型、工具和验证器版本。`self_contained_key` 排除临时规划依赖边，让动态生成的节点与后续增量重跑使用同一判定依据。
 - **缓存复验**　[执行缓存（VEC）](rust/crates/aios-storage/src/vec_store.rs)通过 SQLite WAL 保存提交记录、计数和审计信息。命中时检查撤销状态、最低有效代次与输出摘要，并由 `NodeVerifier` 复验结果。
+
+在订单服务增量修复中，VIEG复用 2 个节点的结果，仅重算 1 个节点，含独立 ZIP 复验耗时 **5.010&nbsp;秒**。[实验记录](docs/data/v4_2_arch_comparison/nn_v4_4_arch/exp2_e2e_order_service/exp2_stages.jsonl)
 
 ### 多资源联合调度
 
