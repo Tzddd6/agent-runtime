@@ -2,7 +2,7 @@
 
 [图 6-1 至 6-12](../REPORT.md) · [第 3 章系统设计](../docs/TECHNICAL_REPORT.md) · [第 8.4 节 AI 使用说明](../docs/AI_USAGE.md)
 
-在仓库根目录执行，先核对源码清单，再构建。演示页面位于 [本机控制台](http://127.0.0.1:18892/console/)，[启动命令](../README.md#运行一次工程修复)。
+在仓库根目录执行，先核对源码清单，再构建。演示页面位于 [本机控制台](http://127.0.0.1:18892/console/)，[启动命令](../README.md#快速开始)。
 
 ~~~bash
 sha256sum -c --quiet FILES.sha256
@@ -20,7 +20,7 @@ python3 -B experiments/verify.py
 
 系统测量默认只检查第二主机的复现数据。早期第二轮 `suite1a` 只记录了 1,172/2,351 次重校验，[该项未通过](../docs/data/v2_formal/audit_report_v2.json)。[应用批次](../docs/data/v3_formal/audit_report_v3.json)的 2,351 次重校验独立统计。
 
-[论文与图表索引](../REPORT.md) · [完整测试和构建](../README.md#复核与测试)
+[论文与图表索引](../REPORT.md) · [完整测试和构建](../README.md#实验复现)
 
 ## 分项重算的范围
 

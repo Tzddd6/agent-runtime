@@ -6,18 +6,18 @@
   <a href="REPORT.md"><img src="https://img.shields.io/badge/Version-v1.0-315D93?style=flat-square&labelColor=374151" alt="v1.0"></a>
   <a href="docs/TECHNICAL_REPORT.md"><img src="https://img.shields.io/badge/Platform-openEuler_24.03_LTS-356B9E?style=flat-square&labelColor=374151" alt="openEuler"></a>
   <a href="rust/crates/"><img src="https://img.shields.io/badge/Core-Rust-46688A?style=flat-square&labelColor=374151" alt="Core: Rust"></a>
-  <a href="#项目信息"><img src="https://img.shields.io/badge/OS_Comp-proj3-385777?style=flat-square&labelColor=374151" alt="官方赛题 proj3"></a>
+  <a href="README.md#参赛信息与开源许可"><img src="https://img.shields.io/badge/OS_Comp-proj3-385777?style=flat-square&labelColor=374151" alt="官方赛题 proj3"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/Code-MIT-526D82?style=flat-square&labelColor=374151" alt="Code: MIT"></a>
-  <a href="#开源许可"><img src="https://img.shields.io/badge/Docs-CC_BY--SA_4.0-46688A?style=flat-square&amp;labelColor=374151" alt="Docs: CC BY-SA 4.0"></a>
+  <a href="README.md#开源许可"><img src="https://img.shields.io/badge/Docs-CC_BY--SA_4.0-46688A?style=flat-square&amp;labelColor=374151" alt="Docs: CC BY-SA 4.0"></a>
 </p>
 
 <p align="center">
   <a href="docs/VIEG-Runtime-设计开发报告.pdf"><strong>设计开发报告 PDF</strong></a> &nbsp;·&nbsp;
-  <a href="#问题与设计">问题与设计</a> &nbsp;·&nbsp;
-  <a href="#系统架构">系统架构</a> &nbsp;·&nbsp;
-  <a href="#性能评测">性能评测</a> &nbsp;·&nbsp;
-  <a href="#快速开始">快速开始</a> &nbsp;·&nbsp;
-  <a href="#实验复现">实验复现</a>
+  <a href="README.md#问题与设计">问题与设计</a> &nbsp;·&nbsp;
+  <a href="README.md#系统架构">系统架构</a> &nbsp;·&nbsp;
+  <a href="README.md#性能评测">性能评测</a> &nbsp;·&nbsp;
+  <a href="README.md#快速开始">快速开始</a> &nbsp;·&nbsp;
+  <a href="README.md#实验复现">实验复现</a>
 </p>
 
 VIEG Runtime 是运行在 openEuler 24.03 LTS 用户态的多智能体执行时，位于应用编排框架与 Linux 内核之间。它以智能体为资源管理单元，统一管理任务依赖、资源配额、上下文共享与故障恢复。
@@ -26,10 +26,10 @@ VIEG Runtime 是运行在 openEuler 24.03 LTS 用户态的多智能体执行时�
   <table>
     <thead>
       <tr>
-        <th align="center">按时交付量</th>
-        <th align="center">进程总 PSS</th>
-        <th align="center">增量与撤销重验耗时</th>
-        <th align="center">重复发布</th>
+        <th align="center" width="238">按时交付量</th>
+        <th align="center" width="250">进程总 PSS</th>
+        <th align="center" width="302">增量与撤销重验耗时</th>
+        <th align="center" width="206">重复发布</th>
       </tr>
     </thead>
     <tbody>
@@ -112,7 +112,7 @@ LangGraph 1.3.3 提供工作流编排、检查点和节点缓存。AIOS 将智�
 - **复用条件**　[执行键](rust/crates/aios-proto/src/contracts.rs)包含租户、策略代次、节点 ID、任务契约、上下文与输入摘要，以及模型、工具和验证器版本。`self_contained_key` 排除临时规划依赖边，让动态生成的节点与后续增量重跑使用同一判定依据。
 - **缓存复验**　[执行缓存（VEC）](rust/crates/aios-storage/src/vec_store.rs)通过 SQLite WAL 保存提交记录、计数和审计信息。命中时检查撤销状态、最低有效代次与输出摘要，并由 `NodeVerifier` 复验结果。
 
-在订单服务增量修复中，VIEG复用 2 个节点的结果，仅重算 1 个节点，含独立 ZIP 复验耗时 **5.010&nbsp;秒**。[实验记录](docs/data/v4_2_arch_comparison/nn_v4_4_arch/exp2_e2e_order_service/exp2_stages.jsonl)
+在订单服务增量修复中，VIEG 复用 2 个节点的结果，仅重算 1 个节点，含独立 ZIP 复验耗时 **5.010&nbsp;秒**。[实验记录](docs/data/v4_2_arch_comparison/nn_v4_4_arch/exp2_e2e_order_service/exp2_stages.jsonl)
 
 ### 多资源联合调度
 

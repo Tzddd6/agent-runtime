@@ -7,7 +7,7 @@
 | 第 6 章　系统测试 | [图表与证据](../REPORT.md) · [跨框架结果](CLASSIC_ARCH_COMPARISON.md) · [早期专项基准](IMPACT.md) |
 | 第 7 章　复核问题 | [系统测量原始审计](data/v2_formal/audit_report_v2.json) · [后续应用批量](data/v3_formal/audit_report_v3.json) |
 | 第 8 章　许可与工具 | [第三方来源](../THIRD_PARTY_NOTICES.md) · [AI 使用说明](AI_USAGE.md) |
-| 第 9 章　仓库与演示 | [构建与启动](../README.md#运行一次工程修复) · [复核方法](../experiments/README.md) · [聊天](native-chat.md) |
+| 第 9 章　仓库与演示 | [构建与启动](../README.md#快速开始) · [复核方法](../experiments/README.md) · [聊天](native-chat.md) |
 
 ![图 3-1　VIEG Runtime 总体架构](fig-3-1.png)
 
