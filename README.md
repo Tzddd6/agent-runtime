@@ -25,7 +25,7 @@ VIEG Runtime 运行在 openEuler 24.03 LTS 用户态，位于应用编排与 Lin
 | 按时交付量 | 进程总 PSS | 增量修改与撤销重验耗时 | 重复发布 |
 | :---: | :---: | :---: | :---: |
 | [**+20.88%**](docs/data/v2_formal/repeat1/suite4/part_a_same_info.json) | [**−87.71%**](docs/data/v2_formal/repeat2/suite2/summary.json) | [**−52.3%**](docs/data/v4_2_arch_comparison/nn_v4_4_arch/exp2_e2e_order_service/exp2_stages.jsonl) | [**0 次**](docs/data/v4_2_arch_comparison/nn_v4_4_arch/exp1_crash_recovery/exp1_summary.json) |
-| 576 个工作包，Joint 对比 FIFO | 32 个读者，8 MiB 共享与复制 | 双仓库，对比 LangGraph 原生组 | 写出后中断，3 轮 |
+| Joint 对比 FIFO<br>576 个工作包 | 共享与复制<br>32 个读者，8&nbsp;MiB | 对比 LangGraph 原生组<br>双仓库 | 写出后中断<br>3 轮 |
 
 订单服务 `order_service` 把包邮门槛从 50 元调到 75 元，只有运费规则发生变化。运行时核对定价、退款节点的依赖和授权代次，复用仍有效的补丁，只重算运费节点。合并后，独立判题器解包复测。该次[增量修复与复测](docs/data/v4_2_arch_comparison/nn_v4_4_arch/exp2_e2e_order_service/exp2_stages.jsonl)用时 **5.010 秒**。
 
@@ -72,7 +72,7 @@ LangGraph 1.3.3 提供工作流编排、检查点和节点缓存。AIOS 将智�
 [vieg_api.rs](rust/crates/aios-web/src/bin/aiosd/vieg_api.rs) 提供状态与审计查询。按[快速开始](#快速开始)启动 `aiosd` 后，可在 `http://127.0.0.1:18892/console/` 查看执行和复测记录。
 
 <details>
-<summary>查看控制接口路径</summary>
+<summary><strong>查看控制接口路径</strong></summary>
 
 | 查询内容 | HTTP 路径 |
 | :--- | :--- |
@@ -147,22 +147,22 @@ LangGraph 1.3.3 提供工作流编排、检查点和节点缓存。AIOS 将智�
 
 ### 核心指标
 
-下表按独立实验批次列出各核心指标的对照基线、实测结果与变化（原始记录见 [REPORT.md](REPORT.md)）：
+下表按实验批次列出结果。跨框架对照按 LangGraph 1.3.3 原生组、加固组的顺序列示（原始记录见 [REPORT.md](REPORT.md)）：
 
 | 实验指标与负载 | 对照对象 | 对照结果 | VIEG | 变化 |
 | :--- | :--- | ---: | ---: | ---: |
 | 576 合成工作包按时交付数（`v2_formal`） | FIFO | 182 | **220** | +20.88% |
 | 576 工作包轨迹回放按时交付数（`repeat1`） | 三项机制全部关闭 | 182 | **338** | +85.71% |
-| 32 进程读 8 MiB 上下文总 PSS（openEuler） | 逐进程复制 | 428.44 MiB | **52.64 MiB** | −87.71% |
-| 32 进程读 8 MiB 跨进程 IPC 传输量（openEuler） | 逐进程复制 | 268.44 MB | **8,992 B** | −99.997% |
-| 32 进程读 8 MiB 上下文校验耗时（openEuler） | 逐进程复制 | 424.03 ms | **310.85 ms** | −26.69% |
-| 默认沙箱中位耗时（openEuler 第 1/2 轮，ABBA） | 关闭沙箱同负载 | 56.065 / 55.898 ms | **55.907 / 56.034 ms** | −0.28% / +0.24% |
-| 默认沙箱中位耗时（Ubuntu 复现，ABBA） | 关闭沙箱同负载 | 55.264 ms | **58.938 ms** | +6.65% |
-| 双仓库增量修改与撤销重验总耗时（S2+S3） | LangGraph 原生 / 加固组 | 69.354 / 43.634 s | **33.112 s** | −52.26% / −24.11% |
-| 双仓库六阶段模型调用次数（含重试） | LangGraph 原生 / 加固组 | 29 / 26 | **22** | −24.14% / −15.38% |
-| C1 执行中途 `SIGKILL` 恢复耗时 P95（`order_service`） | LangGraph 原生 / 加固组 | 5.954 / 5.696 s | **1.132 s** | −80.99% / −80.13% |
-| 128 项六智能体规则任务实付费用（`deepseek-flash`） | 无缓存无裁剪全量执行 | 3.63 元 | **0.95 元** | −73.83% |
-| 32 项代码修复批模型调用 / 总 Token（`deepseek-flash`） | 无缓存无裁剪全量执行 | 288 次 / 235,007 | **208 次 / 69,627** | −27.78% / −70.37% |
+| 32 个进程读 8&nbsp;MiB 上下文总 PSS（openEuler） | 逐进程复制 | 428.44&nbsp;MiB | **52.64&nbsp;MiB** | −87.71% |
+| 32 个进程读 8&nbsp;MiB 跨进程 IPC 传输量（openEuler） | 逐进程复制 | 268.44&nbsp;MB | **8,992&nbsp;B** | −99.997% |
+| 32 个进程读 8&nbsp;MiB 上下文校验耗时（openEuler） | 逐进程复制 | 424.03&nbsp;ms | **310.85&nbsp;ms** | −26.69% |
+| 默认沙箱中位耗时（openEuler 第 1/2 轮，ABBA） | 关闭沙箱同负载 | 56.065 / 55.898&nbsp;ms | **55.907 / 56.034&nbsp;ms** | −0.28% / +0.24% |
+| 默认沙箱中位耗时（Ubuntu 复现，ABBA） | 关闭沙箱同负载 | 55.264&nbsp;ms | **58.938&nbsp;ms** | +6.65% |
+| 双仓库增量修改与撤销重验总耗时（S2 + S3） | 原生组 / 加固组 | 69.354 / 43.634&nbsp;s | **33.112&nbsp;s** | −52.26% / −24.11% |
+| 双仓库六阶段模型调用次数（含重试） | 原生组 / 加固组 | 29 / 26 | **22** | −24.14% / −15.38% |
+| C1 执行中途 `SIGKILL` 恢复耗时 P95（`order_service`） | 原生组 / 加固组 | 5.954 / 5.696&nbsp;s | **1.132&nbsp;s** | −80.99% / −80.13% |
+| 128 项六智能体规则任务实付费用（`deepseek-flash`） | 无缓存无裁剪全量执行 | 3.63&nbsp;元 | **0.95&nbsp;元** | −73.83% |
+| 32 项代码修复批模型调用 / 总 Token（`deepseek-flash`） | 无缓存无裁剪全量执行 | 288&nbsp;次 / 235,007 | **208&nbsp;次 / 69,627** | −27.78% / −70.37% |
 
 补充机制验收：
 
@@ -192,17 +192,17 @@ LangGraph 1.3.3 提供工作流编排、检查点和节点缓存。AIOS 将智�
 | S2 增量修改 + S3 撤销重验合计耗时（s） | 69.354 | 43.634 | **33.112** |
 | 默认路径探针越权次数 | 3 | 0 | 0 |
 
-在 `order_service` 首次修复中另设 3 处 `SIGKILL` 故障注入点（每组每点 3 轮），以及 C4 授权撤销检查：
+在 `order_service` 首次修复中另设 3 处 `SIGKILL` 故障注入点（每组每点 3 轮）。C4 检查授权代次撤销，表中接口情况仅指本次受测配置。
 
 | 故障场景 | 指标 | LangGraph 原生组 | LangGraph 加固组 | VIEG |
 | :--- | :--- | ---: | ---: | ---: |
 | C1：节点运行中途终止 | 恢复耗时 P95（ms） | 5,954.27 | 5,696.28 | **1,131.79** |
-| C2：外部写入后、状态提交前终止 | 物理重复发布次数 | 3 | 0 | **0** |
-| C2：外部写入后、状态提交前终止 | 运行时恢复 | 3/3 | 3/3 | 3/3 |
-| C2：外部写入后、状态提交前终止 | ZIP 独立复验 | 3/3 | 3/3 | 2/3 |
-| C2：外部写入后、状态提交前终止 | 恢复耗时 P95（ms） | 3,300.92 | 3,028.49 | **1,283.29** |
+| C2：写出后、提交前中断 | 物理重复发布次数 | 3 | 0 | **0** |
+| C2：写出后、提交前中断 | 运行时恢复 | 3/3 | 3/3 | 3/3 |
+| C2：写出后、提交前中断 | ZIP 独立复验 | 3/3 | 3/3 | 2/3 |
+| C2：写出后、提交前中断 | 恢复耗时 P95（ms） | 3,300.92 | 3,028.49 | **1,283.29** |
 | C3：上游审查已提交、发布前终止 | 恢复耗时 P95（ms） | 3,208.04 | 3,205.61 | **1,131.80** |
-| C4：撤销旧代次后同输入重跑 | 每轮拦截陈旧缓存数 | 本配置无代次撤销接口 | 本配置无代次撤销接口 | **5** |
+| C4：撤销旧代次后同输入重跑 | 每轮拦截陈旧缓存数 | 无此接口 | 无此接口 | **5** |
 
 另一个[四仓库实验](REPORT.md)使用订单、库存、限流和发票四个工程。12 个阶段全部通过单测与 ZIP 复验，S2 各复用 3 个未变更模块，耗时 3.17–4.39 秒。S3 共撤销 87 条授权，拦截 20 次陈旧请求。这批实验在 S2 计时前准备了缓存，与[双仓库无预热对照](docs/CLASSIC_ARCH_COMPARISON.md)分开统计。
 
@@ -266,15 +266,15 @@ AIOS_ENGINEERING_ONLINE=0 AIOS_OFFLINE_CHAT=1 \
 
 ### 赛题要求与实验证据
 
-| 赛题与评测主题 | 对应实验与数据目录 | 审计与复算入口 | 说明与报告索引 |
+| 赛题条款 | 实验证据 | 复核入口 | 图号 |
 | :--- | :--- | :--- | :--- |
-| 4.1 国产 OS 适配与隔离 | [首轮记录](docs/data/v2_formal/repeat1/suite4/) · [第二轮安全探针](docs/data/v2_formal/repeat2/suite4/part_c_200_probes.json) · [第二轮沙箱开销](docs/data/v2_formal/repeat2/suite4/part_d_overhead.json) · [Ubuntu 复现](docs/data/v2_formal/host2_repro/suite4/) | [verify_v2_evidence.py](tools/verify_v2_evidence.py) | 200 项结构化探针、100 项随机探针及 ABBA 沙箱开销（图 6-3） |
-| 4.2 动态任务与联合调度 | [八策略对照](docs/data/v2_formal/repeat2/suite4/part_a_same_info.json) · [机制消融](docs/data/v2_formal/repeat1/suite4/part_b_system_ablation.json) · [五作业准入](docs/data/v4_2_arch_comparison/nn_v4_4_arch/fixed_batch.json) | [verify_v2_evidence.py](tools/verify_v2_evidence.py) · [check_results.py](tools/check_results.py) | 576 工作包 8 策略矩阵、消融与 5 作业并发准入（图 6-6、6-7、6-8、6-12） |
-| 4.3 统一执行抽象与撤权 | [v3_formal/repo_repair_app](docs/data/v3_formal/nn_v3/repo_repair_app/summary.json) · [exp1_summary.json](docs/data/v4_2_arch_comparison/nn_v4_4_arch/exp1_crash_recovery/exp1_summary.json) | [verify_v3_evidence.py](tools/verify_v3_evidence.py) · [verify_v4_2_arch.py](tools/verify_v4_2_arch.py) | AEO 8 态绑定与 C4/S3 策略代次撤权拦截（图 3-2、6-2） |
-| 4.4 故障隔离与容错恢复 | [exp1_events.jsonl](docs/data/v4_2_arch_comparison/nn_v4_4_arch/exp1_crash_recovery/exp1_events.jsonl) · [v2_formal/suite3a](docs/data/v2_formal/repeat2/suite3a/summary.json) | [verify_v4_2_arch.py](tools/verify_v4_2_arch.py) · [verify_v2_evidence.py](tools/verify_v2_evidence.py) | 跨框架 C1–C3 崩溃恢复 + 1,087 次综合故障注入（图 6-4、6-5） |
-| 4.5 上下文共享与压缩 | [v2_formal/suite2](docs/data/v2_formal/repeat2/suite2/summary.json) · [128 项规则任务](docs/data/v3_formal/nn_v3/suite1a/summary.json) · [32 项修复任务](docs/data/v3_formal/nn_v3/suite1b/summary.json) | [verify_v2_evidence.py](tools/verify_v2_evidence.py) · [verify_v3_evidence.py](tools/verify_v3_evidence.py) | 1–32 并发读 `memfd` 扩展性 + 两类应用的调用与 Token 开销（图 6-9、6-10） |
-| 4.6 复杂多智能体应用 | [exp2_stages.jsonl](docs/data/v4_2_arch_comparison/nn_v4_4_arch/exp2_e2e_order_service/exp2_stages.jsonl) · [repo_repair_app](docs/data/v3_formal/nn_v3/repo_repair_app/summary.json) | [verify_v4_2_arch.py](tools/verify_v4_2_arch.py) · [verify_v3_evidence.py](tools/verify_v3_evidence.py) | 双仓库跨框架 6 阶段对照 + 四仓库 12 阶段修复（图 6-1、6-2） |
-| 4.7 高效跨智能体通信 | [v3_formal/suite1a/ipc.jsonl](docs/data/v3_formal/nn_v3/suite1a/ipc.jsonl) · [v2_formal/suite2](docs/data/v2_formal/repeat2/suite2/summary.json) | [verify_v3_evidence.py](tools/verify_v3_evidence.py) · [check_results.py](tools/check_results.py) | 1,537 条持久化消息投递延迟 + `SCM_RIGHTS` 传输量（图 6-9、6-11） |
+| 4.1&nbsp;国产系统 | [首轮记录](docs/data/v2_formal/repeat1/suite4/ "首轮安全隔离与沙箱测量") · [安全探针](docs/data/v2_formal/repeat2/suite4/part_c_200_probes.json "第二轮 200 项结构化探针和 100 项随机探针")<br>[沙箱开销](docs/data/v2_formal/repeat2/suite4/part_d_overhead.json "第二轮 ABBA 沙箱开销") · [跨机复现](docs/data/v2_formal/host2_repro/suite4/ "Ubuntu 安全探针与开销复现") | [系统](tools/verify_v2_evidence.py) | 6-3 |
+| 4.2&nbsp;联合调度 | [八策略对照](docs/data/v2_formal/repeat2/suite4/part_a_same_info.json "576 个工作包、8 种调度策略") · [机制消融](docs/data/v2_formal/repeat1/suite4/part_b_system_ablation.json "轨迹回放消融") · [五作业准入](docs/data/v4_2_arch_comparison/nn_v4_4_arch/fixed_batch.json "5 个作业同时到达") | [系统](tools/verify_v2_evidence.py) / [表格](tools/check_results.py) | 6-6、6-7<br>6-8、6-12 |
+| 4.3&nbsp;执行抽象 | [四仓库修复](docs/data/v3_formal/nn_v3/repo_repair_app/summary.json "四仓库应用的 S3 撤权记录") · [授权撤销](docs/data/v4_2_arch_comparison/nn_v4_4_arch/exp1_crash_recovery/exp1_summary.json "C4 授权代次撤销检查") | [应用](tools/verify_v3_evidence.py) / [架构](tools/verify_v4_2_arch.py) | 3-2、6-2 |
+| 4.4&nbsp;故障隔离 | [崩溃恢复](docs/data/v4_2_arch_comparison/nn_v4_4_arch/exp1_crash_recovery/exp1_events.jsonl "C1–C3 故障事件") · [故障注入](docs/data/v2_formal/repeat2/suite3a/summary.json "1,087 次综合故障注入") | [架构](tools/verify_v4_2_arch.py) / [系统](tools/verify_v2_evidence.py) | 6-4、6-5 |
+| 4.5&nbsp;上下文 | [内存共享](docs/data/v2_formal/repeat2/suite2/summary.json "1–32 个读者共享 memfd") · [规则任务](docs/data/v3_formal/nn_v3/suite1a/summary.json "128 项规则任务") · [代码修复](docs/data/v3_formal/nn_v3/suite1b/summary.json "32 项代码修复任务") | [系统](tools/verify_v2_evidence.py) / [应用](tools/verify_v3_evidence.py) | 6-9、6-10 |
+| 4.6&nbsp;复杂应用 | [双仓库对照](docs/data/v4_2_arch_comparison/nn_v4_4_arch/exp2_e2e_order_service/exp2_stages.jsonl "双仓库共 6 个阶段") · [四仓库验证](docs/data/v3_formal/nn_v3/repo_repair_app/summary.json "四仓库共 12 个阶段") | [架构](tools/verify_v4_2_arch.py) / [应用](tools/verify_v3_evidence.py) | 6-1、6-2 |
+| 4.7&nbsp;进程通信 | [消息流水](docs/data/v3_formal/nn_v3/suite1a/ipc.jsonl "1,537 条消息投递记录") · [描述符传递](docs/data/v2_formal/repeat2/suite2/summary.json "SCM_RIGHTS 传输量") | [应用](tools/verify_v3_evidence.py) / [表格](tools/check_results.py) | 6-9、6-11 |
 
 ### 数据复算
 
@@ -320,24 +320,37 @@ Rust 离线回归：
 
 受控清单 `FILES.sha256` 登记了 **13,427** 个文件。`rust/crates/` 下 12 个自研模块共 175 个 Rust 文件、**75,556** 行。其中 `src/` 为 63,468 行（含模块内测试），构建脚本 `build.rs` 为 40 行，独立测试、基准与示例合计 12,048 行。统计不含 `rust/vendor/`。
 
-`aios/`、`runtime/` 和 `cerebrum/` 共有 113 个 Python 文件、15,832 行。 其他 Python 代码主要用于回归测试、基准驱动、框架对照和离线复算，分布在 `tests/`、`tools/`、`benchmarks_v2/` 和 `baselines/` 等目录。
+`aios/`、`runtime/` 和 `cerebrum/` 共有 113 个 Python 文件、15,832 行。其他 Python 代码主要用于回归测试、基准驱动、框架对照和离线复算，分布在 `tests/`、`tools/`、`benchmarks_v2/` 和 `baselines/` 等目录。
 
 ```text
 agent-runtime/
-├── FILES.sha256 · README.md · REPORT.md  # 完整性校验清单、项目总览与实验图表索引
-├── LICENSE · THIRD_PARTY_NOTICES.md      # MIT 许可与第三方依赖/基线声明
+├── README.md              # 项目总览
+├── REPORT.md              # 实验索引
+├── FILES.sha256           # 文件校验清单
+├── LICENSE                # 代码与文档许可
+├── THIRD_PARTY_NOTICES.md # 第三方声明
 ├── rust/
-│   ├── crates/                           # 12 个 Rust 核心模块（proto/cgroup/storage/memory/ipc/scheduler/worker/model-service/workflow/harmony/web/py）
-│   └── vendor/ · licenses/               # 离线构建第三方依赖快照与许可文本
-├── aios/ · runtime/ · cerebrum/          # 多仓库修复应用、本地控制台与 Python SDK 兼容层
-├── baselines/langgraph/ · benchmarks_v2/ # LangGraph 1.3.3 原生/加固对照基线与离线基准
-├── examples/                             # Python SDK 兼容示例（非 aiosd 验收入口）
-├── experiments/                          # 统一离线复核入口（verify.py）与工具分类说明
-├── tests/ · tools/                       # Python 回归测试、实验驱动、探针与审计脚本
-└── docs/                                 # 设计开发报告 PDF、架构与调度文档、AI 说明及三批原始实验数据（docs/data/）
+│   ├── crates/            # 12 个核心模块
+│   ├── vendor/            # 离线依赖
+│   └── licenses/          # 许可原文
+├── aios/                  # 应用与兼容层
+├── runtime/               # 服务与控制台
+├── cerebrum/              # Python SDK
+├── baselines/             # LangGraph 对照
+├── benchmarks_v2/         # 基准与判题
+├── examples/              # SDK 接口示例
+├── experiments/           # 实验复核
+├── tests/                 # 回归测试
+├── tools/                 # 驱动与审计
+└── docs/                  # 报告与技术文档
+    └── data/              # 原始实验数据
 ```
 
-文档索引：[设计开发报告 PDF](docs/VIEG-Runtime-设计开发报告.pdf) · [实验图表与证据索引](REPORT.md) · [按章节追踪源码](docs/README.md) · [系统设计与实现摘要](docs/TECHNICAL_REPORT.md) · [联合调度细则](docs/JOINT.md) · [双仓库与崩溃恢复明细](docs/CLASSIC_ARCH_COMPARISON.md) · [早期专项基准](docs/IMPACT.md) · [订单演示与中断复验](docs/native-engineering-demo.md) · [AI 工具使用说明](docs/AI_USAGE.md)
+| 类别 | 文档 |
+| :--- | :--- |
+| 设计与实现 | [设计开发报告](docs/VIEG-Runtime-设计开发报告.pdf) · [系统架构](docs/TECHNICAL_REPORT.md) · [联合调度](docs/JOINT.md) · [源码导读](docs/README.md) |
+| 实验与复现 | [实验索引](REPORT.md) · [架构对照](docs/CLASSIC_ARCH_COMPARISON.md) · [专项基准](docs/IMPACT.md) · [订单复验](docs/native-engineering-demo.md) |
+| 开源与合规 | [AI 工具使用说明](docs/AI_USAGE.md) · [开源许可](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md) |
 
 ## 研发过程与版本记录
 
